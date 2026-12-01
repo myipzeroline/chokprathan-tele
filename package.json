@@ -2,7 +2,7 @@
   "name": "aba-tele",
   "version": "1.0.0",
   "private": true,
-  "description": "ABA transaction notifications -> MariaDB -> realtime API (no duplicates)",
+  "description": "Multi-merchant ABA KHQR payments: Telegram notifications -> MariaDB -> automatic order matching, merchant API, console",
   "type": "module",
   "main": "src/index.js",
   "engines": {
@@ -14,6 +14,8 @@
     "demo": "DB_TABLE_PREFIX=demo_ TG_BOT_TOKEN= TG_API_ID= TG_API_HASH= node src/index.js",
     "demo:clean": "node scripts/drop-demo.js demo_",
     "migrate": "node scripts/migrate.js",
+    "superadmin": "node scripts/superadmin.js",
+    "genkey": "node scripts/genkey.js",
     "tg:login": "node scripts/tg-login.js",
     "tg:discover": "node scripts/tg-discover.js",
     "smoke": "node scripts/smoke-test.js",
@@ -21,8 +23,11 @@
   },
   "dependencies": {
     "fastify": "^5.12.8",
+    "jpeg-js": "^0.4.4",
+    "jsqr": "^1.4.0",
     "mariadb": "^3.5.5",
     "pino": "^10.4.0",
+    "pngjs": "^7.0.0",
     "qrcode": "^1.5.4",
     "telegram": "^2.26.22"
   }

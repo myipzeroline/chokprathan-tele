@@ -52,13 +52,17 @@ export function chatIdHint(chatId) {
 /** Returns why bot mode cannot run, or null when it can. */
 export function telegramBotConfigProblem(tg) {
   if (!tg.botToken) return 'TG_BOT_TOKEN not set';
-  if (!tg.senderIds.length) return 'TG_SENDER_IDS is empty (run: npm run tg:discover)';
+  if (!tg.senderIds.length) return 'TG_SENDER_IDS is empty';
   return null;
 }
 
 /**
- * Bot mode (Bot API 10.0+): a normal bot that is an admin of the group where the ABA bot posts.
- * With Bot-to-Bot Communication Mode on, Telegram delivers the ABA bot's messages to it.
+ * Platform bot (Bot API 10.0+). One bot sits in every merchant's ABA notification group. Each message is
+ * routed by its chat id to the ABA account linked to that group (MerchantService.resolveChat):
+ *   - "/pair CODE" in a group links the group to the account that generated the code in the console,
+ *   - the ABA bot joining / posting marks the account as connected,
+ *   - notifications from the trusted ABA bot are stored for that account (or as "unrouted" if the group is
+ *     not linked yet; they are attached automatically once it is).
  *
  * Fast    : getUpdates long polling -> Telegram answers the moment a message arrives.
  * No loss : an update is confirmed only by asking for offset > update_id, and we do that only after
@@ -70,14 +74,18 @@ export class TelegramBotCollector {
   #stop = new AbortController();
   #loop = null;
   #offset;
+  #connected = new Set();
+  #touched = new Map();
+  #pairAttempts = new Map();
 
-  constructor({ config, pipeline, logger, api }) {
+  constructor({ config, pipeline, merchants, logger, api }) {
     this.api = api ?? new TelegramBotApi(config.tg.botToken);
     this.pipeline = pipeline;
+    this.merchants = merchants;
     this.log = logger.child({ mod: 'telegram-bot' });
-    this.chats = new Set(config.tg.chatIds);
     this.senders = new Set(config.tg.senderIds);
-    this.state = { bot: null, polling: false, received: 0, ignoredUntrusted: 0, lastUpdateAt: null, lastError: null };
+    this.me = null;
+    this.state = { bot: null, polling: false, received: 0, unrouted: 0, ignoredUntrusted: 0, lastUpdateAt: null, lastError: null };
   }
 
   status() {
@@ -86,6 +94,7 @@ export class TelegramBotCollector {
 
   async start() {
     const me = await this.api.call('getMe');
+    this.me = me;
     this.state.bot = me.username;
     const hook = await this.api.call('getWebhookInfo');
     if (hook.url) {
@@ -96,26 +105,6 @@ export class TelegramBotCollector {
     await this.api.call('setMySettings', { can_communicate_with_bots: true }).catch((err) =>
       this.log.warn({ err: err.message }, 'could not enable Bot-to-Bot Communication Mode; enable it in @BotFather'));
     this.log.info({ bot: me.username, id: me.id, privacyDisabled: me.can_read_all_group_messages }, 'Telegram bot connected');
-
-    const reachable = [];
-    for (const chatId of this.chats) {
-      try {
-        const member = await this.api.call('getChatMember', { chat_id: chatId, user_id: me.id });
-        if (member.status === 'left' || member.status === 'kicked') throw new Error(`bot status is "${member.status}"`);
-        reachable.push(chatId);
-        const admin = member.status === 'administrator' || member.status === 'creator';
-        if (!admin && !me.can_read_all_group_messages) {
-          this.log.error({ chatId, status: member.status }, 'bot is not an admin here, so it will NOT receive the ABA bot messages');
-        }
-      } catch (err) {
-        this.log.error({ chatId, err: err.message, hint: chatIdHint(chatId) }, 'bot cannot access this chat: add it to the group as admin');
-      }
-    }
-    if (this.chats.size && !reachable.length) {
-      // Polling now would confirm (= make Telegram drop) ABA messages that the chat filter rejects.
-      // Leave them queued at Telegram (kept 24h) until TG_CHAT_IDS / group membership is fixed.
-      throw new Error('bot cannot reach any chat in TG_CHAT_IDS; not polling, so no message is consumed');
-    }
     this.#loop = this.#run();
   }
 
@@ -137,7 +126,14 @@ export class TelegramBotCollector {
         );
         backoff = 1000;
         if (!updates.length) continue;
-        await Promise.all(updates.map((u) => this.#handle(u))); // stored in MariaDB...
+        // Route each message in arrival order (so the earlier of two equal payments gets the lower id),
+        // but let the pipeline write the whole batch together.
+        const stored = [];
+        for (const u of updates) {
+          const r = await this.#handle(u);
+          if (r) stored.push(r.stored);
+        }
+        await Promise.all(stored); // stored in MariaDB...
         this.#offset = updates[updates.length - 1].update_id + 1; // ...then confirmed by the next call
         this.state.lastUpdateAt = new Date().toISOString();
       } catch (err) {
@@ -153,41 +149,98 @@ export class TelegramBotCollector {
     this.state.polling = false;
   }
 
-  #handle(update) {
+  async #reply(chatId, text) {
+    await this.api.call('sendMessage', { chat_id: chatId, text, link_preview_options: { is_disabled: true } })
+      .catch((err) => this.log.warn({ err: err.message, chatId }, 'could not reply in group'));
+  }
+
+  async #pair(chatId, title, code) {
+    const now = Date.now();
+    const recent = (this.#pairAttempts.get(chatId) ?? []).filter((t) => now - t < 3_600_000);
+    recent.push(now);
+    this.#pairAttempts.set(chatId, recent);
+    if (recent.length > 10) return this.#reply(chatId, '❌ ลองผูกกลุ่มบ่อยเกินไป รอ 1 ชั่วโมงแล้วลองใหม่');
+    try {
+      const account = await this.merchants.pairChat(code, { chatId, title });
+      this.log.info({ chatId, account: account.id, merchantId: account.merchant_id }, 'group paired');
+      return this.#reply(chatId, [
+        `✅ ผูกกลุ่มนี้กับบัญชี "${account.label}" (${account.khqr_name}) แล้ว`,
+        account.aba_connected_at ? 'บัญชีพร้อมรับเงินแล้ว' : 'ขั้นต่อไป: เปิดแอป ABA แล้วตั้งให้ส่งแจ้งเตือนรายการเข้าที่กลุ่มนี้',
+      ].join('\n'));
+    } catch (err) {
+      return this.#reply(chatId, `❌ ${err.message}`);
+    }
+  }
+
+  async #handle(update) {
     const msg = update.message ?? update.channel_post;
     if (!msg?.chat) return undefined;
     const chatId = String(msg.chat.id);
-    if (msg.migrate_to_chat_id && this.chats.has(chatId)) {
-      this.log.warn({ chatId, newChatId: String(msg.migrate_to_chat_id) },
-        'group was upgraded to a supergroup: put the new id in TG_CHAT_IDS');
+    const isGroup = ['group', 'supergroup', 'channel'].includes(msg.chat.type);
+    if (!isGroup) return undefined;
+    const link = await this.merchants.resolveChat(chatId);
+
+    if (msg.migrate_to_chat_id && link) {
+      this.log.warn({ chatId, newChatId: String(msg.migrate_to_chat_id), account: link.accountId },
+        'linked group was upgraded to a supergroup: link the new group again with a pairing code');
     }
-    const text = msg.text ?? msg.caption;
-    if (!text) return undefined;
-    const senderId = String(msg.from?.id ?? msg.sender_chat?.id ?? '');
-    if (this.chats.size && !this.chats.has(chatId)) {
-      if (this.senders.has(senderId)) {
-        this.log.warn({ chatId, senderId }, 'ABA bot message in a chat that is not in TG_CHAT_IDS was skipped (add the id if it is this shop)');
+    const joined = msg.new_chat_members ?? [];
+    if (this.me && joined.some((m) => String(m.id) === String(this.me.id)) && !link) {
+      // groups created by the platform are linked a moment after the bot joins: only greet if still unlinked
+      setTimeout(async () => {
+        this.merchants.invalidate?.();
+        if (!(await this.merchants.resolveChat(chatId).catch(() => null))) {
+          await this.#reply(chatId, `สวัสดี! ผูกกลุ่มนี้กับบัญชี ABA ของร้าน: สร้างรหัสในหน้า console แล้วพิมพ์ /pair@${this.me.username} รหัส ในกลุ่มนี้`);
+        }
+      }, 5000).unref();
+    }
+    if (link && joined.some((m) => this.senders.has(String(m.id)))) {
+      if (await this.merchants.markAbaConnected(chatId)) {
+        await this.#reply(chatId, '✅ เชื่อมแจ้งเตือน ABA กับกลุ่มนี้แล้ว บัญชีพร้อมรับเงิน');
       }
-      return undefined;
     }
 
+    const text = msg.text ?? msg.caption;
+    if (!text) return undefined;
+    const pair = /^\/pair(?:@\w+)?\s+([A-Za-z0-9-]{4,20})\s*$/i.exec(text.trim());
+    if (pair) return this.#pair(chatId, msg.chat.title, pair[1]);
+
     // Only the ABA bot itself is trusted; people can type or forward look-alike texts into the group.
+    const senderId = String(msg.from?.id ?? msg.sender_chat?.id ?? '');
     const forwarded = Boolean(msg.forward_origin || msg.forward_date);
     if (!this.senders.has(senderId) || forwarded) {
-      if (looksLikeAba(text)) {
+      if (link && looksLikeAba(text)) {
         this.state.ignoredUntrusted++;
-        this.log.warn({ chatId, senderId, forwarded }, 'ABA-looking message from a sender not in TG_SENDER_IDS was ignored');
+        this.log.warn({ chatId, senderId, forwarded }, 'ABA-looking message from an untrusted sender was ignored');
       }
       return undefined;
     }
 
     this.state.received++;
-    return this.pipeline.submit({
+    if (link) {
+      if (!this.#connected.has(chatId)) {
+        this.#connected.add(chatId);
+        await this.merchants.markAbaConnected(chatId);
+      }
+      if (Date.now() - (this.#touched.get(link.accountId) ?? 0) > 60_000) {
+        this.#touched.set(link.accountId, Date.now());
+        this.merchants.touchNotification(link.accountId).catch(() => {});
+      }
+    } else {
+      this.state.unrouted++;
+      this.log.warn({ chatId, title: msg.chat.title }, 'ABA notification in a group that is not linked to any account (stored as unrouted)');
+    }
+    const stored = this.pipeline.submit({
       text,
       receivedAt: new Date(msg.date * 1000),
       source: 'telegram_bot',
       tgChatId: chatId,
       tgMessageId: msg.message_id,
+      merchantId: link?.merchantId ?? null,
+      accountId: link?.accountId ?? null,
+      expectedName: link?.khqrName ?? null,
     });
+    stored.catch(() => {}); // awaited (and its failure handled) by the caller together with the batch
+    return { stored };
   }
 }

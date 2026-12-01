@@ -109,22 +109,21 @@ for (const id of config.tg.senderIds) {
 }
 
 if (trusted.length) {
-  const chatIds = [...new Set(trusted.map((t) => t.chatId))].join(',');
-  const senderIds = [...new Set(trusted.map((t) => t.senderId))].join(',');
-  const same = chatIds === config.tg.chatIds.join(',') && senderIds === config.tg.senderIds.join(',');
-  console.log(same ? '\nค่าใน .env ตรงกับที่พบแล้ว: npm start ได้เลย' : '\nค่าที่แนะนำสำหรับ .env:');
-  if (!same) console.log(`TG_CHAT_IDS=${chatIds}\nTG_SENDER_IDS=${senderIds}`);
+  const senderIds = [...new Set(trusted.map((t) => t.senderId))];
+  const unknown = senderIds.filter((id) => !config.tg.senderIds.includes(id));
+  console.log(`
+พบแจ้งเตือน ABA ในกลุ่ม: ${[...new Set(trusted.map((t) => t.chatId))].join(', ')}
+ผูกแต่ละกลุ่มกับบัญชี ABA ในหน้า console (บัญชี ABA และ Telegram > ใช้กลุ่มที่มีอยู่) แล้วพิมพ์ /pair รหัส ในกลุ่มนั้น`);
+  if (unknown.length) console.log(`ผู้ส่งที่ไม่อยู่ใน TG_SENDER_IDS: ${unknown.join(',')} (เพิ่มเฉพาะถ้าเป็นบอทของ ABA จริง)`);
 } else if (configReady) {
   console.log(`
-ตั้งค่าถูกต้องแล้ว: บอทเป็น admin ในกลุ่มที่ตั้งไว้ใน TG_CHAT_IDS
-ตอนนี้ยังไม่มีแจ้งเตือน ABA ใหม่ในคิว ให้รัน npm start แล้วลองโอนเงินทดสอบ จากนั้นดู log ว่ามี "new transaction"`);
+บอทพร้อม: เป็น admin ในกลุ่มที่ตั้งไว้ ตอนนี้ยังไม่มีแจ้งเตือน ABA ใหม่ในคิว`);
 } else {
   console.log(`
 ยังไม่เห็นแจ้งเตือน ABA ในคิวของบอท ให้ทำตามนี้:
   1. เพิ่ม @${me.username} เข้ากลุ่มที่บอท ABA ส่งแจ้งเตือน
   2. ตั้ง @${me.username} เป็น admin ของกลุ่ม (ไม่ต้องเปิดสิทธิ์ใดๆ)
   3. รอให้มีแจ้งเตือน ABA ใหม่เข้ากลุ่ม 1 รายการ (ข้อความที่ส่งมาก่อนขั้นที่ 2 บอทมองไม่เห็น)
-  4. รัน npm run tg:discover อีกครั้ง (ถ้า service โหมดบอทรันอยู่ ให้หยุดก่อน)
-ถ้าแจ้งเตือนเข้าแชทส่วนตัวกับบอท ABA แทนที่จะเป็นกลุ่ม ให้ใช้โหมด user (ดู README)`);
+  4. รัน npm run tg:discover อีกครั้ง (ถ้า service รันอยู่ ให้หยุดก่อน เพราะบอทหนึ่งตัวอ่านข้อความได้ทีละโปรแกรม)`);
 }
 process.exit(0);

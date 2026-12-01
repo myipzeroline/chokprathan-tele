@@ -11,15 +11,16 @@ const TOKEN = '123456:SECRET-TOKEN';
 const abaText = (id) => `$1.00 paid by A B (*001) on Nov 30, 05:02 PM via ABA PAY at SHOP. Trx. ID: ${id}, APV: 1.`;
 
 let nextUpdateId = 500;
-const upd = ({ id, chat = CHAT, from = ABA_BOT, text = abaText(id), fwd = false }) => ({
+const upd = ({ id, chat = CHAT, from = ABA_BOT, text = abaText(id), fwd = false, type = 'supergroup', joined = null }) => ({
   update_id: nextUpdateId++,
   message: {
     message_id: id,
     date: 1796000000 + id,
-    chat: { id: chat, type: 'supergroup', title: 'BOU BIBI' },
+    chat: { id: chat, type, title: 'BOU BIBI' },
     from: { id: from, is_bot: from === ABA_BOT, first_name: 'x' },
     ...(text === null ? {} : { text }),
     ...(fwd ? { forward_origin: { type: 'user', date: 1, sender_user: { id: 5 } } } : {}),
+    ...(joined ? { new_chat_members: joined.map((uid) => ({ id: uid, is_bot: true, first_name: 'b' })) } : {}),
   },
 });
 
@@ -36,6 +37,7 @@ function fakeTelegram({ updates = [], webhookUrl = '', memberStatus = 'administr
       case 'getMe': return ok({ id: 999, is_bot: true, username: 'shop_bot', can_read_all_group_messages: false });
       case 'getWebhookInfo': return ok({ url: webhookUrl, pending_update_count: pending.length });
       case 'setMySettings': return ok(true);
+      case 'sendMessage': return ok({ message_id: 1 });
       case 'getChatMember':
         if (unknownChats.includes(String(params.chat_id))) {
           return { status: 400, json: async () => ({ ok: false, error_code: 400, description: 'Bad Request: chat not found' }) };
@@ -89,34 +91,63 @@ const until = async (cond, ms = 3000) => {
   }
 };
 
-const makeCollector = ({ tg, pipeline, logger = captureLogger(), senderIds = [String(ABA_BOT)], chatIds = [String(CHAT)] }) =>
-  new TelegramBotCollector({ config: { tg: { botToken: TOKEN, chatIds, senderIds } }, pipeline, logger, api: tg.api });
+/** Stand-in for MerchantService: which group belongs to which ABA account. */
+function fakeMerchants(links = { [String(CHAT)]: { accountId: 7, merchantId: 3, khqrName: 'BOU BIBI', status: 'active' } }) {
+  const calls = [];
+  return {
+    calls,
+    links,
+    async resolveChat(chatId) {
+      return links[String(chatId)] ?? null;
+    },
+    async pairChat(code, { chatId, title }) {
+      calls.push(['pair', code, chatId, title]);
+      if (String(code).toUpperCase() !== 'ABCD-2345') throw Object.assign(new Error('รหัสไม่ถูกต้องหรือหมดอายุ'), { statusCode: 404 });
+      links[chatId] = { accountId: 9, merchantId: 4, khqrName: 'SHOP TWO', status: 'waiting_aba' };
+      return { id: 9, merchant_id: 4, label: 'Main', khqr_name: 'SHOP TWO', aba_connected_at: null };
+    },
+    async markAbaConnected(chatId) {
+      calls.push(['connected', String(chatId)]);
+      return true;
+    },
+    async touchNotification(accountId) {
+      calls.push(['touch', accountId]);
+    },
+  };
+}
 
-test('stores only the ABA bot messages from the configured chat, confirms only after storing', async () => {
+const makeCollector = ({ tg, pipeline, logger = captureLogger(), senderIds = [String(ABA_BOT)], merchants = fakeMerchants() }) =>
+  new TelegramBotCollector({ config: { tg: { botToken: TOKEN, senderIds } }, pipeline, merchants, logger, api: tg.api });
+const replies = (tg) => tg.calls.filter((c) => c.method === 'sendMessage').map((c) => [String(c.params.chat_id), c.params.text]);
+
+test('ABA messages are stored for the account linked to the group; confirmed only after storing', async () => {
   const events = [];
   const updates = [
     upd({ id: 1 }),                      // genuine
     upd({ id: 2, from: STAFF }),         // staff typing a fake
     upd({ id: 3, fwd: true }),           // forwarded copy
-    upd({ id: 4, chat: -100555 }),       // ABA bot in another chat
     upd({ id: 5, text: null }),          // sticker / photo without caption
-    upd({ id: 6 }),                      // genuine
+    upd({ id: 6, type: 'private', chat: ABA_BOT }), // private chat with the bot: never a payment source
+    upd({ id: 7 }),                      // genuine
   ];
   const tg = fakeTelegram({ updates, events });
   const pipeline = fakePipeline(events);
-  const collector = makeCollector({ tg, pipeline });
+  const merchants = fakeMerchants();
+  const collector = makeCollector({ tg, pipeline, merchants });
   await collector.start();
   await until(() => tg.pending().length === 0);
   await collector.stop();
 
-  assert.deepEqual(pipeline.submitted.map((m) => m.tgMessageId), [1, 6]);
+  assert.deepEqual(pipeline.submitted.map((m) => m.tgMessageId), [1, 7]);
   assert.deepEqual(pipeline.submitted[0], {
     text: abaText(1), receivedAt: new Date((1796000000 + 1) * 1000), source: 'telegram_bot', tgChatId: String(CHAT), tgMessageId: 1,
+    merchantId: 3, accountId: 7, expectedName: 'BOU BIBI',
   });
   const confirm = events.findIndex((e) => /^getUpdates:\d+$/.test(e));
   assert.equal(events[confirm], `getUpdates:${updates.at(-1).update_id + 1}`);
-  assert.ok(events.indexOf('stored:1') < confirm && events.indexOf('stored:6') < confirm, events.join(' '));
-  assert.deepEqual(collector.status().ignoredUntrusted, 2);
+  assert.ok(events.indexOf('stored:1') < confirm && events.indexOf('stored:7') < confirm, events.join(' '));
+  assert.equal(collector.status().ignoredUntrusted, 2);
+  assert.deepEqual(merchants.calls.filter(([k]) => k === 'connected'), [['connected', String(CHAT)]]); // first message proves the link
   assert.deepEqual(tg.calls.find((c) => c.method === 'setMySettings').params, { can_communicate_with_bots: true });
   assert.deepEqual(tg.calls.find((c) => c.method === 'getUpdates').params.allowed_updates, ['message', 'channel_post']);
 });
@@ -135,6 +166,47 @@ test('if storing fails, the update is not confirmed and is processed again (no l
   assert.match(collector.status().lastError, /database down/);
 });
 
+test('a payment in a group that is not linked yet is kept as "unrouted" (no merchant, never matched)', async () => {
+  const tg = fakeTelegram({ updates: [upd({ id: 20, chat: -100555 })] });
+  const pipeline = fakePipeline([]);
+  const logger = captureLogger();
+  const collector = makeCollector({ tg, pipeline, logger });
+  await collector.start();
+  await until(() => tg.pending().length === 0);
+  await collector.stop();
+  assert.equal(pipeline.submitted.length, 1);
+  assert.deepEqual([pipeline.submitted[0].merchantId, pipeline.submitted[0].accountId, pipeline.submitted[0].tgChatId], [null, null, '-100555']);
+  assert.equal(collector.status().unrouted, 1);
+  assert.ok(logger.lines.some(([lvl, , msg]) => lvl === 'warn' && /not linked/.test(msg)));
+});
+
+test('"/pair CODE" links the group; wrong codes get an error reply and are rate limited', async () => {
+  const OTHER = -100777;
+  const wrong = Array.from({ length: 11 }, (_, i) => upd({ id: 40 + i, chat: OTHER, from: STAFF, text: '/pair WRNG-0000' }));
+  const tg = fakeTelegram({
+    updates: [
+      ...wrong,
+      upd({ id: 30, chat: -100888, from: STAFF, text: '/pair@shop_bot abcd-2345' }),
+      upd({ id: 31, chat: -100888, from: STAFF, text: 'hello /pair ABCD-2345' }), // not a command
+      upd({ id: 32, chat: -100888, joined: [ABA_BOT], text: null }),          // ABA bot added -> connected
+    ],
+  });
+  const merchants = fakeMerchants();
+  const collector = makeCollector({ tg, pipeline: fakePipeline([]), merchants });
+  await collector.start();
+  await until(() => tg.pending().length === 0);
+  await collector.stop();
+
+  const pairs = merchants.calls.filter(([k]) => k === 'pair');
+  assert.equal(pairs.filter(([, , chat]) => chat === String(OTHER)).length, 10, 'the 11th attempt within an hour is refused without checking');
+  assert.deepEqual(pairs.find(([, , chat]) => chat === '-100888'), ['pair', 'abcd-2345', '-100888', 'BOU BIBI']);
+  const sent = replies(tg);
+  assert.ok(sent.some(([chat, text]) => chat === '-100888' && /ผูกกลุ่มนี้กับบัญชี "Main" \(SHOP TWO\)/.test(text)));
+  assert.ok(sent.some(([chat, text]) => chat === String(OTHER) && /บ่อยเกินไป/.test(text)));
+  assert.ok(merchants.calls.some(([k, chat]) => k === 'connected' && chat === '-100888'));
+  assert.ok(sent.some(([chat, text]) => chat === '-100888' && /เชื่อมแจ้งเตือน ABA/.test(text)));
+});
+
 test('channel posts are accepted when the channel itself is the trusted sender', async () => {
   const events = [];
   const post = {
@@ -143,23 +215,17 @@ test('channel posts are accepted when the channel itself is the trusted sender',
   };
   const tg = fakeTelegram({ updates: [post], events });
   const pipeline = fakePipeline(events);
-  const collector = makeCollector({ tg, pipeline, chatIds: [String(CHANNEL)], senderIds: [String(CHANNEL)] });
+  const merchants = fakeMerchants({ [String(CHANNEL)]: { accountId: 1, merchantId: 1, khqrName: 'X', status: 'active' } });
+  const collector = makeCollector({ tg, pipeline, senderIds: [String(CHANNEL)], merchants });
   await collector.start();
   await until(() => tg.pending().length === 0);
   await collector.stop();
-  assert.deepEqual(pipeline.submitted.map((m) => m.tgChatId), [String(CHANNEL)]);
+  assert.deepEqual(pipeline.submitted.map((m) => [m.tgChatId, m.accountId]), [[String(CHANNEL), 1]]);
 });
 
-test('diagnostics: webhook set -> fatal; bot not admin -> clear error', async () => {
+test('a bot with a webhook cannot long-poll: fatal at start', async () => {
   const hooked = fakeTelegram({ webhookUrl: 'https://example.com/hook' });
   await assert.rejects(makeCollector({ tg: hooked, pipeline: fakePipeline([]) }).start(), (err) => err.fatal === true);
-
-  const logger = captureLogger();
-  const member = fakeTelegram({ memberStatus: 'member' });
-  const collector = makeCollector({ tg: member, pipeline: fakePipeline([]), logger });
-  await collector.start();
-  await collector.stop();
-  assert.ok(logger.lines.some(([lvl, , msg]) => lvl === 'error' && /not an admin/.test(msg)));
 });
 
 test('network errors never leak the bot token', async () => {
@@ -171,29 +237,5 @@ test('network errors never leak the bot token', async () => {
     assert.ok(!err.message.includes('SECRET'));
     return true;
   });
-});
-
-test('wrong TG_CHAT_IDS (missing minus): refuses to poll, so queued messages are not consumed', async () => {
-  const tg = fakeTelegram({ updates: [upd({ id: 1 })], unknownChats: ['1005555555555'] });
-  const logger = captureLogger();
-  const collector = makeCollector({ tg, pipeline: fakePipeline([]), logger, chatIds: ['1005555555555'] });
-  await assert.rejects(collector.start(), /not polling/);
-  assert.equal(tg.calls.filter((c) => c.method === 'getUpdates').length, 0);
-  assert.equal(tg.pending().length, 1, 'the ABA message must still be waiting at Telegram');
-  assert.ok(logger.lines.some(([, obj]) => obj?.hint === 'group ids are negative: did you mean -1005555555555?'));
-  assert.equal(chatIdHint('-1005555555555'), undefined);
-});
-
-test('ABA bot posting in a chat outside TG_CHAT_IDS is skipped with a warning', async () => {
-  const tg = fakeTelegram({ updates: [upd({ id: 1, chat: -100555 }), upd({ id: 2, chat: -100555, from: STAFF })] });
-  const logger = captureLogger();
-  const pipeline = fakePipeline([]);
-  const collector = makeCollector({ tg, pipeline, logger });
-  await collector.start();
-  await until(() => tg.pending().length === 0);
-  await collector.stop();
-  assert.equal(pipeline.submitted.length, 0);
-  const warns = logger.lines.filter(([lvl, , msg]) => lvl === 'warn' && /not in TG_CHAT_IDS/.test(msg));
-  assert.equal(warns.length, 1);
-  assert.equal(warns[0][1].chatId, '-100555');
+  assert.equal(chatIdHint('1005555555555'), 'group ids are negative: did you mean -1005555555555?');
 });

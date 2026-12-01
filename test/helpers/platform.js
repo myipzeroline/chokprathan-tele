@@ -1,0 +1,186 @@
+// Whole platform wired like src/index.js, on throw-away tables in the MariaDB from .env (dropped by close()).
+import crypto from 'node:crypto';
+import pino from 'pino';
+import { config, tableNames } from '../../src/config.js';
+import { createPool } from '../../src/db.js';
+import { migrate } from '../../src/schema.js';
+import { Repo } from '../../src/repo.js';
+import { Doorbell } from '../../src/doorbell.js';
+import { IngestPipeline } from '../../src/pipeline.js';
+import { PaymentIntents } from '../../src/intents.js';
+import { WebhookDispatcher } from '../../src/webhook.js';
+import { createVault, apiSignature } from '../../src/security.js';
+import { AuditLog } from '../../src/audit.js';
+import { UserService } from '../../src/users.js';
+import { MerchantService } from '../../src/merchants.js';
+import { ApiKeyService } from '../../src/apikeys.js';
+import { Reports } from '../../src/reports.js';
+import { buildApi } from '../../src/api.js';
+import { crc16 } from '../../src/khqr.js';
+
+// BOU BIBI's printed USD KHQR (real), and look-alikes for other test accounts
+export const SHOP_QR_USD = '00020101021130510016abaakhppxxx@abaa01151251011071351770208ABA Bank5204581453038405802KH5908BOU BIBI'
+  + '6010PHNOM PENH624268380010PAYWAY@ABA010714919800209031985503630428FB';
+
+/** Same QR with another 15-digit ABA merchant id and shop name (valid CRC). */
+export function makeKhqr(id15, name) {
+  let body = SHOP_QR_USD.slice(0, SHOP_QR_USD.lastIndexOf('6304'))
+    .replace('0115125101107135177', `0115${id15}`)
+    .replace('5908BOU BIBI', `59${String(name.length).padStart(2, '0')}${name}`);
+  body += '6304';
+  return body + crc16(body);
+}
+
+export const abaText = ({ amount, trx, shop = 'BOU BIBI', currency = 'USD' }) =>
+  `${currency === 'KHR' ? '៛' : '$'}${amount} paid by TEST PAYER (*999) on Dec 01, 09:00 AM via ABA PAY at ${shop}. Trx. ID: ${trx}, APV: 1.`;
+
+let trxSeq = 0;
+const RUN = String(Date.now()).slice(-8);
+export const newTrx = () => `${RUN}${String(++trxSeq).padStart(5, '0')}`;
+
+export async function startPlatform(prefix, { fetchImpl, intentSettings = {} } = {}) {
+  const tables = tableNames(prefix);
+  const pool = createPool({ ...config.db, poolSize: 8 });
+  await migrate(pool, tables);
+  const logger = pino({ level: 'silent' });
+  const vault = createVault(crypto.randomBytes(32).toString('base64'));
+  const tz = config.db.tzOffsetMinutes;
+  const testConfig = {
+    ...config,
+    security: { ...config.security, cookieSecure: false },
+    http: { ...config.http, publicBaseUrl: 'http://pay.test', trustProxy: 'loopback,uniquelocal,cloudflare' },
+  };
+  const audit = new AuditLog({ pool, tables, logger, tzOffsetMinutes: tz });
+  const users = new UserService({ pool, tables, vault, settings: testConfig.security, tzOffsetMinutes: tz, logger, audit });
+  const merchants = new MerchantService({ pool, tables, vault, tzOffsetMinutes: tz, logger, audit, users });
+  const apiKeys = new ApiKeyService({ pool, tables, vault, settings: testConfig.security, tzOffsetMinutes: tz, logger, audit });
+  const reports = new Reports({ pool, tables, tzOffsetMinutes: tz });
+  const repo = new Repo(pool, { tables, tzOffsetMinutes: tz });
+  const txBell = new Doorbell();
+  const intentBell = new Doorbell();
+  const pipeline = new IngestPipeline({ repo, doorbell: txBell, logger, tzOffsetMinutes: config.aba.tzOffsetMinutes });
+  const paid = [];
+  const reviews = [];
+  let webhook = null;
+  const intents = new PaymentIntents({
+    pool, tables, logger, tzOffsetMinutes: tz,
+    settings: { ...config.intents, slots: 10, direction: 'down', graceSec: 180, reviewAfterSec: 0, maxPendingPerCustomer: 3, ...intentSettings },
+    publicBaseUrl: 'http://pay.test',
+    bell: intentBell,
+    txBell,
+    hooks: {
+      onPaid: (intent, tx) => {
+        paid.push({ intent, tx });
+        webhook?.kick();
+      },
+      onReview: (r) => reviews.push(r),
+    },
+  });
+  webhook = new WebhookDispatcher({ pool, tables, intents, merchants, logger, fetchImpl, concurrency: 4 });
+  const app = buildApi({
+    config: testConfig, logger, pingDb: () => pool.query('SELECT 1'),
+    users, merchants, apiKeys, intents, reports, audit, webhook, intentBell,
+    groupCreator: null, telegramStatus: () => ({ enabled: false }), botInfo: () => ({ id: '1', username: 'test_bot' }),
+  });
+  await app.ready();
+
+  const p = {
+    tables, pool, app, users, merchants, apiKeys, intents, pipeline, webhook, reports, audit, vault, paid, reviews, txBell, intentBell,
+    superadmin: null,
+    chatSeq: 0,
+
+    async ensureSuperadmin() {
+      p.superadmin ??= await users.createSuperadmin({ email: 'root@example.com', name: 'Root', password: 'Root-password-123' });
+      return p.superadmin;
+    },
+
+    /** Merchant + owner (temporary password returned). */
+    async merchant(name, code) {
+      const actor = await p.ensureSuperadmin();
+      const r = await merchants.create({ name, code, owner: { email: `owner@${code}.test`, name: `${name} owner` } }, actor);
+      return { ...r.merchant, ownerUser: r.owner.user, ownerTemp: r.owner.temporaryPassword };
+    },
+
+    /** ABA account linked to its own Telegram group (pairing code flow) and connected. */
+    async account(merchantId, khqr, { label = 'Main', connect = true } = {}) {
+      const actor = await p.ensureSuperadmin();
+      const a = await merchants.createAccount(merchantId, { label, khqr }, actor);
+      const chatId = `-100${String(Date.now()).slice(-6)}${String(++p.chatSeq).padStart(3, '0')}`;
+      const { code } = await merchants.createPairingCode(a.id, merchantId, actor);
+      await merchants.pairChat(code, { chatId, title: `${label} group` });
+      if (connect) await merchants.markAbaConnected(chatId);
+      return { ...(await merchants.accountRow(a.id, merchantId)), chatId };
+    },
+
+    async key(merchantId, opts = {}) {
+      const actor = await p.ensureSuperadmin();
+      const r = await apiKeys.create(merchantId, { name: 'test', ...opts }, actor);
+      return { id: r.key.id, keyId: r.key.key_id, secret: r.secret };
+    },
+
+    /** What the Telegram bot does with an ABA message in a group. */
+    async notify(chatId, { amount, trx = newTrx(), shop = 'BOU BIBI', currency = 'USD', receivedAt = new Date() }) {
+      const link = await merchants.resolveChat(chatId);
+      const r = await pipeline.submit({
+        text: abaText({ amount, trx, shop, currency }), receivedAt, source: 'telegram_bot', tgChatId: String(chatId),
+        tgMessageId: Number(trx.slice(-9)), merchantId: link?.merchantId ?? null, accountId: link?.accountId ?? null,
+        expectedName: link?.khqrName ?? null,
+      });
+      return { ...r, trx };
+    },
+
+    /** Signed merchant API call. */
+    call(key, method, url, body, { headers = {}, timestamp = Math.floor(Date.now() / 1000), nonce = crypto.randomBytes(12).toString('base64url'), remoteAddress } = {}) {
+      const raw = body === undefined ? '' : JSON.stringify(body);
+      const signature = apiSignature(key.secret, { timestamp, nonce, method, path: url, body: raw });
+      return app.inject({
+        method, url, remoteAddress,
+        headers: {
+          'x-api-key': key.keyId, 'x-timestamp': String(timestamp), 'x-nonce': nonce, 'x-signature': signature,
+          ...(raw && { 'content-type': 'application/json' }),
+          ...headers,
+        },
+        ...(raw && { payload: raw }),
+      });
+    },
+
+    /** Console session for a user: signs in, changes a temporary password, passes 2FA. */
+    async session(email, password, { totpCode = null, remoteAddress = '127.0.0.1', newPassword = null } = {}) {
+      const res = await app.inject({ method: 'POST', url: '/admin/api/login', remoteAddress, payload: { email, password } });
+      if (res.statusCode !== 200) throw new Error(`login failed: ${res.body}`);
+      const cookie = res.headers['set-cookie'].split(';')[0];
+      const s = { cookie, csrf: null };
+      if (res.json().mfa_required) {
+        const r = await app.inject({ method: 'POST', url: '/admin/api/login/totp', remoteAddress, headers: { cookie }, payload: { code: totpCode } });
+        if (r.statusCode !== 200) throw new Error(`totp failed: ${r.body}`);
+      }
+      const me = await app.inject({ method: 'GET', url: '/admin/api/me', headers: { cookie } });
+      s.csrf = me.json().csrf;
+      s.user = me.json().user;
+      if (newPassword) {
+        const r = await app.inject({ method: 'POST', url: '/admin/api/me/password', headers: { cookie, 'x-csrf-token': s.csrf }, payload: { current: password, next: newPassword } });
+        if (r.statusCode !== 200) throw new Error(`password change failed: ${r.body}`);
+      }
+      s.get = (url, opts = {}) => app.inject({ method: 'GET', url: `/admin/api${url}`, headers: { cookie, ...opts.headers }, remoteAddress });
+      s.send = (method, url, payload = {}, opts = {}) => app.inject({
+        method, url: `/admin/api${url}`, remoteAddress, payload,
+        headers: { cookie, 'x-csrf-token': s.csrf, ...opts.headers },
+      });
+      return s;
+    },
+
+    async close() {
+      intents.stop();
+      webhook.stop();
+      txBell.close();
+      intentBell.close();
+      await app.close();
+      await pipeline.close(5000);
+      await pool.query(`DROP TABLE IF EXISTS ${Object.values(tables).join(', ')}`);
+      await pool.end();
+    },
+  };
+  return p;
+}
+
+export const later = (ms) => new Promise((r) => setTimeout(r, ms));

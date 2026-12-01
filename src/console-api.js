@@ -1,0 +1,461 @@
+import QRCode from 'qrcode';
+import { can, MERCHANT_PERMISSIONS, ROLES } from './rbac.js';
+import { safeEqual, otpauthUri } from './security.js';
+import { Reports } from './reports.js';
+import { decodeQrImage } from './qrdecode.js';
+import { userActor } from './audit.js';
+
+export class ConsoleError extends Error {
+  constructor(statusCode, code, message) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+const day = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' };
+const idParam = (name) => ({ type: 'object', properties: { [name]: { type: 'integer', minimum: 1 } } });
+
+/**
+ * JSON API behind the admin console (/admin/api/*). Cookie session + CSRF header + Origin check on every
+ * change; role permissions on every route; merchant users can only ever see their own merchant.
+ */
+export function registerConsoleApi(app, deps) {
+  const { config, users, merchants, apiKeys, intents, reports, audit, webhook, groupCreator, telegramStatus, botInfo } = deps;
+  const secure = config.security.cookieSecure;
+  const COOKIE = secure ? '__Host-aba_sid' : 'aba_sid';
+  const maxAge = config.security.sessionMaxHours * 3600;
+
+  const readCookie = (req) => {
+    const m = new RegExp(`(?:^|;\\s*)${COOKIE.replace(/[-_]/g, (c) => `\\${c}`)}=([^;]+)`).exec(req.headers.cookie ?? '');
+    return m ? decodeURIComponent(m[1]) : null;
+  };
+  const setCookie = (reply, value, age) => reply.header('set-cookie',
+    `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict;${secure ? ' Secure;' : ''} Max-Age=${age}`);
+
+  /** Session + CSRF + forced steps (password change, superadmin 2FA). */
+  const session = async (req) => {
+    const token = readCookie(req);
+    const auth = await users.authenticate(token);
+    if (!auth) throw new ConsoleError(401, 'unauthorized', 'กรุณาเข้าสู่ระบบ');
+    if (!auth.session.mfa_ok) throw new ConsoleError(401, 'mfa_required', 'กรุณายืนยันรหัส 2FA');
+    if (req.method !== 'GET' && req.method !== 'HEAD' && !safeEqual(req.headers['x-csrf-token'], auth.session.csrf)) {
+      throw new ConsoleError(403, 'csrf', 'คำขอไม่ถูกต้อง (CSRF) โหลดหน้าใหม่แล้วลองอีกครั้ง');
+    }
+    const opts = req.routeOptions.config ?? {};
+    if (auth.user.must_change_password && !opts.allowPasswordChange) {
+      throw new ConsoleError(403, 'password_change_required', 'ต้องเปลี่ยนรหัสผ่านก่อนใช้งาน');
+    }
+    if (auth.user.is_superadmin && !auth.user.totp_enabled && !opts.allowMfaSetup) {
+      throw new ConsoleError(403, 'mfa_setup_required', 'superadmin ต้องเปิด 2FA ก่อนใช้งาน');
+    }
+    req.user = auth.user;
+    req.session = auth.session;
+    req.token = token;
+  };
+  const need = (permission) => async (req) => {
+    if (!can(req.user, permission)) throw new ConsoleError(403, 'forbidden', 'ไม่มีสิทธิ์ทำรายการนี้');
+  };
+  const superadmin = async (req) => {
+    if (!req.user.is_superadmin) throw new ConsoleError(403, 'forbidden', 'เฉพาะ superadmin');
+  };
+  /** /m/:mid/... : superadmin = any merchant, everyone else = only their own. */
+  const merchantScope = async (req) => {
+    const mid = Number(req.params.mid);
+    if (!req.user.is_superadmin && req.user.merchant_id !== mid) throw new ConsoleError(404, 'not_found', 'ไม่พบข้อมูล');
+    if (!(await merchants.getRow(mid))) throw new ConsoleError(404, 'not_found', 'ไม่พบร้านค้า');
+    req.mid = mid;
+  };
+  const route = (method, url, opts, handler) => app.route({ method, url: `/admin/api${url}`, ...opts, handler });
+
+  // Every change through the console must come from the console's own page (in addition to SameSite=Strict
+  // cookies and the CSRF header): browsers always send Origin on cross-site POSTs.
+  let publicHost = null;
+  try {
+    publicHost = new URL(config.http.publicBaseUrl).host;
+  } catch { /* not set */ }
+  app.addHook('onRequest', async (req) => {
+    if (!req.url.startsWith('/admin/api/') || req.method === 'GET' || req.method === 'HEAD') return;
+    const origin = req.headers.origin;
+    if (!origin) return;
+    let host = null;
+    try {
+      host = new URL(origin).host;
+    } catch { /* invalid */ }
+    const allowed = [req.headers.host, req.headers['x-forwarded-host'], publicHost].filter(Boolean);
+    if (!host || !allowed.includes(host)) throw new ConsoleError(403, 'bad_origin', 'คำขอไม่ถูกต้อง (origin)');
+  });
+  const authed = (...extra) => ({ preHandler: [session, ...extra] });
+  const scoped = (permission, extra = {}) => ({ preHandler: [session, merchantScope, need(permission)], ...extra });
+  const actor = (req) => req.user;
+  const csv = (reply, name, body) => reply
+    .type('text/csv; charset=utf-8')
+    .header('content-disposition', `attachment; filename="${name}"`)
+    .send(body);
+
+  // ---------- sign in / out ----------
+
+  route('POST', '/login', {
+    schema: { body: { type: 'object', required: ['email', 'password'], properties: { email: { type: 'string', maxLength: 200 }, password: { type: 'string', maxLength: 200 } } } },
+  }, async (req, reply) => {
+    const r = await users.login({ email: req.body.email, password: req.body.password, ip: req.ip, userAgent: req.headers['user-agent'] });
+    setCookie(reply, r.token, maxAge);
+    return { ok: true, mfa_required: r.mfaRequired, user: r.user };
+  });
+
+  route('POST', '/login/totp', {
+    schema: { body: { type: 'object', required: ['code'], properties: { code: { type: 'string', maxLength: 10 } } } },
+  }, async (req) => {
+    await users.verifyLoginTotp(readCookie(req), req.body.code, req.ip);
+    return { ok: true };
+  });
+
+  route('POST', '/logout', {}, async (req, reply) => {
+    await users.logout(readCookie(req));
+    setCookie(reply, '', 0);
+    return { ok: true };
+  });
+
+  route('GET', '/me', { ...authed(), config: { allowPasswordChange: true, allowMfaSetup: true } }, async (req) => ({
+    ok: true,
+    user: users.publicUser(req.user),
+    csrf: req.session.csrf,
+    merchant: req.user.merchant_id ? await merchants.get(req.user.merchant_id) : null,
+    features: { auto_groups: Boolean(groupCreator), bot_username: botInfo()?.username ?? null },
+  }));
+
+  route('POST', '/me/password', {
+    ...authed(),
+    config: { allowPasswordChange: true, allowMfaSetup: true },
+    schema: { body: { type: 'object', required: ['current', 'next'], properties: { current: { type: 'string', maxLength: 200 }, next: { type: 'string', maxLength: 200 } } } },
+  }, async (req) => {
+    await users.changePassword(req.user, req.body.current, req.body.next, req.token, req.ip);
+    return { ok: true };
+  });
+
+  route('POST', '/me/totp/setup', { ...authed(), config: { allowMfaSetup: true } }, async (req) => {
+    const { secret, uri } = await users.totpSetup(req.user);
+    return { ok: true, secret, uri };
+  });
+
+  route('GET', '/me/totp/qr.png', { ...authed(), config: { allowMfaSetup: true } }, async (req, reply) => {
+    const fresh = await users.getById(req.user.id);
+    if (fresh.totp_enabled || !fresh.totp_secret_enc) throw new ConsoleError(404, 'not_found', 'ไม่มีการตั้งค่า 2FA ที่รอยืนยัน');
+    const uri = otpauthUri({ secret: users.vault.decrypt(fresh.totp_secret_enc), account: fresh.email, issuer: users.issuer });
+    const png = await QRCode.toBuffer(uri, { type: 'png', margin: 2, width: 320 });
+    return reply.type('image/png').header('cache-control', 'no-store').send(png);
+  });
+
+  route('POST', '/me/totp/enable', {
+    ...authed(),
+    config: { allowMfaSetup: true },
+    schema: { body: { type: 'object', required: ['code'], properties: { code: { type: 'string', maxLength: 10 } } } },
+  }, async (req) => {
+    await users.totpEnable(req.user, req.body.code, req.ip);
+    return { ok: true };
+  });
+
+  route('POST', '/me/totp/disable', {
+    ...authed(),
+    schema: { body: { type: 'object', required: ['password', 'code'], properties: { password: { type: 'string', maxLength: 200 }, code: { type: 'string', maxLength: 10 } } } },
+  }, async (req) => {
+    await users.totpDisable(req.user, req.body.password, req.body.code, req.ip);
+    return { ok: true };
+  });
+
+  route('GET', '/meta', authed(), async () => ({
+    ok: true,
+    permissions: MERCHANT_PERMISSIONS,
+    roles: Object.fromEntries(Object.entries(ROLES).map(([k, v]) => [k, v])),
+  }));
+
+  // ---------- platform (superadmin) ----------
+
+  route('GET', '/global/summary', authed(superadmin), async () => ({ ok: true, data: await reports.summary(null) }));
+
+  route('GET', '/global/report', {
+    ...authed(superadmin),
+    schema: { querystring: { type: 'object', properties: { from: day, to: day } } },
+  }, async (req) => ({ ok: true, ...(await reports.byMerchant(req.query)) }));
+
+  route('GET', '/global/report.csv', {
+    ...authed(superadmin),
+    schema: { querystring: { type: 'object', properties: { from: day, to: day } } },
+  }, async (req, reply) => {
+    const r = await reports.byMerchant(req.query);
+    await audit.record({ actor: userActor(actor(req)), action: 'report.export_global', ip: req.ip, details: r.range });
+    return csv(reply, `report-all-${r.range.from}_${r.range.to}.csv`, Reports.csv(r.rows, [
+      ['code', 'merchant code'], ['name', 'merchant'], ['currency', 'currency'], ['count', 'payments'], ['total', 'total'],
+      ['linked_count', 'linked to orders'], ['linked_total', 'linked total'],
+    ]));
+  });
+
+  route('GET', '/global/daily', {
+    ...authed(superadmin),
+    schema: { querystring: { type: 'object', properties: { from: day, to: day } } },
+  }, async (req) => ({ ok: true, ...(await reports.daily({ merchantId: null, ...req.query })) }));
+
+  route('GET', '/merchants', authed(superadmin), async () => ({ ok: true, data: await merchants.list() }));
+
+  route('POST', '/merchants', {
+    ...authed(superadmin),
+    schema: {
+      body: {
+        type: 'object',
+        required: ['name', 'code', 'owner_email', 'owner_name'],
+        properties: { name: { type: 'string' }, code: { type: 'string' }, owner_email: { type: 'string' }, owner_name: { type: 'string' } },
+      },
+    },
+  }, async (req, reply) => {
+    const r = await merchants.create({ name: req.body.name, code: req.body.code, owner: { email: req.body.owner_email, name: req.body.owner_name } }, actor(req), req.ip);
+    return reply.code(201).send({ ok: true, data: r.merchant, owner: r.owner.user, temporary_password: r.owner.temporaryPassword });
+  });
+
+  route('PATCH', '/merchants/:id', {
+    ...authed(superadmin),
+    schema: { params: idParam('id'), body: { type: 'object', properties: { name: { type: 'string' }, status: { type: 'string', enum: ['active', 'suspended'] } } } },
+  }, async (req) => ({ ok: true, data: await merchants.update(req.params.id, req.body, actor(req), req.ip) }));
+
+  route('GET', '/users', authed(superadmin), async () => ({ ok: true, data: await users.listUsers(null) }));
+
+  route('GET', '/unrouted', authed(superadmin), async () => ({
+    ok: true, data: await reports.transactions({ unrouted: true, limit: 100 }),
+  }));
+
+  route('GET', '/audit', {
+    ...authed(superadmin),
+    schema: { querystring: { type: 'object', properties: { before_id: { type: 'integer', minimum: 1 } } } },
+  }, async (req) => ({ ok: true, data: await audit.list({ beforeId: req.query.before_id, limit: 100 }) }));
+
+  route('GET', '/system', authed(superadmin), async () => ({
+    ok: true,
+    telegram: telegramStatus(),
+    bot: botInfo(),
+    auto_groups: groupCreator ? 'ready' : 'off',
+    uptime_sec: Math.round(process.uptime()),
+  }));
+
+  // ---------- merchant scope ----------
+
+  route('GET', '/m/:mid', scoped('overview.view', { schema: { params: idParam('mid') } }), async (req) => ({
+    ok: true, data: await merchants.get(req.mid),
+  }));
+
+  route('GET', '/m/:mid/summary', scoped('overview.view', { schema: { params: idParam('mid') } }), async (req) => ({
+    ok: true, data: await reports.summary(req.mid),
+  }));
+
+  const txQuery = {
+    type: 'object',
+    properties: {
+      account_id: { type: 'integer', minimum: 1 },
+      from: day,
+      to: day,
+      status: { type: 'string', enum: ['all', 'linked', 'unlinked', 'flagged'], default: 'all' },
+      before_id: { type: 'integer', minimum: 1 },
+      limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+    },
+  };
+  const txArgs = (req) => ({
+    merchantId: req.mid, accountId: req.query.account_id, from: req.query.from, to: req.query.to,
+    status: req.query.status, beforeId: req.query.before_id, limit: req.query.limit,
+  });
+
+  route('GET', '/m/:mid/transactions', scoped('transactions.view', { schema: { params: idParam('mid'), querystring: txQuery } }),
+    async (req) => ({ ok: true, data: await reports.transactions(txArgs(req)) }));
+
+  route('GET', '/m/:mid/transactions.csv', scoped('transactions.export', { schema: { params: idParam('mid'), querystring: txQuery } }),
+    async (req, reply) => {
+      const rows = await reports.transactions({ ...txArgs(req), limit: 10_000 });
+      await audit.record({ actor: userActor(actor(req)), merchantId: req.mid, action: 'transactions.export', ip: req.ip, details: { rows: rows.length } });
+      return csv(reply, `transactions-${req.mid}.csv`, Reports.csv(rows, [
+        ['received_at', 'received at'], ['trx_id', 'Trx ID'], ['apv', 'APV'], ['amount', 'amount'], ['currency', 'currency'],
+        ['payer_name', 'payer'], ['payer_account', 'payer account'], ['method', 'method'], ['account_label', 'ABA account'],
+        ['claimed_ref', 'order'], ['review_flag', 'flag'],
+      ]));
+    });
+
+  route('GET', '/m/:mid/payments', scoped('payments.view', {
+    schema: {
+      params: idParam('mid'),
+      querystring: {
+        type: 'object',
+        properties: {
+          status: { type: 'string', enum: ['pending', 'paid', 'expired', 'cancelled'] },
+          account_id: { type: 'integer', minimum: 1 },
+          before_id: { type: 'integer', minimum: 1 },
+          limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+        },
+      },
+    },
+  }), async (req) => ({
+    ok: true,
+    data: await intents.list({ merchantId: req.mid, status: req.query.status, accountId: req.query.account_id, beforeId: req.query.before_id, limit: req.query.limit }),
+  }));
+
+  route('GET', '/m/:mid/daily', scoped('reports.view', { schema: { params: idParam('mid'), querystring: { type: 'object', properties: { from: day, to: day } } } }),
+    async (req) => ({ ok: true, ...(await reports.daily({ merchantId: req.mid, ...req.query })) }));
+
+  route('GET', '/m/:mid/daily.csv', scoped('reports.export', { schema: { params: idParam('mid'), querystring: { type: 'object', properties: { from: day, to: day } } } }),
+    async (req, reply) => {
+      const r = await reports.daily({ merchantId: req.mid, ...req.query });
+      await audit.record({ actor: userActor(actor(req)), merchantId: req.mid, action: 'report.export', ip: req.ip, details: r.range });
+      return csv(reply, `report-${req.mid}-${r.range.from}_${r.range.to}.csv`, Reports.csv(r.rows, [
+        ['day', 'date'], ['account_label', 'ABA account'], ['currency', 'currency'], ['count', 'payments'], ['total', 'total'],
+        ['linked_count', 'linked to orders'], ['linked_total', 'linked total'],
+      ]));
+    });
+
+  // accounts + Telegram
+  route('GET', '/m/:mid/accounts', scoped('accounts.view', { schema: { params: idParam('mid') } }),
+    async (req) => ({ ok: true, data: await merchants.listAccounts(req.mid) }));
+
+  route('POST', '/m/:mid/accounts', scoped('accounts.manage', {
+    bodyLimit: 8 * 1024 * 1024,
+    schema: {
+      params: idParam('mid'),
+      body: { type: 'object', required: ['label'], properties: { label: { type: 'string' }, khqr: { type: 'string', maxLength: 2000 }, qr_image: { type: 'string', maxLength: 7_500_000 } } },
+    },
+  }), async (req, reply) => {
+    let khqr = req.body.khqr;
+    if (!khqr && req.body.qr_image) {
+      try {
+        khqr = decodeQrImage(Buffer.from(String(req.body.qr_image).replace(/^data:[^,]*,/, ''), 'base64'));
+      } catch (err) {
+        throw new ConsoleError(400, 'invalid_image', err.message);
+      }
+    }
+    if (!khqr) throw new ConsoleError(400, 'invalid_request', 'ต้องแนบรูป QR หรือวางข้อความ KHQR');
+    return reply.code(201).send({ ok: true, data: await merchants.createAccount(req.mid, { label: req.body.label, khqr }, actor(req), req.ip) });
+  });
+
+  route('PATCH', '/m/:mid/accounts/:aid', scoped('accounts.manage', {
+    schema: {
+      params: { type: 'object', properties: { mid: { type: 'integer' }, aid: { type: 'integer' } } },
+      body: { type: 'object', properties: { label: { type: 'string' }, status: { type: 'string', enum: ['active', 'disabled'] }, tg_alerts: { type: 'boolean' } } },
+    },
+  }), async (req) => ({ ok: true, data: await merchants.updateAccount(req.params.aid, req.mid, req.body, actor(req), req.ip) }));
+
+  route('POST', '/m/:mid/accounts/:aid/pairing-code', scoped('accounts.manage', {
+    schema: { params: { type: 'object', properties: { mid: { type: 'integer' }, aid: { type: 'integer' } } } },
+  }), async (req) => ({
+    ok: true, ...(await merchants.createPairingCode(req.params.aid, req.mid, actor(req), req.ip)), bot_username: botInfo()?.username ?? null,
+  }));
+
+  route('POST', '/m/:mid/accounts/:aid/auto-group', scoped('accounts.manage', {
+    schema: { params: { type: 'object', properties: { mid: { type: 'integer' }, aid: { type: 'integer' } } } },
+  }), async (req) => {
+    if (!groupCreator) throw new ConsoleError(409, 'auto_groups_off', 'ยังไม่ได้ตั้งบัญชี Telegram ของระบบ ใช้วิธีรหัสจับคู่แทน');
+    const account = await merchants.accountRow(req.params.aid, req.mid);
+    if (account.tg_chat_id != null) throw new ConsoleError(409, 'already_linked', 'บัญชีนี้ผูกกลุ่มแล้ว');
+    const merchant = await merchants.getRow(req.mid);
+    const group = await groupCreator.createGroup({
+      title: `${merchant.name} · ${account.label} · ABA`,
+      about: `แจ้งเตือนเงินเข้า ABA ของ ${account.khqr_name} (สร้างโดยระบบรับชำระเงิน)`,
+      botUsername: botInfo()?.username,
+    });
+    await audit.record({ actor: userActor(actor(req)), merchantId: req.mid, action: 'account.auto_group', target: group.chatId, ip: req.ip });
+    return { ok: true, data: await merchants.attachCreatedGroup(account.id, req.mid, group) };
+  });
+
+  route('POST', '/m/:mid/accounts/:aid/unlink', scoped('accounts.manage', {
+    schema: { params: { type: 'object', properties: { mid: { type: 'integer' }, aid: { type: 'integer' } } } },
+  }), async (req) => ({ ok: true, data: await merchants.unlinkChat(req.params.aid, req.mid, actor(req), req.ip) }));
+
+  // API keys
+  route('GET', '/m/:mid/api-keys', scoped('api_keys.manage', { schema: { params: idParam('mid') } }),
+    async (req) => ({ ok: true, data: await apiKeys.list(req.mid) }));
+
+  route('POST', '/m/:mid/api-keys', scoped('api_keys.manage', {
+    schema: {
+      params: idParam('mid'),
+      body: { type: 'object', required: ['name'], properties: { name: { type: 'string' }, ip_allowlist: { type: ['array', 'string'] } } },
+    },
+  }), async (req, reply) => {
+    const r = await apiKeys.create(req.mid, req.body, actor(req), req.ip);
+    return reply.code(201).send({ ok: true, data: r.key, secret: r.secret });
+  });
+
+  route('POST', '/m/:mid/api-keys/:kid/revoke', scoped('api_keys.manage', {
+    schema: { params: { type: 'object', properties: { mid: { type: 'integer' }, kid: { type: 'integer' } } } },
+  }), async (req) => {
+    await apiKeys.revoke(req.mid, req.params.kid, actor(req), req.ip);
+    return { ok: true };
+  });
+
+  // webhook
+  route('GET', '/m/:mid/webhook', scoped('webhooks.manage', { schema: { params: idParam('mid') } }), async (req) => {
+    const m = await merchants.get(req.mid);
+    return { ok: true, data: { url: m.webhook_url, secret_set: m.webhook_secret_set } };
+  });
+
+  route('PUT', '/m/:mid/webhook', scoped('webhooks.manage', {
+    schema: { params: idParam('mid'), body: { type: 'object', properties: { url: { type: ['string', 'null'], maxLength: 500 } } } },
+  }), async (req) => {
+    const m = await merchants.setWebhook(req.mid, req.body.url, actor(req), req.ip);
+    return { ok: true, data: { url: m.webhook_url, secret_set: m.webhook_secret_set } };
+  });
+
+  route('POST', '/m/:mid/webhook/rotate', scoped('webhooks.manage', { schema: { params: idParam('mid') } }),
+    async (req) => ({ ok: true, secret: await merchants.rotateWebhookSecret(req.mid, actor(req), req.ip) }));
+
+  route('POST', '/m/:mid/webhook/test', scoped('webhooks.manage', { schema: { params: idParam('mid') } }),
+    async (req) => ({ ok: true, data: await webhook.sendTest(req.mid) }));
+
+  // staff
+  route('GET', '/m/:mid/users', scoped('users.view', { schema: { params: idParam('mid') } }),
+    async (req) => ({ ok: true, data: await users.listUsers(req.mid) }));
+
+  route('POST', '/m/:mid/users', scoped('users.manage', {
+    schema: {
+      params: idParam('mid'),
+      body: {
+        type: 'object',
+        required: ['email', 'name', 'role'],
+        properties: { email: { type: 'string' }, name: { type: 'string' }, role: { type: 'string' }, permissions: { type: 'array', items: { type: 'string' } } },
+      },
+    },
+  }), async (req, reply) => {
+    const r = await users.createUser({ merchantId: req.mid, ...req.body }, actor(req), req.ip);
+    return reply.code(201).send({ ok: true, data: r.user, temporary_password: r.temporaryPassword });
+  });
+
+  route('PATCH', '/m/:mid/users/:uid', scoped('users.manage', {
+    schema: {
+      params: { type: 'object', properties: { mid: { type: 'integer' }, uid: { type: 'integer' } } },
+      body: {
+        type: 'object',
+        properties: { name: { type: 'string' }, role: { type: 'string' }, permissions: { type: 'array', items: { type: 'string' } }, status: { type: 'string', enum: ['active', 'disabled'] } },
+      },
+    },
+  }), async (req) => {
+    const target = await users.getById(req.params.uid);
+    if (!target || target.merchant_id !== req.mid) throw new ConsoleError(404, 'not_found', 'ไม่พบผู้ใช้');
+    return { ok: true, data: await users.updateUser(req.params.uid, req.body, actor(req), req.ip) };
+  });
+
+  route('POST', '/m/:mid/users/:uid/reset-password', scoped('users.manage', {
+    schema: { params: { type: 'object', properties: { mid: { type: 'integer' }, uid: { type: 'integer' } } } },
+  }), async (req) => {
+    const target = await users.getById(req.params.uid);
+    if (!target || target.merchant_id !== req.mid) throw new ConsoleError(404, 'not_found', 'ไม่พบผู้ใช้');
+    return { ok: true, temporary_password: await users.resetPassword(req.params.uid, actor(req), req.ip) };
+  });
+
+  route('GET', '/m/:mid/audit', scoped('audit.view', {
+    schema: { params: idParam('mid'), querystring: { type: 'object', properties: { before_id: { type: 'integer', minimum: 1 } } } },
+  }), async (req) => ({ ok: true, data: await audit.list({ merchantId: req.mid, beforeId: req.query.before_id, limit: 100 }) }));
+
+  // manual link (platform staff only: merchants can only create payment requests via the API)
+  route('POST', '/m/:mid/payments/match', {
+    preHandler: [session, merchantScope, superadmin],
+    schema: {
+      params: idParam('mid'),
+      body: { type: 'object', required: ['order_ref', 'trx_id'], properties: { order_ref: { type: 'string', maxLength: 100 }, trx_id: { type: 'string', maxLength: 40 }, force: { type: 'boolean', default: false } } },
+    },
+  }, async (req) => {
+    const intent = await intents.manualMatch(req.mid, req.body.order_ref.trim(), req.body.trx_id.trim(), { force: req.body.force });
+    await audit.record({ actor: userActor(actor(req)), merchantId: req.mid, action: 'payment.manual_link', target: intent.order_ref, ip: req.ip, details: { trx_id: req.body.trx_id, force: req.body.force } });
+    return { ok: true, data: intent };
+  });
+}

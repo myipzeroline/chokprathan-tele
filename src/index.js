@@ -6,11 +6,17 @@ import { Repo } from './repo.js';
 import { Doorbell } from './doorbell.js';
 import { IngestPipeline } from './pipeline.js';
 import { buildApi } from './api.js';
-import { TelegramCollector, telegramConfigProblem } from './telegram.js';
 import { TelegramBotCollector, TelegramBotApi, telegramBotConfigProblem } from './telegram-bot.js';
+import { TelegramGroupCreator, groupCreatorProblem } from './tg-system.js';
 import { PaymentIntents } from './intents.js';
 import { WebhookDispatcher } from './webhook.js';
 import { TelegramAlerts } from './alerts.js';
+import { createVault } from './security.js';
+import { AuditLog } from './audit.js';
+import { UserService } from './users.js';
+import { MerchantService } from './merchants.js';
+import { ApiKeyService } from './apikeys.js';
+import { Reports } from './reports.js';
 
 const logger = pino({ level: config.logLevel });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -23,114 +29,146 @@ const fatal = (msg) => {
   logger.fatal(msg);
   process.exit(1);
 };
-if (!config.http.apiToken) fatal('API_TOKEN is not set in .env');
-if (config.webhook.url && config.webhook.secret.length < 16) fatal('WEBHOOK_SECRET (16+ chars) is required when WEBHOOK_URL is set');
 
-// Staff alerts in Telegram (optional): paid orders, payments that need review, unreadable ABA messages
-const alerts = config.tg.botToken && config.alerts.chatId
-  ? new TelegramAlerts({ api: new TelegramBotApi(config.tg.botToken), chatId: config.alerts.chatId, logger })
-  : null;
+let vault;
+try {
+  vault = createVault(config.security.masterKey);
+} catch (err) {
+  fatal(`MASTER_KEY: ${err.message}. Create one with: npm run genkey`);
+}
 
 const tables = tableNames();
+const tz = config.db.tzOffsetMinutes;
 const pool = createPool(config.db);
-const repo = new Repo(pool, { tables, tzOffsetMinutes: config.db.tzOffsetMinutes });
-const doorbell = new Doorbell();
-const pipeline = new IngestPipeline({
-  repo, doorbell, logger, tzOffsetMinutes: config.aba.tzOffsetMinutes, onUnparsed: (m) => alerts?.unparsed(m),
-});
 
 for (let attempt = 1; ; attempt++) {
   try {
-    await migrate(pool, tables); // CREATE TABLE IF NOT EXISTS: safe on every start
+    // CREATE TABLE IF NOT EXISTS + idempotent upgrades: safe on every start. A single-shop install
+    // (KHQR_TEMPLATE + TG_CHAT_IDS) becomes merchant #1 the first time.
+    await migrate(pool, tables, {
+      bootstrap: { khqrTemplate: config.intents.khqrTemplate, tgChatIds: config.tg.chatIds, logger },
+    });
     break;
   } catch (err) {
+    if (attempt >= 3 && !/ECONN|ETIMEDOUT|EHOSTUNREACH|ENOTFOUND|ER_CON_COUNT|pool timeout/i.test(`${err.code} ${err.message}`)) {
+      fatal(`database migration failed: ${err.message}`);
+    }
     logger.error({ err, attempt }, 'database not reachable, retrying in 5s');
     await sleep(5000);
   }
 }
 
-// Payment requests (unique amount + one-time KHQR) -> automatic matching, webhook, alerts
+const botApi = config.tg.botToken ? new TelegramBotApi(config.tg.botToken) : null;
+const alerts = botApi ? new TelegramAlerts({ api: botApi, platformChatId: config.alerts.chatId, logger }) : null;
+
+const audit = new AuditLog({ pool, tables, logger, tzOffsetMinutes: tz });
+const users = new UserService({ pool, tables, vault, settings: config.security, tzOffsetMinutes: tz, logger, audit, issuer: 'ABA Payments' });
+const merchants = new MerchantService({ pool, tables, vault, tzOffsetMinutes: tz, logger, audit, users });
+const apiKeys = new ApiKeyService({ pool, tables, vault, settings: config.security, tzOffsetMinutes: tz, logger, audit });
+const reports = new Reports({ pool, tables, tzOffsetMinutes: tz });
+
+const repo = new Repo(pool, { tables, tzOffsetMinutes: tz });
+const doorbell = new Doorbell();
+const pipeline = new IngestPipeline({
+  repo, doorbell, logger, tzOffsetMinutes: config.aba.tzOffsetMinutes, onUnparsed: (m) => alerts?.unparsed(m),
+});
+
+const merchantName = async (id) => (id ? (await merchants.getRow(id).catch(() => null))?.name ?? null : null);
+
+// Payment requests (unique amount per ABA account + one-time KHQR) -> automatic matching, webhook, alerts
 const intentBell = new Doorbell();
 let webhook = null;
-let intents = null;
-if (config.intents.khqrTemplate) {
-  try {
-    intents = new PaymentIntents({
-      pool, tables, logger,
-      tzOffsetMinutes: config.db.tzOffsetMinutes,
-      template: config.intents.khqrTemplate,
-      settings: { ...config.intents, webhook: Boolean(config.webhook.url) },
-      publicBaseUrl: config.http.publicBaseUrl,
-      bell: intentBell,
-      txBell: doorbell,
-      hooks: {
-        onPaid: (intent, tx) => {
-          webhook?.kick();
-          if (config.alerts.onPaid) alerts?.paid(intent, tx);
-        },
-        onReview: (r) => alerts?.review(r),
-      },
-    });
-  } catch (err) {
-    fatal(`KHQR_TEMPLATE is not usable: ${err.message}`);
-  }
-  if (config.webhook.url) {
-    webhook = new WebhookDispatcher({
-      pool, tables, intents, logger, url: config.webhook.url, secret: config.webhook.secret,
-      onGiveUp: (intent, err) => alerts?.webhookFailed(intent, err),
-    });
-  }
-} else {
-  logger.warn('KHQR_TEMPLATE not set: payment requests (/api/payment-intents, /pay) are disabled');
-}
+const intents = new PaymentIntents({
+  pool, tables, logger,
+  tzOffsetMinutes: tz,
+  settings: config.intents,
+  publicBaseUrl: config.http.publicBaseUrl,
+  bell: intentBell,
+  txBell: doorbell,
+  hooks: {
+    onPaid: (intent, tx) => {
+      webhook?.kick();
+      if (!alerts) return;
+      merchants.accountRow(intent.account_id, intent.merchant_id)
+        .then((a) => {
+          if (a.tg_chat_id != null && a.tg_alerts) alerts.paid(String(a.tg_chat_id), intent, tx);
+        })
+        .catch((err) => logger.warn({ err: err.message }, 'paid alert skipped'));
+    },
+    onReview: (r) => {
+      if (!alerts) return;
+      merchantName(r.transaction.merchant_id).then((name) => alerts.review({ ...r, merchantName: name }));
+    },
+  },
+});
+webhook = new WebhookDispatcher({
+  pool, tables, intents, merchants, logger, allowPrivate: config.webhook.allowPrivate,
+  onGiveUp: (intent, err) => {
+    if (alerts) merchantName(intent.merchant_id).then((name) => alerts.webhookFailed(intent, err, name));
+  },
+});
 
-// Telegram sources: bot mode (recommended) and/or user mode. Running both is safe: duplicates are ignored.
-const collectors = [];
+// Telegram: one platform bot in every merchant's ABA group (routes each message by chat id)
+let collector = null;
 if (config.tg.botToken) {
   const problem = telegramBotConfigProblem(config.tg);
-  if (problem) logger.warn(`Telegram bot mode disabled: ${problem}`);
-  else collectors.push(new TelegramBotCollector({ config, pipeline, logger }));
+  if (problem) logger.warn(`Telegram bot disabled: ${problem}`);
+  else collector = new TelegramBotCollector({ config, pipeline, merchants, logger, api: botApi });
+} else {
+  logger.warn('TG_BOT_TOKEN not set: no ABA notifications will be read');
 }
-if (config.tg.apiId || config.tg.apiHash) {
-  const problem = telegramConfigProblem(config.tg);
-  if (problem) logger.warn(`Telegram user mode disabled: ${problem}`);
-  else collectors.push(new TelegramCollector({ config, pipeline, repo, logger }));
-}
-if (!collectors.length) {
-  logger.warn('No Telegram source running: set TG_BOT_TOKEN (recommended) or TG_API_ID/TG_API_HASH. POST /api/ingest still works.');
-}
-const telegramStatus = () =>
-  (collectors.length ? Object.fromEntries(collectors.map((c) => [c.name, c.status()])) : { enabled: false });
+const telegramStatus = () => (collector ? { bot: collector.status() } : { enabled: false });
+const botInfo = () => (collector?.me ? { id: String(collector.me.id), username: collector.me.username } : null);
 
-const app = buildApi({ config, repo, pipeline, doorbell, telegramStatus, intents, intentBell, logger });
+// Optional: a system Telegram account that creates a group per ABA account automatically
+let groupCreator = null;
+const creatorProblem = groupCreatorProblem(config.tg);
+if (creatorProblem) logger.info(`automatic Telegram groups off (${creatorProblem}); merchants link groups with a pairing code`);
+else groupCreator = new TelegramGroupCreator({ config, logger });
+
+const app = buildApi({
+  config, logger,
+  pingDb: () => pool.query('SELECT 1'),
+  users, merchants, apiKeys, intents, reports, audit, webhook, intentBell, groupCreator, telegramStatus, botInfo,
+});
 await app.listen({ host: config.http.host, port: config.http.port });
-intents?.start();
-webhook?.start();
+intents.start();
+webhook.start();
 
-async function startCollector(collector, attempt = 1) {
+const superadmin = await users.superadmin().catch(() => null);
+if (!superadmin) logger.warn('no superadmin yet: create one on the server with  npm run superadmin -- --email you@example.com');
+
+async function startCollector(attempt = 1) {
   try {
     await collector.start();
   } catch (err) {
-    logger.error({ err, mode: collector.name, attempt }, 'Telegram collector failed to start');
+    logger.error({ err, attempt }, 'Telegram bot failed to start');
     collector.state.lastError = `${new Date().toISOString()} start failed: ${err.message}`;
-    const needsHuman = err.fatal || err.code === 401
-      || /not logged in|AUTH_KEY|SESSION_REVOKED|USER_DEACTIVATED/i.test(err.message ?? '');
-    if (!needsHuman) setTimeout(() => startCollector(collector, attempt + 1), Math.min(60_000, 5000 * attempt));
+    const needsHuman = err.fatal || err.code === 401;
+    if (!needsHuman) setTimeout(() => startCollector(attempt + 1), Math.min(60_000, 5000 * attempt));
   }
 }
-for (const collector of collectors) startCollector(collector);
+if (collector) startCollector();
+
+// housekeeping: expired sessions, used API signatures, old idempotency records
+const cleanup = setInterval(() => {
+  users.cleanupSessions().catch((err) => logger.warn({ err: err.message }, 'session cleanup failed'));
+  apiKeys.cleanup().catch((err) => logger.warn({ err: err.message }, 'api cleanup failed'));
+}, 10 * 60_000);
 
 let stopping = false;
 async function shutdown(signal) {
   if (stopping) return;
   stopping = true;
   logger.info({ signal }, 'shutting down');
+  clearInterval(cleanup);
   doorbell.close(); // answer pending long-polls right away
   intentBell.close();
-  intents?.stop();
-  webhook?.stop();
+  intents.stop();
+  webhook.stop();
   await Promise.race([alerts?.flush(), sleep(3000)]);
-  await Promise.all(collectors.map((c) => c.stop()));
+  await collector?.stop();
+  await groupCreator?.stop();
   await app.close();
   await pipeline.close(10_000); // flush anything still queued
   await pool.end().catch(() => {});

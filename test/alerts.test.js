@@ -16,31 +16,49 @@ function fakeApi({ rateLimitFirst = 0 } = {}) {
         limited--;
         throw Object.assign(new Error('Too Many Requests: retry after 0'), { code: 429, retryAfter: 0 });
       }
-      sent.push(params.text);
+      sent.push({ chat: params.chat_id, text: params.text });
       return true;
     },
   };
 }
+const logger = pino({ level: 'silent' });
 
-test('paid alerts close together become one summary message', async () => {
+test('paid alerts close together become one summary message per group', async () => {
   const api = fakeApi();
-  const alerts = new TelegramAlerts({ api, chatId: '-100', logger: pino({ level: 'silent' }), batchMs: 50 });
-  alerts.paid(intent(1), { payer_name: 'A' });
-  alerts.paid(intent(2, '1.18'), { payer_name: 'B' });
-  alerts.paid(intent(3, '1.17'), { payer_name: 'C' });
+  const alerts = new TelegramAlerts({ api, platformChatId: '-100', logger, batchMs: 50 });
+  alerts.paid('-1001', intent(1), { payer_name: 'A' });
+  alerts.paid('-1001', intent(2, '1.18'), { payer_name: 'B' });
+  alerts.paid('-1001', intent(3, '1.17'), { payer_name: 'C' });
+  alerts.paid('-1002', intent(4), { payer_name: 'D' }); // another merchant's group
   await delay(120);
   await alerts.flush();
-  assert.equal(api.sent.length, 1);
-  assert.match(api.sent[0], /ชำระแล้ว 3 order \(รวม \$3\.54\)/);
-  assert.match(api.sent[0], /#2 \$1\.18 B/);
+  assert.equal(api.sent.length, 2);
+  const first = api.sent.find((m) => m.chat === '-1001');
+  assert.match(first.text, /ชำระแล้ว 3 order \(รวม \$3\.54\)/);
+  assert.match(first.text, /#2 \$1\.18 B/);
+  assert.match(api.sent.find((m) => m.chat === '-1002').text, /order #4/);
 });
 
 test('a single paid alert keeps the detailed format; 429 is retried, not dropped', async () => {
   const api = fakeApi({ rateLimitFirst: 2 });
-  const alerts = new TelegramAlerts({ api, chatId: '-100', logger: pino({ level: 'silent' }), batchMs: 10 });
-  alerts.paid(intent(7), { payer_name: 'SOK DARA', payer_account: '*123' });
+  const alerts = new TelegramAlerts({ api, platformChatId: '-100', logger, batchMs: 10 });
+  alerts.paid('-1001', intent(7), { payer_name: 'SOK DARA', payer_account: '*123' });
   await delay(40);
   await alerts.flush();
   assert.equal(api.sent.length, 1);
-  assert.match(api.sent[0], /order #7\n\$1\.19 \(ราคา \$1\.20\)\nจาก SOK DARA \(\*123\)\nTrx T7/);
+  assert.match(api.sent[0].text, /order #7\n\$1\.19 \(ราคา \$1\.20\)\nจาก SOK DARA \(\*123\)\nTrx T7/);
+});
+
+test('reviews and failures go to the platform chat only; no chat configured = nothing sent', async () => {
+  const api = fakeApi();
+  const alerts = new TelegramAlerts({ api, platformChatId: '-100', logger });
+  await alerts.review({ transaction: { amount: '5.00', currency: 'USD', trx_id: 'X1', payer_name: 'P' }, intent: null, reason: 'unrouted', merchantName: null });
+  await alerts.review({ transaction: { amount: '5.00', currency: 'USD', trx_id: 'X2' }, intent: null, reason: 'merchant_mismatch', merchantName: 'Shop A' });
+  assert.deepEqual(api.sent.map((m) => m.chat), ['-100', '-100']);
+  assert.match(api.sent[0].text, /ยังไม่ได้ผูก/);
+  assert.match(api.sent[1].text, /ร้าน: Shop A/);
+
+  const quiet = new TelegramAlerts({ api: fakeApi(), platformChatId: '', logger });
+  await quiet.review({ transaction: { amount: '1.00', currency: 'USD', trx_id: 'X3' }, intent: null, reason: 'no_order' });
+  assert.equal(quiet.api.sent.length, 0);
 });

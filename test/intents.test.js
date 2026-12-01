@@ -1,317 +1,290 @@
-// Integration test: payment requests end-to-end against the MariaDB in .env (throw-away zzti_<pid>_* tables).
+// Payment requests + automatic matching for many merchants, against the MariaDB in .env (throw-away tables).
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
 
-process.env.DB_TABLE_PREFIX = `zzti_${process.pid}_`;
-process.env.API_TOKEN = 'test-api-token';
-process.env.INGEST_TOKEN = 'test-ingest-token';
-
-const { config, tableNames } = await import('../src/config.js');
-const { createPool } = await import('../src/db.js');
-const { migrate } = await import('../src/schema.js');
-const { Repo } = await import('../src/repo.js');
-const { Doorbell } = await import('../src/doorbell.js');
-const { IngestPipeline } = await import('../src/pipeline.js');
-const { PaymentIntents } = await import('../src/intents.js');
-const { WebhookDispatcher, signWebhook } = await import('../src/webhook.js');
+const { startPlatform, SHOP_QR_USD, makeKhqr, later } = await import('./helpers/platform.js');
 const { decodeKhqr } = await import('../src/khqr.js');
-const { buildApi } = await import('../src/api.js');
-const { default: pino } = await import('pino');
+const { signWebhook } = await import('../src/webhook.js');
 
-// BOU BIBI's printed USD KHQR
-const SHOP_QR_USD = '00020101021130510016abaakhppxxx@abaa01151251011071351770208ABA Bank5204581453038405802KH5908BOU BIBI'
-  + '6010PHNOM PENH624268380010PAYWAY@ABA010714919800209031985503630428FB';
-
-const tables = tableNames();
-const pool = createPool({ ...config.db, poolSize: 5 });
-const logger = pino({ level: 'silent' });
-const paidEvents = [];
-const reviews = [];
-let app;
-let intents;
-let txBell;
+const hooks = [];
+let P;
 let dbOk = true;
-
-const API = { authorization: 'Bearer test-api-token' };
-const RUN = String(Date.now()).slice(-7);
-const ref = (s) => `${s}-${RUN}`;
-const create = (payload) => app.inject({ method: 'POST', url: '/api/payment-intents', headers: API, payload });
-const getIntent = (orderRef, wait = 0) => app.inject({ method: 'GET', url: `/api/payment-intents/${orderRef}?wait=${wait}`, headers: API });
-const pay = (amount, trx, receivedAt) => app.inject({
-  method: 'POST',
-  url: '/api/ingest',
-  headers: { authorization: 'Bearer test-ingest-token' },
-  payload: {
-    text: `$${amount} paid by TEST PAYER (*999) on Dec 01, 09:00 AM via ABA PAY at BOU BIBI. Trx. ID: ${trx}, APV: 1.`,
-    ...(receivedAt && { received_at: receivedAt }),
-  },
-});
-const later = (ms, fn) => new Promise((r) => setTimeout(r, ms)).then(fn);
-const publicId = (intent) => intent.pay_url.split('/pay/')[1];
+let A; // merchant A + its account
+let B; // merchant B + its account (same shop name, different ABA account)
+let actor;
 
 before(async () => {
   try {
-    await migrate(pool, tables);
+    P = await startPlatform(`zzti_${process.pid}_`, {
+      fetchImpl: async (url, init) => {
+        const event = JSON.parse(init.body);
+        const fail = event.data?.order_ref === 'hooked' && !hooks.some((h) => h.event.id === event.id); // first try fails
+        hooks.push({ url, init, event });
+        return { ok: !fail, status: fail ? 500 : 200 };
+      },
+    });
   } catch (err) {
     dbOk = false;
     console.warn(`MariaDB not reachable, skipping: ${err.message}`);
     return;
   }
-  const repo = new Repo(pool, { tables, tzOffsetMinutes: config.db.tzOffsetMinutes });
-  txBell = new Doorbell();
-  const intentBell = new Doorbell();
-  const pipeline = new IngestPipeline({ repo, doorbell: txBell, logger, tzOffsetMinutes: config.aba.tzOffsetMinutes });
-  intents = new PaymentIntents({
-    pool, tables, logger,
-    tzOffsetMinutes: config.db.tzOffsetMinutes,
-    template: SHOP_QR_USD,
-    settings: { slots: 10, graceSec: 60, reviewAfterSec: 0, webhook: true },
-    publicBaseUrl: 'http://pay.test',
-    bell: intentBell,
-    txBell,
-    hooks: { onPaid: (intent, tx) => paidEvents.push({ intent, tx }), onReview: (r) => reviews.push(r) },
-  });
-  app = buildApi({ config, repo, pipeline, doorbell: txBell, intents, intentBell, logger });
-  await app.ready();
+  actor = await P.ensureSuperadmin();
+  const ma = await P.merchant('Shop A', 'shop-a');
+  const mb = await P.merchant('Shop B', 'shop-b');
+  A = { m: ma, acct: await P.account(ma.id, SHOP_QR_USD) };
+  B = { m: mb, acct: await P.account(mb.id, makeKhqr('125101107900001', 'BOU BIBI')) };
 });
 
 after(async () => {
-  await app?.close();
-  if (dbOk) await pool.query(`DROP TABLE IF EXISTS ${tables.tx}, ${tables.unparsed}, ${tables.intents}`);
-  await pool.end();
+  if (dbOk) await P.close();
 });
 
-test('orders with the same total get different amounts and a valid locked KHQR', async (t) => {
+const create = (who, input) => P.intents.create({ merchantId: who.m.id, account: who.acct, input, createdVia: 'test' }).then((r) => r.intent);
+const rowOf = async (trx) => (await P.pool.query(`SELECT * FROM ${P.tables.tx} WHERE trx_id = ?`, [trx]))[0];
+const statusOf = async (who, orderRef) => (await P.intents.getByOrderRef(who.m.id, orderRef)).status;
+
+test('orders with the same total get different amounts and a KHQR locked to that amount and account', async (t) => {
   if (!dbOk) return t.skip();
-  const got = [];
-  for (const n of [1, 2, 3]) {
-    const r = await create({ order_ref: ref(`A${n}`), amount: '1.20' });
-    assert.equal(r.statusCode, 201, r.body);
-    got.push(r.json().data);
+  const list = [];
+  for (const n of [1, 2, 3]) list.push(await create(A, { order_ref: `same-${n}`, amount: '1.20', currency: 'USD' }));
+  assert.deepEqual(list.map((i) => i.pay_amount), ['1.19', '1.18', '1.17']);
+  for (const i of list) {
+    const qr = decodeKhqr(i.qr_string);
+    assert.equal(qr.amount, i.pay_amount);
+    assert.equal(qr.merchantId ?? qr.accountId, A.acct.khqr_identity);
+    assert.match(i.pay_url, /^http:\/\/pay\.test\/pay\/[A-Za-z0-9_-]{22}$/);
   }
-  assert.deepEqual(got.map((i) => i.pay_amount), ['1.19', '1.18', '1.17']);
-  const qr = decodeKhqr(got[0].qr_string);
-  assert.equal(qr.crcValid, true);
-  assert.equal(qr.dynamic, true);
-  assert.equal(qr.currency, 'USD');
-  assert.equal(qr.amount, '1.19');
-  assert.equal(qr.merchantId, '125101107135177');
-  assert.match(got[0].pay_url, /^http:\/\/pay\.test\/pay\/[A-Za-z0-9_-]{22}$/);
-  assert.equal(got[0].adjustment, '-0.01');
 });
 
-test('same order again is idempotent; a changed total gets a new amount', async (t) => {
+test('two merchants may use the same order ref and amount: each payment only pays the order of its own account', async (t) => {
   if (!dbOk) return t.skip();
-  const again = await create({ order_ref: ref('A1'), amount: 1.2 });
-  assert.equal(again.statusCode, 200);
-  assert.equal(again.json().created, false);
-  assert.equal(again.json().data.pay_amount, '1.19');
-  const changed = (await create({ order_ref: ref('A1'), amount: '2.00' })).json().data;
-  assert.equal(changed.amount, '2.00');
-  assert.equal(changed.pay_amount, '1.99');
+  const a = await create(A, { order_ref: 'ORDER-1', amount: '7.00' });
+  const b = await create(B, { order_ref: 'ORDER-1', amount: '7.00' });
+  assert.equal(a.pay_amount, b.pay_amount, 'separate accounts: amounts are unique per account, not globally');
+  assert.notEqual(a.id, b.id);
+
+  await P.notify(A.acct.chatId, { amount: a.pay_amount });
+  await P.intents.runOnce();
+  assert.equal(await statusOf(A, 'ORDER-1'), 'paid');
+  assert.equal(await statusOf(B, 'ORDER-1'), 'pending', "A's payment must never pay B's order");
+
+  await P.notify(B.acct.chatId, { amount: b.pay_amount });
+  await P.intents.runOnce();
+  assert.equal(await statusOf(B, 'ORDER-1'), 'paid');
 });
 
-test('a customer cannot hold more than 3 unpaid requests', async (t) => {
+test('a notification whose shop name does not match the account QR is flagged and never matched', async (t) => {
   if (!dbOk) return t.skip();
-  for (const n of [1, 2, 3]) assert.equal((await create({ order_ref: ref(`C${n}`), amount: '3.00', customer_ref: `cust-${RUN}` })).statusCode, 201);
-  const fourth = await create({ order_ref: ref('C4'), amount: '3.00', customer_ref: `cust-${RUN}` });
-  assert.equal(fourth.statusCode, 429);
-  assert.equal(fourth.json().error, 'too_many_pending');
+  const i = await create(A, { order_ref: 'mismatch-1', amount: '3.00' });
+  const { trx } = await P.notify(A.acct.chatId, { amount: i.pay_amount, shop: 'SOMEONE ELSE' });
+  await P.intents.runOnce();
+  assert.equal(await statusOf(A, 'mismatch-1'), 'pending');
+  assert.equal((await rowOf(trx)).review_flag, 'merchant_mismatch');
+  assert.ok(P.reviews.some((r) => r.transaction.trx_id === trx && r.reason === 'merchant_mismatch'));
+  // platform staff can still link it after checking
+  const linked = await P.intents.manualMatch(A.m.id, 'mismatch-1', trx);
+  assert.equal(linked.status, 'paid');
+  assert.equal(linked.matched_by, 'manual');
 });
 
-test('bank notification links to the order automatically; long-poll answers right away', async (t) => {
+test('a payment in a group that is not linked yet is "unrouted"; linking the group attaches it to that account', async (t) => {
   if (!dbOk) return t.skip();
-  const intent = (await create({ order_ref: ref('M1'), amount: '5.00' })).json().data;
-  assert.equal(intent.pay_amount, '4.99');
-  const unsubscribe = txBell.subscribe(() => intents.kick());
-  const started = Date.now();
-  const [res] = await Promise.all([getIntent(ref('M1'), 10), later(300, () => pay('4.99', `${RUN}01`))]);
-  unsubscribe();
-  const body = res.json().data;
-  assert.equal(body.status, 'paid');
-  assert.equal(body.trx_id, `${RUN}01`);
-  assert.equal(body.matched_by, 'auto');
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started}ms`);
-  const [tx] = await pool.query(`SELECT claimed_ref FROM ${tables.tx} WHERE trx_id = ?`, [`${RUN}01`]);
-  assert.equal(tx.claimed_ref, ref('M1'));
-  const event = paidEvents.find((e) => e.intent.order_ref === ref('M1'));
-  assert.equal(event.tx.payer_name, 'TEST PAYER');
+  const chatId = '-1009990001112';
+  const { trx } = await P.notify(chatId, { amount: '4.44' });
+  let row = await rowOf(trx);
+  assert.equal(row.merchant_id, null);
+  await P.intents.runOnce();
+  assert.ok(P.reviews.some((r) => r.transaction.trx_id === trx && r.reason === 'unrouted'));
+
+  const acct = await P.merchants.createAccount(B.m.id, { label: 'Second', khqr: makeKhqr('125101107900002', 'BOU BIBI') }, actor);
+  const { code } = await P.merchants.createPairingCode(acct.id, B.m.id, actor);
+  await P.merchants.pairChat(code, { chatId, title: 'B second' });
+  row = await rowOf(trx);
+  assert.deepEqual([row.merchant_id, row.account_id], [B.m.id, acct.id]);
+  // the same group cannot be linked to a second account (no cross-account mix-ups)
+  const other = await P.merchants.createAccount(A.m.id, { label: 'A2', khqr: makeKhqr('125101107900003', 'BOU BIBI') }, actor);
+  const second = await P.merchants.createPairingCode(other.id, A.m.id, actor);
+  await assert.rejects(P.merchants.pairChat(second.code, { chatId, title: 'again' }), (err) => err.code === 'chat_in_use');
+  // and one ABA account (QR) belongs to one merchant only
+  await assert.rejects(P.merchants.createAccount(B.m.id, { label: 'dup', khqr: SHOP_QR_USD }, actor), (err) => err.code === 'account_exists');
 });
 
 test('a payment made before the order existed is not linked', async (t) => {
   if (!dbOk) return t.skip();
-  await pay('6.99', `${RUN}02`, new Date(Date.now() - 120_000).toISOString());
-  const intent = (await create({ order_ref: ref('B1'), amount: '7.00' })).json().data;
-  assert.equal(intent.pay_amount, '6.99');
-  await intents.runOnce();
-  assert.equal((await getIntent(ref('B1'))).json().data.status, 'pending');
+  const { trx } = await P.notify(A.acct.chatId, { amount: '5.49', receivedAt: new Date(Date.now() - 60_000) });
+  await create(A, { order_ref: 'late-order', amount: '5.50' });
+  await P.intents.runOnce();
+  assert.equal(await statusOf(A, 'late-order'), 'pending');
+  assert.equal((await rowOf(trx)).intent_id, null);
 });
 
-test('wrong amount is not linked but reported; staff can link it by hand', async (t) => {
+test('wrong amount is not linked but reported; staff can link it by hand with force', async (t) => {
   if (!dbOk) return t.skip();
-  await create({ order_ref: ref('W1'), amount: '8.00' }); // pay 7.99
-  await pay('8.00', `${RUN}03`); // customer paid the full price instead
-  await intents.runOnce();
-  assert.equal((await getIntent(ref('W1'))).json().data.status, 'pending');
-  const review = reviews.find((r) => r.transaction.trx_id === `${RUN}03`);
-  assert.equal(review.reason, 'paid_full_price');
-  assert.equal(review.intent.order_ref, ref('W1'));
-
-  const manual = await app.inject({ method: 'POST', url: `/api/payment-intents/${ref('W1')}/match`, headers: API, payload: { trx_id: `${RUN}03` } });
-  assert.equal(manual.statusCode, 200, manual.body);
-  assert.equal(manual.json().data.matched_by, 'manual');
-
-  await create({ order_ref: ref('W2'), amount: '9.00' });
-  await pay('8.50', `${RUN}04`);
-  const refused = await app.inject({ method: 'POST', url: `/api/payment-intents/${ref('W2')}/match`, headers: API, payload: { trx_id: `${RUN}04` } });
-  assert.equal(refused.statusCode, 409);
-  assert.equal(refused.json().error, 'amount_mismatch');
-  const forced = await app.inject({ method: 'POST', url: `/api/payment-intents/${ref('W2')}/match`, headers: API, payload: { trx_id: `${RUN}04`, force: true } });
-  assert.equal(forced.statusCode, 200);
+  const i = await create(A, { order_ref: 'full-price', amount: '9.00' });
+  const { trx } = await P.notify(A.acct.chatId, { amount: '9.00' }); // customer typed the round price
+  await P.intents.runOnce();
+  assert.equal(await statusOf(A, 'full-price'), 'pending');
+  assert.ok(P.reviews.some((r) => r.transaction.trx_id === trx && r.reason === 'paid_full_price' && r.intent.order_ref === 'full-price'));
+  const odd = await P.notify(A.acct.chatId, { amount: '8.50' });
+  await assert.rejects(P.intents.manualMatch(A.m.id, 'full-price', odd.trx), (err) => err.code === 'amount_mismatch');
+  const linked = await P.intents.manualMatch(A.m.id, 'full-price', trx);
+  assert.equal(linked.status, 'paid');
+  assert.equal(i.order_ref, linked.order_ref);
+  // payments of another ABA account can never be linked, not even by hand
+  const foreign = await P.notify(B.acct.chatId, { amount: '2.22' });
+  await create(A, { order_ref: 'foreign', amount: '2.23' });
+  await assert.rejects(P.intents.manualMatch(A.m.id, 'foreign', foreign.trx, { force: true }), (err) => err.code === 'wrong_account');
 });
 
-test('late payment after expiry is not linked and is reported', async (t) => {
+test('late payment after expiry (+grace) is not linked and is reported', async (t) => {
   if (!dbOk) return t.skip();
-  await create({ order_ref: ref('E1'), amount: '10.00' }); // pay 9.99
-  await pool.query(`UPDATE ${tables.intents} SET expires_at = NOW(3) - INTERVAL 5 MINUTE WHERE order_ref = ?`, [ref('E1')]);
-  await intents.runOnce();
-  await pay('9.99', `${RUN}05`);
-  await intents.runOnce();
-  assert.equal((await getIntent(ref('E1'))).json().data.status, 'expired');
-  assert.equal(reviews.find((r) => r.transaction.trx_id === `${RUN}05`).reason, 'late_payment');
+  const i = await create(A, { order_ref: 'expired-1', amount: '6.00' });
+  await P.pool.query(`UPDATE ${P.tables.intents} SET created_at = NOW(3) - INTERVAL 20 MINUTE, expires_at = NOW(3) - INTERVAL 10 MINUTE WHERE public_id = ?`, [i.id]);
+  await P.intents.runOnce();
+  const { trx } = await P.notify(A.acct.chatId, { amount: i.pay_amount });
+  await P.intents.runOnce();
+  assert.equal(await statusOf(A, 'expired-1'), 'expired');
+  assert.ok(P.reviews.some((r) => r.transaction.trx_id === trx && r.reason === 'late_payment'));
 });
 
-test('paying an already paid order twice is reported', async (t) => {
+test('paying an already paid order twice: the second payment stays unlinked and is reported', async (t) => {
   if (!dbOk) return t.skip();
-  await pay('4.99', `${RUN}06`);
-  await intents.runOnce();
-  const review = reviews.find((r) => r.transaction.trx_id === `${RUN}06`);
-  assert.equal(review.reason, 'double_payment');
-  assert.equal(review.intent.order_ref, ref('M1'));
+  const i = await create(A, { order_ref: 'twice', amount: '11.00' });
+  const first = await P.notify(A.acct.chatId, { amount: i.pay_amount });
+  await P.intents.runOnce();
+  const second = await P.notify(A.acct.chatId, { amount: i.pay_amount });
+  await P.intents.runOnce();
+  assert.equal((await rowOf(first.trx)).claimed_ref, 'twice');
+  assert.equal((await rowOf(second.trx)).intent_id, null);
+  assert.ok(P.reviews.some((r) => r.transaction.trx_id === second.trx && r.reason === 'double_payment'));
 });
 
-test('when all unique amounts are taken: 503; cancelling frees one', async (t) => {
+test('when all unique amounts are taken: 503; a cancelled QR keeps its amount until it can no longer be paid', async (t) => {
   if (!dbOk) return t.skip();
-  const amounts = [];
-  for (let n = 1; n <= 10; n++) amounts.push((await create({ order_ref: ref(`S${n}`), amount: '11.00' })).json().data.pay_amount);
-  assert.equal(new Set(amounts).size, 10);
-  assert.ok(amounts.every((a) => Number(a.split('.')[1]) % 5 !== 0), `round amounts must be skipped: ${amounts}`);
-  const full = await create({ order_ref: ref('S11'), amount: '11.00' });
-  assert.equal(full.statusCode, 503);
-  assert.equal(full.json().error, 'no_free_amount');
-  await app.inject({ method: 'POST', url: `/api/payment-intents/${ref('S5')}/cancel`, headers: API });
-  assert.equal((await create({ order_ref: ref('S11'), amount: '11.00' })).json().data.pay_amount, amounts[4]);
+  for (let n = 0; n < 10; n++) await create(A, { order_ref: `full-${n}`, amount: '20.00' });
+  await assert.rejects(create(A, { order_ref: 'full-10', amount: '20.00' }), (err) => err.statusCode === 503 && err.code === 'no_free_amount');
+  // another account of the same platform is unaffected
+  assert.equal((await create(B, { order_ref: 'full-other', amount: '20.00' })).pay_amount, '19.99');
+  const cancelled = await P.intents.cancel(A.m.id, 'full-3');
+  assert.equal(cancelled.status, 'cancelled');
+  // the customer may still pay the cancelled QR, so its amount is not given to another order yet...
+  await assert.rejects(create(A, { order_ref: 'full-10', amount: '20.00' }), (err) => err.code === 'no_free_amount');
+  // ...a payment for it is reported, never matched
+  const late = await P.notify(A.acct.chatId, { amount: cancelled.pay_amount });
+  await P.intents.runOnce();
+  assert.equal((await rowOf(late.trx)).intent_id, null);
+  assert.ok(P.reviews.some((r) => r.transaction.trx_id === late.trx && r.reason === 'late_payment'));
+  // once the QR has expired (+ grace) the amount is free again
+  await P.pool.query(`UPDATE ${P.tables.intents} SET expires_at = NOW(3) - INTERVAL 10 MINUTE WHERE merchant_id = ? AND order_ref = 'full-3'`, [A.m.id]);
+  await P.intents.expireStale();
+  assert.equal((await create(A, { order_ref: 'full-10', amount: '20.00' })).pay_amount, cancelled.pay_amount);
 });
 
-test('10 simultaneous orders with the same total never share an amount', async (t) => {
+test('order_ref is optional: the server assigns a time-ordered UUIDv7', async (t) => {
   if (!dbOk) return t.skip();
-  const res = await Promise.all(Array.from({ length: 10 }, (_, n) => create({ order_ref: ref(`P${n}`), amount: '12.00' })));
-  const amounts = res.map((r) => r.json().data.pay_amount);
-  assert.equal(new Set(amounts).size, 10, amounts.join(','));
+  const a = await create(A, { amount: '2.50' });
+  const b = await create(A, { amount: '2.50' });
+  const UUID7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  assert.match(a.order_ref, UUID7);
+  assert.match(b.order_ref, UUID7);
+  assert.notEqual(a.order_ref, b.order_ref);
+  assert.ok(Math.abs(parseInt(a.order_ref.replace(/-/g, '').slice(0, 12), 16) - Date.now()) < 60_000, 'starts with the creation time');
+  assert.notEqual(a.pay_amount, b.pay_amount);
 });
 
-test('customer can get a new QR after expiry from the payment page', async (t) => {
+test('an order cannot change its amount while its QR can still be paid; re-creating it keeps the same amount', async (t) => {
   if (!dbOk) return t.skip();
-  const intent = (await create({ order_ref: ref('R1'), amount: '13.00' })).json().data;
-  await pool.query(`UPDATE ${tables.intents} SET expires_at = NOW(3) - INTERVAL 10 SECOND WHERE order_ref = ?`, [ref('R1')]);
-  const renewed = await app.inject({ method: 'POST', url: `/pay/${publicId(intent)}/renew` });
-  assert.equal(renewed.statusCode, 200, renewed.body);
-  assert.equal(renewed.json().data.status, 'pending');
-  assert.ok(renewed.json().data.expires_at > Date.now() + 500_000);
-  const again = await app.inject({ method: 'POST', url: `/pay/${publicId(intent)}/renew` });
-  assert.equal(again.statusCode, 409, 'a valid QR is not renewed');
+  const first = await create(A, { order_ref: 'keep-1', amount: '15.00' });
+  await assert.rejects(create(A, { order_ref: 'keep-1', amount: '16.00' }), (err) => err.statusCode === 409 && err.code === 'order_ref_in_use');
+  // cancelled, then the same order again: same amount, new QR, pending again
+  await P.intents.cancel(A.m.id, 'keep-1');
+  const again = await create(A, { order_ref: 'keep-1', amount: '15.00' });
+  assert.equal(again.status, 'pending');
+  assert.equal(again.pay_amount, first.pay_amount);
+  assert.notEqual(again.qr_string, first.qr_string);
+  // a payment made with the first QR still pays this order (the amount never left it)
+  await P.notify(A.acct.chatId, { amount: first.pay_amount });
+  await P.intents.runOnce();
+  assert.equal(await statusOf(A, 'keep-1'), 'paid');
+  // a paid order is returned as it is
+  const paid = await create(A, { order_ref: 'keep-1', amount: '99.00' });
+  assert.equal(paid.status, 'paid');
 });
 
-test('payment page, QR image and status endpoint', async (t) => {
+test('30 simultaneous orders with the same total never share an amount, while the expiry job runs (no deadlocks)', async (t) => {
   if (!dbOk) return t.skip();
-  const intent = (await getIntent(ref('A2'))).json().data;
-  const page = await app.inject({ method: 'GET', url: `/pay/${publicId(intent)}` });
-  assert.equal(page.statusCode, 200);
-  assert.match(page.headers['content-type'], /text\/html/);
-  assert.match(page.headers['content-security-policy'], /script-src 'nonce-/);
-  assert.match(page.body, /BOU BIBI/);
-  assert.match(page.body, /\$1\.18/);
-  const png = await app.inject({ method: 'GET', url: `/pay/${publicId(intent)}/qr.png` });
-  assert.equal(png.statusCode, 200);
-  assert.equal(png.headers['content-type'], 'image/png');
-  assert.deepEqual([...png.rawPayload.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
-  const status = await app.inject({ method: 'GET', url: `/pay/${publicId(intent)}/status` });
-  assert.equal(status.json().data.status, 'pending');
-  assert.equal(status.json().data.trx_id, undefined, 'public view hides internals');
-  assert.equal((await app.inject({ method: 'GET', url: '/pay/AAAAAAAAAAAAAAAAAAAAAA' })).statusCode, 404);
-  const paidIntent = (await getIntent(ref('M1'))).json().data;
-  assert.equal((await app.inject({ method: 'GET', url: `/pay/${publicId(paidIntent)}/qr.png` })).statusCode, 410);
+  let stop = false;
+  const expirer = (async () => {
+    while (!stop) await P.intents.expireStale();
+  })();
+  const made = await Promise.all(Array.from({ length: 30 }, (_, n) => create(B, { order_ref: `par-${n}`, amount: '30.00' })
+    .catch((err) => (err.code === 'no_free_amount' ? null : Promise.reject(err)))));
+  stop = true;
+  await expirer;
+  const amounts = made.filter(Boolean).map((i) => i.pay_amount);
+  assert.equal(amounts.length, 10, 'exactly the 10 unique amounts are handed out');
+  assert.equal(new Set(amounts).size, amounts.length);
 });
 
-test('webhook: signed, delivered once per event, retried after a failure', async (t) => {
+test('burst: 40 orders paid at the same moment are all linked in one run', async (t) => {
   if (!dbOk) return t.skip();
-  const received = [];
-  const server = http.createServer((req, res) => {
-    let body = '';
-    req.on('data', (c) => { body += c; });
-    req.on('end', () => {
-      received.push({ headers: req.headers, body });
-      res.statusCode = received.length === 1 ? 500 : 200; // first delivery fails
-      res.end();
-    });
-  });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const secret = 'test-secret-123456';
-  const dispatcher = new WebhookDispatcher({
-    pool, tables, intents, logger, url: `http://127.0.0.1:${server.address().port}/hook`, secret,
-  });
-  try {
-    await dispatcher.runOnce();
-    await pool.query(`UPDATE ${tables.intents} SET webhook_next_at = NOW(3) WHERE webhook_status = 'pending'`);
-    await dispatcher.runOnce();
-  } finally {
-    server.close();
+  const orders = [];
+  for (let n = 0; n < 40; n++) {
+    orders.push(await create(A, { order_ref: `burst-${n}`, amount: `${40 + n}.00` }));
   }
-  const rows = await pool.query(`SELECT order_ref, webhook_status, webhook_attempts FROM ${tables.intents} WHERE status = 'paid' ORDER BY id`);
-  assert.deepEqual(rows.map((r) => r.order_ref), [ref('M1'), ref('W1'), ref('W2')]);
-  assert.ok(rows.every((r) => r.webhook_status === 'sent'), JSON.stringify(rows));
-  assert.equal(received.length, 4);
-  assert.equal(received[0].headers['x-webhook-id'], received[3].headers['x-webhook-id'], 'the failed event is retried with the same id');
-  for (const r of received) {
-    assert.equal(r.headers['x-webhook-signature'], signWebhook(secret, r.headers['x-webhook-timestamp'], r.body));
-  }
-  const event = JSON.parse(received[3].body);
-  assert.equal(event.type, 'payment_intent.paid');
-  assert.ok(event.data.transaction.trx_id);
+  await Promise.all(orders.map((i) => P.notify(A.acct.chatId, { amount: i.pay_amount })));
+  const linked = await P.intents.matchPending();
+  assert.equal(linked.length, 40);
+  const statuses = await Promise.all(orders.map((i) => statusOf(A, i.order_ref)));
+  assert.ok(statuses.every((s) => s === 'paid'));
 });
 
-test('validation and auth', async (t) => {
+test('the customer can get a new QR after expiry from the payment page (same order, new amount)', async (t) => {
   if (!dbOk) return t.skip();
-  assert.equal((await app.inject({ method: 'POST', url: '/api/payment-intents', payload: { order_ref: 'x', amount: 1 } })).statusCode, 401);
-  assert.equal((await create({ order_ref: ref('V1'), amount: '-1' })).statusCode, 400);
-  assert.equal((await create({ order_ref: 'bad ref!', amount: '1.00' })).statusCode, 400);
-  assert.equal((await create({ order_ref: ref('V2'), amount: '1000.50', currency: 'KHR' })).statusCode, 400);
-  assert.equal((await create({ order_ref: ref('V3'), amount: '1.00', return_url: 'javascript:alert(1)' })).statusCode, 400);
-  assert.equal((await getIntent('missing-order')).statusCode, 404);
+  const i = await create(A, { order_ref: 'renew-1', amount: '12.00' });
+  await P.pool.query(`UPDATE ${P.tables.intents} SET created_at = NOW(3) - INTERVAL 11 MINUTE, expires_at = NOW(3) - INTERVAL 1 MINUTE WHERE public_id = ?`, [i.id]);
+  const view = await P.intents.renewPublic(i.id);
+  assert.equal(view.status, 'pending');
+  assert.equal(view.merchant, 'BOU BIBI');
+  assert.equal(Object.hasOwn(view, 'merchant_id'), false);
+  await assert.rejects(P.intents.renewPublic(i.id), (err) => err.code === 'not_expired');
 });
 
-test('burst: 40 orders paid at the same moment are all linked in one run; a duplicate payment loses', async (t) => {
+test('webhook: each merchant gets its own signed events; failures are retried; no URL = nothing sent', async (t) => {
   if (!dbOk) return t.skip();
-  const orders = Array.from({ length: 40 }, (_, n) => ({ order_ref: ref(`Z${n}`), amount: `${20 + n}.00` }));
-  const created = await Promise.all(orders.map((o) => create(o)));
-  const intentsByRef = Object.fromEntries(created.map((r) => [r.json().data.order_ref, r.json().data]));
-  await pay(intentsByRef[ref('Z0')].pay_amount, `${RUN}Z0first`);
-  await Promise.all(orders.map((o, n) => pay(intentsByRef[o.order_ref].pay_amount, `${RUN}Z${n}`)));
-  const started = Date.now();
-  const matched = await intents.runOnce();
-  assert.equal(matched.length, 40, `linked ${matched.length}/40 in ${Date.now() - started}ms`);
-  const rows = await pool.query(`SELECT order_ref, status, trx_id FROM ${tables.intents} WHERE order_ref LIKE ?`, [`Z%-${RUN}`]);
-  assert.equal(rows.filter((r) => r.status === 'paid').length, 40);
-  assert.equal(rows.find((r) => r.order_ref === ref('Z0')).trx_id, `${RUN}Z0first`, 'the earlier payment wins');
-  const [dup] = await pool.query(`SELECT claimed_at FROM ${tables.tx} WHERE trx_id = ?`, [`${RUN}Z0`]);
-  assert.equal(dup.claimed_at, null, 'the later duplicate stays unlinked for review');
-});
-
-test('payment requests can be listed newest first (dashboard)', async (t) => {
-  if (!dbOk) return t.skip();
-  const res = await app.inject({ method: 'GET', url: '/api/payment-intents?order=desc&limit=5', headers: API });
-  const ids = res.json().data.map((i) => i.id);
-  assert.equal(ids.length, 5);
-  assert.deepEqual(ids, [...ids].sort((a, b) => b - a));
+  const until = async (cond, ms = 8000) => {
+    const end = Date.now() + ms;
+    while (!(await cond())) {
+      if (Date.now() > end) throw new Error('condition not met in time');
+      await later(50);
+    }
+  };
+  const attempts = (ref) => hooks.filter((h) => h.event.data?.order_ref === ref);
+  await P.merchants.setWebhook(A.m.id, 'https://a.example/hook', actor);
+  const secretA = await P.merchants.rotateWebhookSecret(A.m.id, actor);
+  const i = await create(A, { order_ref: 'hooked', amount: '13.00' });
+  const j = await create(B, { order_ref: 'not-hooked', amount: '13.00' });
+  await P.notify(A.acct.chatId, { amount: i.pay_amount });
+  await P.notify(B.acct.chatId, { amount: j.pay_amount });
+  await P.intents.runOnce(); // paid -> the dispatcher is kicked
+  await until(() => attempts('hooked').length >= 1);
+  // wait until the failed first try is recorded (retry scheduled), then make the retry due now
+  await until(async () => (await P.pool.query(`SELECT webhook_attempts n FROM ${P.tables.intents} WHERE order_ref = 'hooked'`))[0].n >= 1);
+  await P.pool.query(`UPDATE ${P.tables.intents} SET webhook_next_at = NOW(3) WHERE order_ref = 'hooked'`);
+  P.webhook.kick();
+  await until(() => attempts('hooked').length >= 2);
+  const { init, event } = attempts('hooked')[1];
+  const ts = init.headers['x-webhook-timestamp'];
+  assert.equal(init.headers['x-webhook-signature'], signWebhook(secretA, ts, init.body));
+  assert.equal(init.headers['x-webhook-id'], event.id);
+  assert.equal(event.type, 'payment.paid');
+  assert.equal(event.data.transaction.amount, i.pay_amount);
+  assert.equal(Object.hasOwn(event.data, 'merchant_id'), false);
+  await until(async () => (await P.pool.query(`SELECT webhook_status s FROM ${P.tables.intents} WHERE order_ref = 'hooked'`))[0].s === 'sent');
+  assert.equal(attempts('not-hooked').length, 0, 'merchant B has no webhook');
+  const [row] = await P.pool.query(`SELECT webhook_status FROM ${P.tables.intents} WHERE order_ref = 'not-hooked'`);
+  assert.equal(row.webhook_status, null);
+  P.webhook.kick();
+  await later(300);
+  assert.equal(attempts('hooked').length, 2, 'a delivered event is not sent again');
 });

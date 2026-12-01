@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
-import { buildDynamicKhqr, validateTemplate } from './khqr.js';
+import { buildDynamicKhqr } from './khqr.js';
 import { normalizeAmount, normalizeCurrency } from './parser.js';
 import { candidateAmounts, fromCents, toCents } from './money.js';
 import { toDbTime, dbTimeToIso, fromDbTime } from './time.js';
+import { uuidv7 } from './security.js';
 
 export class IntentError extends Error {
   constructor(statusCode, code, message, data) {
@@ -17,12 +18,27 @@ const ORDER_REF_RE = /^[A-Za-z0-9_.:#/-]{1,100}$/;
 const CLOCK_SKEW_SEC = 2; // Telegram's clock vs ours
 const ER_DUP_ENTRY = 1062;
 const newPublicId = () => crypto.randomBytes(16).toString('base64url');
+const RETRYABLE = new Set([1213, 1205]); // deadlock, lock wait timeout: safe to run the statement again
+
+/** Re-runs a statement / transaction that lost a lock race (InnoDB rolls it back completely). */
+async function retrying(fn, attempts = 4) {
+  for (let i = 1; ; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!RETRYABLE.has(err.errno) || i >= attempts) throw err;
+      await new Promise((r) => setTimeout(r, 10 * i + Math.random() * 30));
+    }
+  }
+}
 
 /**
- * Payment requests ("intents"): each unpaid order gets a UNIQUE amount (enforced by MariaDB) and a
- * one-time KHQR with that amount locked. A bank notification is linked to an order automatically only if
- *   - it came from the trusted ABA bot (checked upstream),
- *   - currency + amount equal exactly one pending request,
+ * Payment requests ("intents") for many merchants. Each unpaid order gets an amount that is UNIQUE among
+ * the pending requests of the same ABA account (enforced by MariaDB) and a one-time KHQR with that amount
+ * locked. A bank notification is linked to an order automatically only if
+ *   - it came from the trusted ABA bot in the Telegram group of that same account (checked upstream),
+ *   - its merchant name matches the account's QR (otherwise it is flagged, never matched),
+ *   - account + currency + amount equal exactly one pending request,
  *   - it was paid after the request was created and before it expired (+ grace for slow notifications),
  *   - its Trx. ID was never used before.
  * Anything else is left for review and reported, never guessed.
@@ -34,15 +50,13 @@ export class PaymentIntents {
   #unsubscribe = null;
   #reviewed = new Set();
 
-  constructor({ pool, tables, tzOffsetMinutes, template, settings = {}, publicBaseUrl, bell, txBell, logger, hooks = {} }) {
+  constructor({ pool, tables, tzOffsetMinutes, settings = {}, publicBaseUrl, bell, txBell, logger, hooks = {} }) {
     this.pool = pool;
     this.t = tables;
     this.tz = tzOffsetMinutes;
-    this.template = template;
-    this.merchant = validateTemplate(template);
     this.s = {
       ttlSec: 600, maxTtlSec: 1800, slots: 10, direction: 'down', graceSec: 180,
-      maxPendingPerCustomer: 3, maxRenewals: 5, reviewAfterSec: 20, alertAllUnmatched: false, webhook: false,
+      maxPendingPerCustomer: 3, maxRenewals: 5, reviewAfterSec: 20, alertAllUnmatched: false,
       ...settings,
     };
     this.baseUrl = String(publicBaseUrl).replace(/\/+$/, '');
@@ -50,10 +64,6 @@ export class PaymentIntents {
     this.txBell = txBell;
     this.log = logger.child({ mod: 'intents' });
     this.hooks = { onPaid() {}, onReview() {}, ...hooks };
-  }
-
-  get merchantName() {
-    return this.merchant.merchantName;
   }
 
   // ---------- lifecycle ----------
@@ -96,20 +106,25 @@ export class PaymentIntents {
     return matched;
   }
 
-  // ---------- create / read / cancel / renew ----------
+  // ---------- create / read / renew ----------
 
-  async create(input) {
+  /**
+   * @param {{merchantId: number, account: object, input: object, createdVia?: string}} p
+   *   account: the ABA account row (MerchantService.accountForPayment) whose KHQR is used.
+   */
+  async create({ merchantId, account, input, createdVia = null }) {
     const p = this.#validate(input);
-    await this.expireStale();
-    const existing = await this.#row('order_ref', p.orderRef);
-    if (existing) return this.#createExisting(existing, p);
+    // (stale requests are expired by the background job; doing it here too made concurrent creates race)
+    const existing = await this.#rowByOrder(merchantId, p.orderRef);
+    if (existing) return this.#createExisting(existing, p, account);
 
     if (p.customerRef && this.s.maxPendingPerCustomer > 0) {
       const [{ n }] = await this.pool.query(
-        `SELECT COUNT(*) AS n FROM ${this.t.intents} WHERE customer_ref = ? AND status = 'pending' AND expires_at > NOW(3)`,
-        [p.customerRef],
+        `SELECT COUNT(*) AS n FROM ${this.t.intents}
+          WHERE merchant_id = ? AND customer_ref = ? AND status = 'pending' AND expires_at > NOW(3)`,
+        [merchantId, p.customerRef],
       );
-      if (n >= this.s.maxPendingPerCustomer) {
+      if (Number(n) >= this.s.maxPendingPerCustomer) {
         throw new IntentError(429, 'too_many_pending', `customer already has ${n} unpaid payment requests`);
       }
     }
@@ -117,65 +132,86 @@ export class PaymentIntents {
     for (const payAmount of candidateAmounts(p.amount, p.currency, this.s)) {
       const created = Date.now();
       const expires = created + p.ttlSec * 1000;
-      const { qr, md5 } = buildDynamicKhqr(this.template, { amount: payAmount, currency: p.currency, createdAt: created, expiresAt: expires });
+      const { qr, md5 } = buildDynamicKhqr(account.khqr_template, { amount: payAmount, currency: p.currency, createdAt: created, expiresAt: expires });
       try {
-        await this.pool.query(
+        await retrying(() => this.pool.query(
           `INSERT INTO ${this.t.intents}
-             (public_id, order_ref, customer_ref, currency, amount, pay_amount, status, pending_slot,
-              qr_string, qr_md5, return_url, metadata, created_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?)`,
-          [newPublicId(), p.orderRef, p.customerRef, p.currency, p.amount, payAmount, qr, md5,
-            p.returnUrl, p.metadata, this.#db(created), this.#db(expires)],
-        );
+             (merchant_id, account_id, public_id, order_ref, customer_ref, currency, amount, pay_amount, status, pending_slot,
+              qr_string, qr_md5, return_url, metadata, created_via, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?)`,
+          [merchantId, account.id, newPublicId(), p.orderRef, p.customerRef, p.currency, p.amount, payAmount, qr, md5,
+            p.returnUrl, p.metadata, createdVia, this.#db(created), this.#db(expires)],
+        ));
       } catch (err) {
         if (err.errno !== ER_DUP_ENTRY) throw err;
-        if (/uq_order_ref/.test(err.message)) return this.#createExisting(await this.#row('order_ref', p.orderRef), p);
-        if (/uq_pending_amount/.test(err.message)) continue; // amount taken by another pending order
+        if (/uq_merchant_order/.test(err.message)) return this.#createExisting(await this.#rowByOrder(merchantId, p.orderRef), p, account);
+        if (/uq_account_pending_amount/.test(err.message)) continue; // amount taken by another pending order of this account
         throw err;
       }
-      const intent = this.toDto(await this.#row('order_ref', p.orderRef));
-      this.log.info({ order: p.orderRef, amount: p.amount, payAmount, currency: p.currency }, 'payment request created');
+      const intent = this.toDto(await this.#rowByOrder(merchantId, p.orderRef));
+      this.log.info({ merchantId, account: account.id, order: p.orderRef, amount: p.amount, payAmount, currency: p.currency }, 'payment request created');
       return { created: true, intent };
     }
     throw new IntentError(503, 'no_free_amount',
       `all ${this.s.slots} unique amounts near ${p.amount} ${p.currency} are in use; try again in a few minutes`);
   }
 
-  async #createExisting(row, p) {
+  async #createExisting(row, p, account) {
     const dto = this.toDto(row);
     if (row.status === 'paid') return { created: false, intent: dto };
-    const sameOrder = row.amount === p.amount && row.currency === p.currency;
-    if (dto.status === 'pending' && sameOrder) return { created: false, intent: dto }; // idempotent retry
-    // expired, cancelled, or the order total changed -> new amount + new QR for the same order
-    return { created: true, intent: await this.#renew(row, p, false) };
+    const sameOrder = row.amount === p.amount && row.currency === p.currency && row.account_id === account.id;
+    if (row.pending_slot === 1) {
+      // Its QR can still be paid (pending, just expired, or cancelled before it expired), so its amount stays
+      // with this order. Never hand that amount to anyone else, and never change it under the customer.
+      if (!sameOrder) {
+        throw new IntentError(409, 'order_ref_in_use',
+          'this order_ref has a payment request whose QR can still be paid; use a new order_ref (e.g. leave it out to get a UUID)', dto);
+      }
+      if (dto.status === 'pending') return { created: false, intent: dto }; // idempotent retry
+      return { created: true, intent: await this.#renew(row, p, false, account, { keepAmount: true }) };
+    }
+    // the old QR stopped being payable long ago: a fresh amount and QR for the same order
+    return { created: true, intent: await this.#renew(row, p, false, account) };
   }
 
-  async #renew(row, p, countRenewal) {
-    for (const payAmount of candidateAmounts(p.amount, p.currency, this.s)) {
+  async #account(id) {
+    const [a] = await this.pool.query(`SELECT * FROM ${this.t.accounts} WHERE id = ?`, [id]);
+    return a ?? null;
+  }
+
+  async #renew(row, p, countRenewal, account = null, { keepAmount = false } = {}) {
+    const acc = account ?? (await this.#account(row.account_id));
+    if (!acc || acc.status !== 'active') throw new IntentError(409, 'account_not_ready', 'this ABA account cannot take payments right now');
+    // keepAmount: the row has reserved its amount since it was created -> same amount and same start of the
+    // matching window, only a new QR and expiry (so an old QR paid late still pays this same order)
+    const others = candidateAmounts(p.amount, p.currency, this.s);
+    const candidates = keepAmount ? [row.pay_amount, ...others.filter((a) => a !== row.pay_amount)] : others;
+    for (const payAmount of candidates) {
       const created = Date.now();
       const expires = created + p.ttlSec * 1000;
-      const { qr, md5 } = buildDynamicKhqr(this.template, { amount: payAmount, currency: p.currency, createdAt: created, expiresAt: expires });
+      const kept = keepAmount && payAmount === row.pay_amount;
+      const { qr, md5 } = buildDynamicKhqr(acc.khqr_template, { amount: payAmount, currency: p.currency, createdAt: created, expiresAt: expires });
       let res;
       try {
-        res = await this.pool.query(
+        res = await retrying(() => this.pool.query(
           `UPDATE ${this.t.intents}
-              SET currency = ?, amount = ?, pay_amount = ?, status = 'pending', pending_slot = 1,
+              SET account_id = ?, currency = ?, amount = ?, pay_amount = ?, status = 'pending', pending_slot = 1,
                   qr_string = ?, qr_md5 = ?, created_at = ?, expires_at = ?, renewals = renewals + ?,
                   customer_ref = COALESCE(?, customer_ref), return_url = COALESCE(?, return_url), metadata = COALESCE(?, metadata)
             WHERE id = ? AND status <> 'paid'`,
-          [p.currency, p.amount, payAmount, qr, md5, this.#db(created), this.#db(expires), countRenewal ? 1 : 0,
-            p.customerRef ?? null, p.returnUrl ?? null, p.metadata ?? null, row.id],
-        );
+          [acc.id, p.currency, p.amount, payAmount, qr, md5, kept ? row.created_at : this.#db(created), this.#db(expires),
+            countRenewal ? 1 : 0, p.customerRef ?? null, p.returnUrl ?? null, p.metadata ?? null, row.id],
+        ));
       } catch (err) {
-        if (err.errno === ER_DUP_ENTRY && /uq_pending_amount/.test(err.message)) continue;
+        if (err.errno === ER_DUP_ENTRY && /uq_account_pending_amount/.test(err.message)) continue;
         throw err;
       }
-      const fresh = this.toDto(await this.#row('id', row.id));
+      const dto = this.toDto(await this.#row('id', row.id));
       if (res.affectedRows === 1) {
         this.#notify(row);
-        this.log.info({ order: row.order_ref, payAmount }, 'payment request renewed');
+        this.log.info({ merchantId: row.merchant_id, order: row.order_ref, payAmount, kept }, 'payment request renewed');
       }
-      return fresh; // affectedRows 0 = it was paid meanwhile; return that state
+      return dto; // affectedRows 0 = it was paid meanwhile; return that state
     }
     throw new IntentError(503, 'no_free_amount', `all unique amounts near ${p.amount} ${p.currency} are in use; try again shortly`);
   }
@@ -185,49 +221,71 @@ export class PaymentIntents {
     const row = await this.#row('public_id', publicId);
     if (!row) throw new IntentError(404, 'not_found', 'payment request not found');
     const dto = this.toDto(row);
-    if (dto.status !== 'expired') throw new IntentError(409, `not_expired`, `payment request is ${dto.status}`, this.toPublic(row));
+    if (dto.status !== 'expired') throw new IntentError(409, 'not_expired', `payment request is ${dto.status}`, this.toPublic(row));
     if (row.renewals >= this.s.maxRenewals) throw new IntentError(429, 'too_many_renewals', 'please start a new order');
     let ttlSec = Math.round((fromDbTime(row.expires_at, this.tz) - fromDbTime(row.created_at, this.tz)) / 1000);
     if (!(ttlSec >= 60 && ttlSec <= this.s.maxTtlSec)) ttlSec = this.s.ttlSec; // keep the original lifetime when sane
-    await this.#renew(row, { amount: row.amount, currency: row.currency, ttlSec }, true);
+    await this.#renew(row, { amount: row.amount, currency: row.currency, ttlSec }, true, null, { keepAmount: row.pending_slot === 1 });
     return this.toPublic(await this.#row('id', row.id));
   }
 
-  async cancel(orderRef) {
-    const res = await this.pool.query(
-      `UPDATE ${this.t.intents} SET status = 'cancelled', pending_slot = NULL WHERE order_ref = ? AND status = 'pending'`,
-      [orderRef],
-    );
-    const row = await this.#row('order_ref', orderRef);
+  async cancel(merchantId, orderRef) {
+    // The customer may still have the QR open and it stays payable until it expires, so the amount stays reserved
+    // (pending_slot) until then (+ grace): a late payment is reported, never matched to another order.
+    const res = await retrying(() => this.pool.query(
+      `UPDATE ${this.t.intents} SET status = 'cancelled' WHERE merchant_id = ? AND order_ref = ? AND status = 'pending'`,
+      [merchantId, orderRef],
+    ));
+    const row = await this.#rowByOrder(merchantId, orderRef);
     if (!row) throw new IntentError(404, 'not_found', 'payment request not found');
     if (row.status === 'paid') throw new IntentError(409, 'already_paid', 'this order is already paid', this.toDto(row));
     if (res.affectedRows) this.#notify(row);
     return this.toDto(row);
   }
 
-  async getByOrderRef(orderRef) {
-    return this.toDto(await this.#row('order_ref', orderRef));
+  async getByOrderRef(merchantId, orderRef) {
+    return this.toDto(await this.#rowByOrder(merchantId, orderRef));
+  }
+
+  async getByPublicId(merchantId, publicId) {
+    const row = await this.#row('public_id', publicId);
+    return row && row.merchant_id === merchantId ? this.toDto(row) : null;
   }
 
   async getRowByPublicId(publicId) {
     return this.#row('public_id', publicId);
   }
 
-  async list({ status = null, afterId = 0, limit = 50, order = 'asc' } = {}) {
-    const where = ['id > ?'];
-    const params = [afterId];
-    if (status === 'pending') where.push(`status = 'pending' AND expires_at > NOW(3)`);
-    else if (status === 'expired') where.push(`(status = 'expired' OR (status = 'pending' AND expires_at <= NOW(3)))`);
+  /** merchantId null = every merchant (superadmin). */
+  async list({ merchantId = null, status = null, accountId = null, beforeId = null, limit = 50 } = {}) {
+    const where = [];
+    const params = [];
+    if (merchantId != null) {
+      where.push('i.merchant_id = ?');
+      params.push(merchantId);
+    }
+    if (accountId) {
+      where.push('i.account_id = ?');
+      params.push(accountId);
+    }
+    if (beforeId) {
+      where.push('i.id < ?');
+      params.push(beforeId);
+    }
+    if (status === 'pending') where.push(`i.status = 'pending' AND i.expires_at > NOW(3)`);
+    else if (status === 'expired') where.push(`(i.status = 'expired' OR (i.status = 'pending' AND i.expires_at <= NOW(3)))`);
     else if (status) {
-      where.push('status = ?');
+      where.push('i.status = ?');
       params.push(status);
     }
     params.push(limit);
     const rows = await this.pool.query(
-      `SELECT * FROM ${this.t.intents} WHERE ${where.join(' AND ')} ORDER BY id ${order === 'desc' ? 'DESC' : 'ASC'} LIMIT ?`,
+      `SELECT i.*, a.khqr_name AS account_name, a.label AS account_label
+         FROM ${this.t.intents} i LEFT JOIN ${this.t.accounts} a ON a.id = i.account_id
+        ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY i.id DESC LIMIT ?`,
       params,
     );
-    return rows.map((r) => ({ id: r.id, ...this.toDto(r) }));
+    return rows.map((r) => ({ row_id: r.id, account_label: r.account_label, ...this.toDto(r) }));
   }
 
   async transaction(trxId) {
@@ -244,11 +302,13 @@ export class PaymentIntents {
   // ---------- matching ----------
 
   async expireStale() {
-    const res = await this.pool.query(
-      `UPDATE ${this.t.intents} SET status = 'expired', pending_slot = NULL
-        WHERE status = 'pending' AND expires_at < NOW(3) - INTERVAL ? SECOND`,
+    // pending -> expired, and both expired and cancelled requests give their amount back once their QR can no
+    // longer be paid (expiry + grace for slow notifications)
+    const res = await retrying(() => this.pool.query(
+      `UPDATE ${this.t.intents} SET status = IF(status = 'pending', 'expired', status), pending_slot = NULL
+        WHERE status IN ('pending', 'cancelled') AND pending_slot = 1 AND expires_at < NOW(3) - INTERVAL ? SECOND`,
       [this.s.graceSec],
-    );
+    ));
     return res.affectedRows;
   }
 
@@ -258,10 +318,11 @@ export class PaymentIntents {
       `SELECT i.id AS intent_id, t.trx_id
          FROM ${this.t.tx} t
          JOIN ${this.t.intents} i
-           ON i.pending_slot = 1 AND i.currency = t.currency AND i.pay_amount = t.amount
+           ON i.pending_slot = 1 AND i.status = 'pending' AND i.account_id = t.account_id AND i.currency = t.currency AND i.pay_amount = t.amount
           AND i.created_at <= t.received_at + INTERVAL ${CLOCK_SKEW_SEC} SECOND
           AND t.received_at <= i.expires_at + INTERVAL ? SECOND
-        WHERE t.claimed_at IS NULL AND t.received_at >= NOW(3) - INTERVAL ? SECOND
+        WHERE t.claimed_at IS NULL AND t.account_id IS NOT NULL AND t.review_flag IS NULL
+          AND t.received_at >= NOW(3) - INTERVAL ? SECOND
         ORDER BY t.id`,
       [this.s.graceSec, lookbackSec],
     );
@@ -290,49 +351,70 @@ export class PaymentIntents {
     return matched;
   }
 
-  /** Admin: link a specific payment to an order (e.g. after a review alert). */
-  async manualMatch(orderRef, trxId, { force = false } = {}) {
-    const row = await this.#row('order_ref', orderRef);
+  /** Superadmin: link a specific payment to an order (after a review alert). Same ABA account only. */
+  async manualMatch(merchantId, orderRef, trxId, { force = false } = {}) {
+    const row = await this.#rowByOrder(merchantId, orderRef);
     if (!row) throw new IntentError(404, 'not_found', 'payment request not found');
     if (row.status === 'paid') throw new IntentError(409, 'already_paid', 'this order is already paid', this.toDto(row));
-    const [tx] = await this.pool.query(`SELECT trx_id, amount, currency, claimed_at, claimed_ref FROM ${this.t.tx} WHERE trx_id = ?`, [trxId]);
+    const [tx] = await this.pool.query(
+      `SELECT trx_id, amount, currency, account_id, claimed_at, claimed_ref FROM ${this.t.tx} WHERE trx_id = ?`, [trxId]);
     if (!tx) throw new IntentError(404, 'transaction_not_found', 'no transaction with this trx_id');
+    if (tx.account_id !== row.account_id) {
+      throw new IntentError(409, 'wrong_account', 'this payment went to a different ABA account than the order');
+    }
     if (tx.claimed_at) throw new IntentError(409, 'transaction_already_used', `already used by ${tx.claimed_ref}`);
     const fits = tx.currency === row.currency && (tx.amount === row.pay_amount || tx.amount === row.amount);
     if (!fits && !force) {
       throw new IntentError(409, 'amount_mismatch',
         `payment is ${tx.amount} ${tx.currency} but the order expects ${row.pay_amount} ${row.currency}; send force=true to link anyway`);
     }
-    const linked = await this.#link(row.id, trxId, 'manual', ['pending', 'expired', 'cancelled']);
+    const linked = await this.#link(row.id, trxId, 'manual', ['pending', 'expired', 'cancelled'], true);
     if (!linked) throw new IntentError(409, 'conflict', 'could not link (changed meanwhile), try again');
     return linked.intent;
   }
 
-  async #link(intentId, trxId, by, allowed) {
+  async #link(intentId, trxId, by, allowed, ignoreFlag = false) {
+    const row = await retrying(() => this.#linkTx(intentId, trxId, by, allowed, ignoreFlag));
+    if (!row) return null;
+    const intent = this.toDto(await this.#row('id', intentId));
+    const transaction = await this.transaction(trxId);
+    this.log.info({ merchantId: row.merchant_id, order: intent.order_ref, trxId, amount: intent.pay_amount, currency: intent.currency, by }, 'order paid');
+    this.#notify(row);
+    try {
+      this.hooks.onPaid(intent, transaction);
+    } catch (err) {
+      this.log.error({ err }, 'onPaid hook failed');
+    }
+    return { intent, transaction };
+  }
+
+  /** One DB transaction: lock the request, claim the payment, mark paid. Returns the request row or null. */
+  async #linkTx(intentId, trxId, by, allowed, ignoreFlag) {
     const conn = await this.pool.getConnection();
     let row;
     try {
       await conn.beginTransaction();
-      [row] = await conn.query(`SELECT id, order_ref, public_id, status FROM ${this.t.intents} WHERE id = ? FOR UPDATE`, [intentId]);
+      [row] = await conn.query(
+        `SELECT id, merchant_id, account_id, order_ref, public_id, status FROM ${this.t.intents} WHERE id = ? FOR UPDATE`, [intentId]);
       if (!row || !allowed.includes(row.status)) {
         await conn.rollback();
         return null;
       }
       const claim = await conn.query(
-        `UPDATE ${this.t.tx} SET claimed_at = NOW(3), claimed_ref = ? WHERE trx_id = ? AND claimed_at IS NULL`,
-        [row.order_ref, trxId],
+        `UPDATE ${this.t.tx} SET claimed_at = NOW(3), claimed_ref = ?, intent_id = ?
+          WHERE trx_id = ? AND claimed_at IS NULL AND account_id = ? ${ignoreFlag ? '' : 'AND review_flag IS NULL'}`,
+        [row.order_ref, row.id, trxId, row.account_id],
       );
       if (claim.affectedRows !== 1) {
         await conn.rollback();
         return null;
       }
-      const hook = this.s.webhook ? 'pending' : null;
       await conn.query(
         `UPDATE ${this.t.intents}
             SET status = 'paid', pending_slot = NULL, paid_at = NOW(3), trx_id = ?, matched_by = ?,
-                webhook_status = ?, webhook_attempts = 0, webhook_next_at = IF(? IS NULL, NULL, NOW(3)), webhook_error = NULL
+                webhook_status = 'pending', webhook_attempts = 0, webhook_next_at = NOW(3), webhook_error = NULL
           WHERE id = ?`,
-        [trxId, by, hook, hook, intentId],
+        [trxId, by, intentId],
       );
       await conn.commit();
     } catch (err) {
@@ -345,22 +427,14 @@ export class PaymentIntents {
     } finally {
       conn.release();
     }
-    const intent = this.toDto(await this.#row('id', intentId));
-    const transaction = await this.transaction(trxId);
-    this.log.info({ order: intent.order_ref, trxId, amount: intent.pay_amount, currency: intent.currency, by }, 'order paid');
-    this.#notify(row);
-    try {
-      this.hooks.onPaid(intent, transaction);
-    } catch (err) {
-      this.log.error({ err }, 'onPaid hook failed');
-    }
-    return { intent, transaction };
+    return row;
   }
 
-  /** Payments that stayed unlinked: report the ones that look related to an order (late, wrong amount, double). */
+  /** Payments that stayed unlinked: report the ones that look related to an order, plus anything suspicious. */
   async reviewUnmatched() {
     const rows = await this.pool.query(
-      `SELECT trx_id, amount, currency, payer_name, payer_account, received_at FROM ${this.t.tx}
+      `SELECT trx_id, merchant_id, account_id, amount, currency, payer_name, payer_account, merchant, review_flag, received_at
+         FROM ${this.t.tx}
         WHERE claimed_at IS NULL
           AND received_at BETWEEN NOW(3) - INTERVAL 30 MINUTE AND NOW(3) - INTERVAL ? SECOND
         ORDER BY id DESC LIMIT 100`,
@@ -370,18 +444,24 @@ export class PaymentIntents {
       if (this.#reviewed.has(tx.trx_id)) continue;
       if (this.#reviewed.size > 5000) this.#reviewed.clear();
       this.#reviewed.add(tx.trx_id);
-      const near = await this.#nearestIntent(tx);
-      if (!near && !this.s.alertAllUnmatched) continue; // most likely a walk-in payment with the static QR
-      const intent = near ? this.toDto(near) : null;
-      let reason = 'no_order';
-      if (intent) {
-        if (near.pay_amount !== tx.amount) reason = tx.amount === near.amount ? 'paid_full_price' : 'amount_mismatch';
-        else if (near.status === 'paid') reason = 'double_payment';
-        else if (intent.status === 'expired' || near.status === 'cancelled') reason = 'late_payment';
-        else reason = 'paid_before_order';
+      let reason = null;
+      let intent = null;
+      if (tx.account_id == null) reason = 'unrouted';
+      else if (tx.review_flag) reason = tx.review_flag;
+      else {
+        const near = await this.#nearestIntent(tx);
+        if (!near && !this.s.alertAllUnmatched) continue; // most likely a walk-in payment with the static QR
+        intent = near ? this.toDto(near) : null;
+        reason = 'no_order';
+        if (intent) {
+          if (near.pay_amount !== tx.amount) reason = tx.amount === near.amount ? 'paid_full_price' : 'amount_mismatch';
+          else if (near.status === 'paid') reason = 'double_payment';
+          else if (intent.status === 'expired' || near.status === 'cancelled') reason = 'late_payment';
+          else reason = 'paid_before_order';
+        }
       }
       const transaction = { ...tx, received_at: dbTimeToIso(tx.received_at, this.tz) };
-      this.log.warn({ trxId: tx.trx_id, amount: tx.amount, order: intent?.order_ref, reason }, 'payment needs review');
+      this.log.warn({ trxId: tx.trx_id, merchantId: tx.merchant_id, amount: tx.amount, order: intent?.order_ref, reason }, 'payment needs review');
       try {
         this.hooks.onReview({ transaction, intent, reason });
       } catch (err) {
@@ -393,21 +473,21 @@ export class PaymentIntents {
   async #nearestIntent(tx) {
     const tolerance = tx.currency === 'KHR' ? '2000.00' : '0.50';
     const [row] = await this.pool.query(
-      `SELECT * FROM ${this.t.intents}
-        WHERE currency = ? AND ABS(pay_amount - ?) <= ?
-          AND created_at BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL ${CLOCK_SKEW_SEC} SECOND
-        ORDER BY (pay_amount = ?) DESC, ABS(pay_amount - ?), id DESC
+      `SELECT i.*, a.khqr_name AS account_name FROM ${this.t.intents} i LEFT JOIN ${this.t.accounts} a ON a.id = i.account_id
+        WHERE i.account_id = ? AND i.currency = ? AND ABS(i.pay_amount - ?) <= ?
+          AND i.created_at BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL ${CLOCK_SKEW_SEC} SECOND
+        ORDER BY (i.pay_amount = ?) DESC, ABS(i.pay_amount - ?), i.id DESC
         LIMIT 1`,
-      [tx.currency, tx.amount, tolerance, tx.received_at, tx.received_at, tx.amount, tx.amount],
+      [tx.account_id, tx.currency, tx.amount, tolerance, tx.received_at, tx.received_at, tx.amount, tx.amount],
     );
     return row ?? null;
   }
 
   // ---------- helpers ----------
 
-  /** Wake only the long-polls waiting for this order (API by order_ref, payment page by public id). */
+  /** Wake only the long-polls waiting for this order (API by public id / order, payment page by public id). */
   #notify(row) {
-    this.bell?.ring(`o:${row.order_ref}`);
+    this.bell?.ring(`o:${row.merchant_id}:${row.order_ref}`);
     this.bell?.ring(`p:${row.public_id}`);
   }
 
@@ -416,14 +496,28 @@ export class PaymentIntents {
   }
 
   async #row(column, value) {
-    const rows = await this.pool.query(`SELECT * FROM ${this.t.intents} WHERE ${column} = ? LIMIT 1`, [value]);
+    const rows = await this.pool.query(
+      `SELECT i.*, a.khqr_name AS account_name FROM ${this.t.intents} i LEFT JOIN ${this.t.accounts} a ON a.id = i.account_id
+        WHERE i.${column} = ? LIMIT 1`,
+      [value],
+    );
+    return rows[0] ?? null;
+  }
+
+  async #rowByOrder(merchantId, orderRef) {
+    const rows = await this.pool.query(
+      `SELECT i.*, a.khqr_name AS account_name FROM ${this.t.intents} i LEFT JOIN ${this.t.accounts} a ON a.id = i.account_id
+        WHERE i.merchant_id = ? AND i.order_ref = ? LIMIT 1`,
+      [merchantId, orderRef],
+    );
     return rows[0] ?? null;
   }
 
   #validate(input = {}) {
     const bad = (msg) => new IntentError(400, 'invalid_request', msg);
-    const orderRef = String(input.order_ref ?? '').trim();
-    if (!ORDER_REF_RE.test(orderRef)) throw bad('order_ref: 1-100 characters of A-Z a-z 0-9 _ . : # / -');
+    // no order_ref given: a fresh UUIDv7 (e.g. 01a23051-e083-79db-a14d-0a2507976044), so it can never collide
+    const orderRef = String(input.order_ref ?? '').trim() || uuidv7();
+    if (!ORDER_REF_RE.test(orderRef)) throw bad('order_ref: 1-100 characters of A-Z a-z 0-9 _ . : # / - (or leave it out to get a UUID)');
     const currency = normalizeCurrency(input.currency ?? 'USD');
     if (!currency) throw bad('currency must be USD or KHR');
     const amount = normalizeAmount(input.amount);
@@ -456,12 +550,15 @@ export class PaymentIntents {
     return { orderRef, currency, amount, ttlSec, customerRef, returnUrl, metadata };
   }
 
-  /** API view (for the shop's backend). */
+  /** API view (merchant backend). */
   toDto = (row) => {
     if (!row) return null;
     const expired = row.status === 'pending' && fromDbTime(row.expires_at, this.tz).getTime() <= Date.now();
     const status = expired ? 'expired' : row.status;
     return {
+      id: row.public_id,
+      merchant_id: row.merchant_id,
+      account_id: row.account_id,
       order_ref: row.order_ref,
       status,
       currency: row.currency,
@@ -487,7 +584,7 @@ export class PaymentIntents {
     const dto = this.toDto(row);
     return {
       status: dto.status,
-      merchant: this.merchant.merchantName,
+      merchant: row.account_name ?? '',
       order_ref: dto.order_ref,
       currency: dto.currency,
       amount: dto.amount,

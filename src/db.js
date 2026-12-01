@@ -22,6 +22,11 @@ export function createPool(db) {
       "SET sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'",
       // server default is 120s; keep pooled connections alive so the first insert after a quiet period is fast
       'SET SESSION wait_timeout = 28800',
+      // no gap locks: concurrent payment requests, the matcher and the expiry job do not block or deadlock
+      // each other on index ranges (needs binlog_format MIXED/ROW, the default, or binary logging off)
+      'SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED',
+      // fail fast instead of holding an API request for 50 s; such errors are retried by the caller
+      'SET SESSION innodb_lock_wait_timeout = 10',
     ],
   });
 }

@@ -8,59 +8,71 @@ const REASONS = {
   late_payment: 'จ่ายหลัง QR หมดอายุหรือหลังยกเลิก',
   paid_before_order: 'เงินเข้าก่อนสร้าง order',
   no_order: 'ไม่มี order ที่เกี่ยวข้อง',
+  unrouted: 'เงินเข้าในกลุ่ม Telegram ที่ยังไม่ได้ผูกกับบัญชีใด',
+  merchant_mismatch: 'ชื่อร้านในแจ้งเตือนไม่ตรงกับ QR ของบัญชีนี้ (ไม่จับคู่อัตโนมัติ)',
 };
 
 /**
- * Sends short messages to the shop staff's Telegram chat (one at a time, never throws).
- * Telegram lets a bot post only ~20 messages/minute in a group, so "paid" alerts arriving close
- * together are merged into one summary, and 429 answers are retried after retry_after.
+ * Telegram messages: "paid" notices go to each account's own group (merchant staff), everything that needs
+ * a decision goes to the platform admin chat (TG_ALERT_CHAT_ID). One queue per chat; Telegram lets a bot
+ * post ~20 messages/minute in a group, so paid notices close together are merged and 429s are retried.
  */
 export class TelegramAlerts {
-  #queue = Promise.resolve();
-  #paid = [];
-  #paidTimer = null;
+  #queues = new Map();
+  #paid = new Map();
 
-  constructor({ api, chatId, logger, batchMs = 5000 }) {
+  constructor({ api, platformChatId = null, logger, batchMs = 5000 }) {
     this.api = api;
-    this.chatId = chatId;
+    this.platformChatId = platformChatId || null;
     this.batchMs = batchMs;
     this.log = logger.child({ mod: 'alerts' });
   }
 
-  send(text) {
-    this.#queue = this.#queue.then(() => this.#deliver(text));
-    return this.#queue;
+  send(chatId, text) {
+    if (!chatId) return Promise.resolve();
+    const key = String(chatId);
+    const next = (this.#queues.get(key) ?? Promise.resolve()).then(() => this.#deliver(key, text));
+    this.#queues.set(key, next);
+    return next;
   }
 
-  async #deliver(text, attempt = 1) {
+  async #deliver(chatId, text, attempt = 1) {
     try {
-      await this.api.call('sendMessage', { chat_id: this.chatId, text, link_preview_options: { is_disabled: true } });
+      await this.api.call('sendMessage', { chat_id: chatId, text, link_preview_options: { is_disabled: true } });
     } catch (err) {
       if (err.code === 429 && attempt <= 5) {
         await delay((err.retryAfter ?? 5) * 1000);
-        return this.#deliver(text, attempt + 1);
+        return this.#deliver(chatId, text, attempt + 1);
       }
-      this.log.warn({ err: err.message }, 'alert not sent');
+      this.log.warn({ err: err.message, chatId }, 'alert not sent');
     }
     return undefined;
   }
 
-  paid(intent, tx) {
-    this.#paid.push({ intent, tx });
-    this.#paidTimer ??= setTimeout(() => this.#flushPaid(), this.batchMs);
+  paid(chatId, intent, tx) {
+    if (!chatId) return;
+    const key = String(chatId);
+    let box = this.#paid.get(key);
+    if (!box) {
+      box = { items: [], timer: setTimeout(() => this.#flushPaid(key), this.batchMs) };
+      this.#paid.set(key, box);
+    }
+    box.items.push({ intent, tx });
   }
 
-  /** Send whatever is waiting (used on shutdown). */
   async flush() {
-    clearTimeout(this.#paidTimer);
-    this.#flushPaid();
-    await this.#queue;
+    for (const [key, box] of this.#paid) {
+      clearTimeout(box.timer);
+      this.#flushPaid(key);
+    }
+    await Promise.all([...this.#queues.values()]);
   }
 
-  #flushPaid() {
-    this.#paidTimer = null;
-    const items = this.#paid.splice(0);
-    if (items.length === 1) this.send(this.#paidText(items[0].intent, items[0].tx));
+  #flushPaid(key) {
+    const box = this.#paid.get(key);
+    this.#paid.delete(key);
+    const items = box?.items ?? [];
+    if (items.length === 1) this.send(key, this.#paidText(items[0].intent, items[0].tx));
     else if (items.length > 1) {
       const totals = new Map();
       for (const { intent } of items) totals.set(intent.currency, (totals.get(intent.currency) ?? 0) + toCents(intent.pay_amount));
@@ -70,40 +82,38 @@ export class TelegramAlerts {
         lines.push(`• ${intent.order_ref} ${formatMoney(intent.pay_amount, intent.currency)} ${tx?.payer_name ?? ''}`.trim());
       }
       if (items.length > 15) lines.push(`… และอีก ${items.length - 15} order`);
-      this.send(lines.join('\n'));
+      this.send(key, lines.join('\n'));
     }
   }
 
   #paidText(intent, tx) {
-    return ([
+    return [
       `✅ ชำระแล้ว: order ${intent.order_ref}`,
       `${formatMoney(intent.pay_amount, intent.currency)} (ราคา ${formatMoney(intent.amount, intent.currency)})`,
       tx ? `จาก ${tx.payer_name ?? '-'} ${tx.payer_account ? `(${tx.payer_account})` : ''}`.trim() : null,
       `Trx ${intent.trx_id}${intent.matched_by === 'manual' ? ' · จับคู่ด้วยมือ' : ''}`,
-    ].filter(Boolean).join('\n'));
+    ].filter(Boolean).join('\n');
   }
 
-  review({ transaction: tx, intent, reason }) {
+  review({ transaction: tx, intent, reason, merchantName = null }) {
     const lines = [
       '⚠️ เงินเข้าแต่จับคู่อัตโนมัติไม่ได้ (ต้องตรวจ)',
+      merchantName ? `ร้าน: ${merchantName}` : null,
       `${formatMoney(tx.amount, tx.currency)} จาก ${tx.payer_name ?? '-'} ${tx.payer_account ? `(${tx.payer_account})` : ''}`.trim(),
       `Trx ${tx.trx_id}`,
       `สาเหตุที่น่าจะเป็น: ${REASONS[reason] ?? reason}`,
+      intent ? `order ที่ใกล้เคียง: ${intent.order_ref} (ต้องจ่าย ${formatMoney(intent.pay_amount, intent.currency)}, สถานะ ${intent.status})` : null,
+      'ตรวจและผูกรายการได้ที่หน้า admin',
     ];
-    if (intent) {
-      lines.push(`order ที่ใกล้เคียง: ${intent.order_ref} (ต้องจ่าย ${formatMoney(intent.pay_amount, intent.currency)}, สถานะ ${intent.status})`);
-      if (intent.status !== 'paid') {
-        lines.push(`ถ้าใช่ order นี้: POST /api/payment-intents/${intent.order_ref}/match {"trx_id":"${tx.trx_id}"${reason === 'paid_full_price' ? '' : ',"force":true'}}`);
-      }
-    }
-    return this.send(lines.join('\n'));
+    return this.send(this.platformChatId, lines.filter(Boolean).join('\n'));
   }
 
   unparsed({ reason, text }) {
-    return this.send(`❗ อ่านข้อความจาก ABA ไม่ออก (${reason}) ถูกเก็บใน aba_unparsed\n${String(text).slice(0, 300)}`);
+    return this.send(this.platformChatId, `❗ อ่านข้อความจาก ABA ไม่ออก (${reason}) ถูกเก็บใน aba_unparsed\n${String(text).slice(0, 300)}`);
   }
 
-  webhookFailed(intent, err) {
-    return this.send(`❗ ส่ง webhook แจ้ง order ${intent.order_ref} ไม่สำเร็จหลายครั้ง (${err.message}) ให้ตรวจระบบร้าน`);
+  webhookFailed(intent, err, merchantName = null) {
+    return this.send(this.platformChatId,
+      `❗ ส่ง webhook แจ้ง order ${intent.order_ref}${merchantName ? ` ของร้าน ${merchantName}` : ''} ไม่สำเร็จหลายครั้ง (${err.message})`);
   }
 }

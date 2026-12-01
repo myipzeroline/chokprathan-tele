@@ -18,6 +18,7 @@ class LruSet {
 }
 
 const sha1 = (s) => crypto.createHash('sha1').update(s).digest('hex');
+const nameKey = (s) => String(s ?? '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
 
 /**
  * parse -> de-duplicate -> group-commit into MariaDB -> ring the doorbell.
@@ -59,9 +60,12 @@ export class IngestPipeline {
 
   /**
    * Resolves only after the message is durably stored (or recognised as a duplicate).
-   * @param {{text: string, receivedAt?: Date, source: string, tgChatId?: string|null, tgMessageId?: number|null}} msg
+   * @param {{text: string, receivedAt?: Date, source: string, tgChatId?: string|null, tgMessageId?: number|null,
+   *   merchantId?: number|null, accountId?: number|null, expectedName?: string|null}} msg
+   *   expectedName: the merchant name in the account's KHQR. A notification printed for another merchant name
+   *   is stored but flagged, so it can never be matched to this account's orders by mistake.
    */
-  submit({ text, receivedAt = new Date(), source, tgChatId = null, tgMessageId = null }) {
+  submit({ text, receivedAt = new Date(), source, tgChatId = null, tgMessageId = null, merchantId = null, accountId = null, expectedName = null }) {
     this.stats.received++;
     const rawText = String(text ?? '').trim();
     if (!rawText) return Promise.resolve({ status: 'ignored', reason: 'empty' });
@@ -70,10 +74,12 @@ export class IngestPipeline {
     const parsed = parseAbaMessage(rawText, { receivedAt, tzOffsetMinutes: this.tz });
     let item;
     if (parsed.ok) {
+      const reviewFlag = expectedName && parsed.tx.merchant && nameKey(parsed.tx.merchant) !== nameKey(expectedName)
+        ? 'merchant_mismatch' : null;
       item = {
         kind: 'tx',
         key: `t:${parsed.tx.trxId}`,
-        row: { ...parsed.tx, receivedAt, source, tgChatId, tgMessageId, rawText },
+        row: { ...parsed.tx, receivedAt, source, tgChatId, tgMessageId, rawText, merchantId, accountId, reviewFlag },
       };
     } else {
       const sourceKey = tgChatId != null ? `tg:${tgChatId}:${tgMessageId}` : `${source}:${sha1(rawText)}`;
@@ -81,7 +87,7 @@ export class IngestPipeline {
         kind: 'unparsed',
         key: `u:${sourceKey}`,
         reason: parsed.reason,
-        row: { source, sourceKey, tgChatId, tgMessageId, rawText, receivedAt },
+        row: { source, sourceKey, tgChatId, tgMessageId, rawText, receivedAt, merchantId, accountId },
       };
     }
 
@@ -145,9 +151,9 @@ export class IngestPipeline {
       let result;
       if (item.kind === 'tx' && newIds.has(item.row.trxId)) {
         fresh++;
-        const { trxId, amount, currency, payerName, source } = item.row;
-        result = { status: 'inserted', id: newIds.get(trxId), trxId };
-        this.log.info({ id: result.id, trxId, amount, currency, payer: payerName, source }, 'new transaction');
+        const { trxId, amount, currency, payerName, source, merchantId, accountId, reviewFlag } = item.row;
+        result = { status: 'inserted', id: newIds.get(trxId), trxId, merchantId, accountId, reviewFlag };
+        this.log.info({ id: result.id, trxId, amount, currency, payer: payerName, source, merchantId, accountId, reviewFlag }, 'new transaction');
       } else if (item.kind === 'unparsed' && newUnparsed.has(item.row.sourceKey)) {
         this.stats.unparsed++;
         result = { status: 'unparsed', reason: item.reason };

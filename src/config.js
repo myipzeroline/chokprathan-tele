@@ -53,12 +53,13 @@ export const config = {
     port: httpPort,
     // address customers use to open payment pages, e.g. https://pay.yourshop.com
     publicBaseUrl: str('PUBLIC_BASE_URL', `http://localhost:${httpPort}`),
-    apiToken: str('API_TOKEN'),
-    ingestToken: str('INGEST_TOKEN'),
+    // who may set X-Forwarded-For: loopback / uniquelocal / cloudflare / IPs / CIDRs, or true (anyone) / false
+    trustProxy: str('TRUST_PROXY', 'loopback,uniquelocal,cloudflare'),
   },
   // Payment requests: unique amount per order + one-time KHQR with that amount locked
   intents: {
-    khqrTemplate: str('KHQR_TEMPLATE'), // text inside the shop's printed KHQR
+    // single-shop installs only: imported once as the first merchant's ABA account (see schema.js)
+    khqrTemplate: str('KHQR_TEMPLATE'),
     ttlSec: int('INTENT_TTL_SEC', 600),
     maxTtlSec: int('INTENT_MAX_TTL_SEC', 1800),
     slots: int('INTENT_SLOTS', 10),
@@ -67,13 +68,20 @@ export const config = {
     maxPendingPerCustomer: int('INTENT_MAX_PENDING_PER_CUSTOMER', 3),
     alertAllUnmatched: bool('ALERT_ALL_UNMATCHED', false),
   },
+  security: {
+    masterKey: str('MASTER_KEY'), // 32 random bytes, base64 (npm run genkey). Encrypts secrets stored in the DB.
+    sessionIdleMin: int('SESSION_IDLE_MIN', 30),
+    sessionMaxHours: int('SESSION_MAX_HOURS', 12),
+    cookieSecure: bool('COOKIE_SECURE', true),
+    apiClockSkewSec: int('API_CLOCK_SKEW_SEC', 300),
+  },
   webhook: {
-    url: str('WEBHOOK_URL'),
-    secret: str('WEBHOOK_SECRET'),
+    // only for local testing: let webhooks reach localhost / private network addresses
+    allowPrivate: bool('WEBHOOK_ALLOW_PRIVATE', false),
   },
   alerts: {
+    // platform staff chat: payments that need review, unreadable ABA messages, webhook failures
     chatId: str('TG_ALERT_CHAT_ID'),
-    onPaid: bool('ALERT_ON_PAID', true),
   },
   aba: {
     // ABA prints local Cambodia time ("Nov 30, 05:02 PM") without a year or zone.
@@ -86,9 +94,10 @@ export const config = {
     apiId: int('TG_API_ID', 0),
     apiHash: str('TG_API_HASH'),
     sessionFile: path.resolve(ROOT, str('TG_SESSION_FILE', './data/telegram.session')),
-    // shared by both modes (same id format)
+    // single-shop installs only (migrated into merchant #1); merchants link their own groups in the console
     chatIds: list('TG_CHAT_IDS'),
-    senderIds: list('TG_SENDER_IDS'),
+    // trusted ABA notification bots; default = the official "PayWay by ABA" bot
+    senderIds: list('TG_SENDER_IDS').length ? list('TG_SENDER_IDS') : ['1148497258'],
     pollIntervalSec: int('TG_POLL_INTERVAL_SEC', 15),
     backfillLimit: int('TG_BACKFILL_LIMIT', 200),
   },
@@ -99,5 +108,13 @@ export function tableNames(prefix = config.db.tablePrefix) {
     tx: `${prefix}aba_transactions`,
     unparsed: `${prefix}aba_unparsed`,
     intents: `${prefix}aba_payment_intents`,
+    merchants: `${prefix}pf_merchants`,
+    accounts: `${prefix}pf_accounts`,
+    users: `${prefix}pf_users`,
+    sessions: `${prefix}pf_sessions`,
+    apiKeys: `${prefix}pf_api_keys`,
+    idempotency: `${prefix}pf_idempotency`,
+    apiNonces: `${prefix}pf_api_nonces`,
+    audit: `${prefix}pf_audit`,
   };
 }

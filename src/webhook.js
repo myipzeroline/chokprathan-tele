@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { safePost } from './safe-http.js';
 
 // Retry schedule after a failed delivery (seconds); after the last one the event is marked "failed".
 const BACKOFF_SEC = [5, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 14400, 28800];
@@ -9,7 +10,8 @@ export function signWebhook(secret, timestamp, body) {
 }
 
 /**
- * Pushes "order paid" events to the shop (WEBHOOK_URL). The state lives in aba_payment_intents
+ * Pushes "order paid" events to each merchant's webhook URL (set in the console, signed with that
+ * merchant's own secret). The state lives in aba_payment_intents
  * (webhook_status / attempts / next_at), so nothing is lost on restart. Delivery is at-least-once:
  * the receiver must ignore an X-Webhook-Id it has already processed.
  */
@@ -18,14 +20,14 @@ export class WebhookDispatcher {
   #running = false;
   #again = false;
 
-  constructor({ pool, tables, intents, url, secret, logger, fetchImpl = globalThis.fetch, onGiveUp = () => {}, concurrency = 8 }) {
+  constructor({ pool, tables, intents, merchants, logger, fetchImpl = null, allowPrivate = false, onGiveUp = () => {}, concurrency = 8 }) {
     this.concurrency = concurrency;
     this.pool = pool;
     this.t = tables;
     this.intents = intents;
-    this.url = url;
-    this.secret = secret;
-    this.fetch = fetchImpl;
+    this.merchants = merchants;
+    // merchant-controlled URLs: public addresses only, no redirects (SSRF), see safe-http.js
+    this.fetch = fetchImpl ?? ((url, init) => safePost(url, { headers: init.headers, body: init.body, allowPrivate }));
     this.onGiveUp = onGiveUp;
     this.log = logger.child({ mod: 'webhook' });
   }
@@ -71,34 +73,58 @@ export class WebhookDispatcher {
     return rows.length;
   }
 
-  async #deliver(row) {
-    const eventId = `evt_${row.id}_paid`;
-    const body = JSON.stringify({
-      id: eventId,
-      type: 'payment_intent.paid',
-      created_at: new Date().toISOString(),
-      data: { ...this.intents.toDto(row), transaction: await this.intents.transaction(row.trx_id) },
-    });
+  /** POST one signed event; throws on network errors / non-2xx. */
+  async post(config, eventId, payload) {
+    const body = JSON.stringify(payload);
     const timestamp = Math.floor(Date.now() / 1000);
+    const res = await this.fetch(config.url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'user-agent': 'aba-payments-webhook/1',
+        'x-webhook-id': eventId,
+        'x-webhook-timestamp': String(timestamp),
+        'x-webhook-signature': signWebhook(config.secret, timestamp, body),
+      },
+      body,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.status;
+  }
+
+  /** Console "send test event" button. */
+  async sendTest(merchantId) {
+    const config = await this.merchants.webhookConfig(merchantId);
+    if (!config) return { ok: false, error: 'ยังไม่ได้ตั้ง URL และ secret' };
     try {
-      const res = await this.fetch(this.url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'user-agent': 'aba-tele-webhook/1',
-          'x-webhook-id': eventId,
-          'x-webhook-timestamp': String(timestamp),
-          'x-webhook-signature': signWebhook(this.secret, timestamp, body),
-        },
-        body,
-        signal: AbortSignal.timeout(10_000),
+      const status = await this.post(config, `evt_test_${Date.now()}`, { id: `evt_test_${Date.now()}`, type: 'ping', created_at: new Date().toISOString(), data: {} });
+      return { ok: true, status };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
+  async #deliver(row) {
+    const config = await this.merchants.webhookConfig(row.merchant_id);
+    if (!config) {
+      await this.pool.query(`UPDATE ${this.t.intents} SET webhook_status = NULL WHERE id = ?`, [row.id]);
+      return;
+    }
+    const eventId = `evt_${row.id}_paid`;
+    const dto = this.intents.toDto(row);
+    const { merchant_id: _m, webhook_status: _w, ...data } = dto;
+    try {
+      await this.post(config, eventId, {
+        id: eventId,
+        type: 'payment.paid',
+        created_at: new Date().toISOString(),
+        data: { ...data, transaction: await this.intents.transaction(row.trx_id) },
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       await this.pool.query(
         `UPDATE ${this.t.intents} SET webhook_status = 'sent', webhook_attempts = webhook_attempts + 1, webhook_error = NULL WHERE id = ?`,
         [row.id],
       );
-      this.log.info({ order: row.order_ref, eventId }, 'webhook delivered');
+      this.log.info({ merchantId: row.merchant_id, order: row.order_ref, eventId }, 'webhook delivered');
     } catch (err) {
       const attempts = row.webhook_attempts + 1;
       const giveUp = attempts > BACKOFF_SEC.length;

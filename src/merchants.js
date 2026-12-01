@@ -1,0 +1,359 @@
+import crypto from 'node:crypto';
+import { validateTemplate } from './khqr.js';
+import { randomToken, sha256hex } from './security.js';
+import { userActor } from './audit.js';
+import { dbTimeToIso, toDbTime } from './time.js';
+
+export class MerchantError extends Error {
+  constructor(statusCode, code, message, data) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+    this.data = data;
+  }
+}
+
+const CODE_RE = /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/;
+const PAIRING_TTL_MIN = 30;
+const bad = (msg) => new MerchantError(400, 'invalid_request', msg);
+const notFound = () => new MerchantError(404, 'not_found', 'ไม่พบข้อมูล');
+export const normalizePairingCode = (code) => String(code ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+function pairingCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(8);
+  let out = '';
+  for (const b of bytes) out += alphabet[b % alphabet.length];
+  return `${out.slice(0, 4)}-${out.slice(4)}`;
+}
+
+/** Merchants, their ABA accounts, webhook settings, and the Telegram group <-> account mapping. */
+export class MerchantService {
+  #chatCache = new Map();
+  #cacheAt = 0;
+
+  constructor({ pool, tables, vault, tzOffsetMinutes, logger, audit, users }) {
+    this.pool = pool;
+    this.t = tables;
+    this.vault = vault;
+    this.tz = tzOffsetMinutes;
+    this.log = logger.child({ mod: 'merchants' });
+    this.audit = audit;
+    this.users = users;
+  }
+
+  // ---------- merchants ----------
+
+  publicMerchant = (m) => ({
+    id: m.id,
+    code: m.code,
+    name: m.name,
+    status: m.status,
+    webhook_url: m.webhook_url,
+    webhook_secret_set: Boolean(m.webhook_secret_enc),
+    created_at: dbTimeToIso(m.created_at, this.tz),
+    accounts: m.accounts === undefined ? undefined : Number(m.accounts),
+    users: m.users === undefined ? undefined : Number(m.users),
+  });
+
+  async list() {
+    const rows = await this.pool.query(
+      `SELECT m.*, (SELECT COUNT(*) FROM ${this.t.accounts} a WHERE a.merchant_id = m.id) AS accounts,
+              (SELECT COUNT(*) FROM ${this.t.users} u WHERE u.merchant_id = m.id) AS users
+         FROM ${this.t.merchants} m ORDER BY m.id`,
+    );
+    return rows.map(this.publicMerchant);
+  }
+
+  async getRow(id) {
+    const [m] = await this.pool.query(`SELECT * FROM ${this.t.merchants} WHERE id = ?`, [id]);
+    return m ?? null;
+  }
+
+  async get(id) {
+    const m = await this.getRow(id);
+    if (!m) throw notFound();
+    return this.publicMerchant(m);
+  }
+
+  async create({ name, code, owner }, actor, ip = null) {
+    const cleanName = String(name ?? '').trim();
+    if (!cleanName || cleanName.length > 150) throw bad('ชื่อร้านต้องยาว 1-150 ตัวอักษร');
+    const cleanCode = String(code ?? '').trim().toLowerCase();
+    if (!CODE_RE.test(cleanCode)) throw bad('รหัสร้านใช้ a-z 0-9 และ - ยาว 3-40 ตัว');
+    if (!owner?.email || !owner?.name) throw bad('ต้องระบุอีเมลและชื่อเจ้าของร้าน');
+    let res;
+    try {
+      res = await this.pool.query(`INSERT INTO ${this.t.merchants} (code, name) VALUES (?, ?)`, [cleanCode, cleanName]);
+    } catch (err) {
+      if (err.errno === 1062) throw new MerchantError(409, 'code_taken', 'รหัสร้านนี้ถูกใช้แล้ว');
+      throw err;
+    }
+    const merchantId = Number(res.insertId);
+    let ownerResult;
+    try {
+      ownerResult = await this.users.createUser({ merchantId, email: owner.email, name: owner.name, role: 'owner' }, actor, ip);
+    } catch (err) {
+      await this.pool.query(`DELETE FROM ${this.t.merchants} WHERE id = ?`, [merchantId]);
+      throw err;
+    }
+    await this.audit?.record({ actor: userActor(actor), merchantId, action: 'merchant.create', target: cleanCode, ip });
+    return { merchant: await this.get(merchantId), owner: ownerResult };
+  }
+
+  async update(id, { name, status }, actor, ip = null) {
+    const m = await this.getRow(id);
+    if (!m) throw notFound();
+    const sets = [];
+    const params = [];
+    if (name !== undefined) {
+      const n = String(name).trim();
+      if (!n || n.length > 150) throw bad('ชื่อร้านต้องยาว 1-150 ตัวอักษร');
+      sets.push('name = ?');
+      params.push(n);
+    }
+    if (status !== undefined) {
+      if (!['active', 'suspended'].includes(status)) throw bad('สถานะไม่ถูกต้อง');
+      sets.push('status = ?');
+      params.push(status);
+    }
+    if (sets.length) await this.pool.query(`UPDATE ${this.t.merchants} SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
+    this.invalidate();
+    await this.audit?.record({ actor: userActor(actor), merchantId: id, action: 'merchant.update', ip, details: { name, status } });
+    return this.get(id);
+  }
+
+  // ---------- webhook ----------
+
+  async setWebhook(merchantId, url, actor, ip = null) {
+    let clean = null;
+    if (url) {
+      try {
+        const u = new URL(String(url));
+        const local = ['localhost', '127.0.0.1'].includes(u.hostname);
+        if (u.protocol !== 'https:' && !(local && u.protocol === 'http:')) throw new Error('scheme');
+        clean = u.toString();
+      } catch {
+        throw bad('webhook URL ต้องเป็น https://');
+      }
+    }
+    await this.pool.query(`UPDATE ${this.t.merchants} SET webhook_url = ? WHERE id = ?`, [clean, merchantId]);
+    await this.audit?.record({ actor: userActor(actor), merchantId, action: 'webhook.update', target: clean, ip });
+    return this.get(merchantId);
+  }
+
+  async rotateWebhookSecret(merchantId, actor, ip = null) {
+    const secret = `whsec_${randomToken(24)}`;
+    await this.pool.query(`UPDATE ${this.t.merchants} SET webhook_secret_enc = ? WHERE id = ?`, [this.vault.encrypt(secret), merchantId]);
+    await this.audit?.record({ actor: userActor(actor), merchantId, action: 'webhook.rotate_secret', ip });
+    return secret;
+  }
+
+  async webhookConfig(merchantId) {
+    const m = await this.getRow(merchantId);
+    if (!m?.webhook_url || !m.webhook_secret_enc) return null;
+    return { url: m.webhook_url, secret: this.vault.decrypt(m.webhook_secret_enc) };
+  }
+
+  // ---------- ABA accounts ----------
+
+  publicAccount = (a) => ({
+    id: a.id,
+    merchant_id: a.merchant_id,
+    label: a.label,
+    khqr_identity: a.khqr_identity,
+    khqr_name: a.khqr_name,
+    status: a.status,
+    telegram: {
+      linked: a.tg_chat_id != null,
+      chat_id: a.tg_chat_id != null ? String(a.tg_chat_id) : null,
+      title: a.tg_chat_title,
+      invite_link: a.tg_invite_link,
+      alerts: Boolean(a.tg_alerts),
+      pairing_pending: Boolean(a.pairing_code_hash),
+    },
+    aba_connected_at: dbTimeToIso(a.aba_connected_at, this.tz),
+    last_notification_at: dbTimeToIso(a.last_notification_at, this.tz),
+    created_at: dbTimeToIso(a.created_at, this.tz),
+  });
+
+  async listAccounts(merchantId) {
+    const rows = await this.pool.query(`SELECT * FROM ${this.t.accounts} WHERE merchant_id = ? ORDER BY id`, [merchantId]);
+    return rows.map(this.publicAccount);
+  }
+
+  async accountRow(id, merchantId) {
+    const [a] = await this.pool.query(`SELECT * FROM ${this.t.accounts} WHERE id = ? AND merchant_id = ?`, [id, merchantId]);
+    if (!a) throw notFound();
+    return a;
+  }
+
+  async createAccount(merchantId, { label, khqr }, actor, ip = null) {
+    const cleanLabel = String(label ?? '').trim();
+    if (!cleanLabel || cleanLabel.length > 100) throw bad('ชื่อบัญชีต้องยาว 1-100 ตัวอักษร');
+    let info;
+    try {
+      info = validateTemplate(String(khqr ?? '').trim());
+    } catch (err) {
+      throw bad(`QR ใช้ไม่ได้: ${err.message}`);
+    }
+    const identity = info.merchantId ?? info.accountId;
+    let res;
+    try {
+      res = await this.pool.query(
+        `INSERT INTO ${this.t.accounts} (merchant_id, label, khqr_template, khqr_identity, khqr_name) VALUES (?, ?, ?, ?, ?)`,
+        [merchantId, cleanLabel, String(khqr).trim(), identity, info.merchantName],
+      );
+    } catch (err) {
+      if (err.errno === 1062) throw new MerchantError(409, 'account_exists', 'บัญชี ABA นี้ถูกเพิ่มในระบบแล้ว (บัญชีหนึ่งใช้ได้กับร้านเดียว)');
+      throw err;
+    }
+    await this.audit?.record({ actor: userActor(actor), merchantId, action: 'account.create', target: identity, ip });
+    return this.publicAccount(await this.accountRow(res.insertId, merchantId));
+  }
+
+  async updateAccount(id, merchantId, { label, status, tg_alerts: tgAlerts }, actor, ip = null) {
+    const a = await this.accountRow(id, merchantId);
+    const sets = [];
+    const params = [];
+    if (label !== undefined) {
+      const l = String(label).trim();
+      if (!l || l.length > 100) throw bad('ชื่อบัญชีต้องยาว 1-100 ตัวอักษร');
+      sets.push('label = ?');
+      params.push(l);
+    }
+    if (status !== undefined) {
+      if (!['active', 'disabled'].includes(status)) throw bad('สถานะไม่ถูกต้อง');
+      const next = status === 'disabled' ? 'disabled' : a.tg_chat_id == null ? 'setup' : a.aba_connected_at ? 'active' : 'waiting_aba';
+      sets.push('status = ?');
+      params.push(next);
+    }
+    if (tgAlerts !== undefined) {
+      sets.push('tg_alerts = ?');
+      params.push(tgAlerts ? 1 : 0);
+    }
+    if (sets.length) await this.pool.query(`UPDATE ${this.t.accounts} SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
+    this.invalidate();
+    await this.audit?.record({ actor: userActor(actor), merchantId, action: 'account.update', target: String(id), ip, details: { label, status, tg_alerts: tgAlerts } });
+    return this.publicAccount(await this.accountRow(id, merchantId));
+  }
+
+  /** Account used for a new payment request: the given one, or the merchant's only active account. */
+  async accountForPayment(merchantId, accountId = null) {
+    const rows = accountId
+      ? await this.pool.query(`SELECT * FROM ${this.t.accounts} WHERE id = ? AND merchant_id = ?`, [accountId, merchantId])
+      : await this.pool.query(`SELECT * FROM ${this.t.accounts} WHERE merchant_id = ? AND status = 'active' ORDER BY id`, [merchantId]);
+    if (!rows.length) throw new MerchantError(accountId ? 404 : 409, accountId ? 'account_not_found' : 'no_active_account',
+      accountId ? 'ไม่พบบัญชีนี้' : 'ร้านนี้ยังไม่มีบัญชี ABA ที่พร้อมรับเงิน');
+    if (!accountId && rows.length > 1) {
+      throw new MerchantError(400, 'account_required', 'ร้านนี้มีหลายบัญชี ต้องระบุ account_id', { accounts: rows.map((a) => a.id) });
+    }
+    const a = rows[0];
+    if (a.status !== 'active') throw new MerchantError(409, 'account_not_ready', 'บัญชีนี้ยังไม่พร้อมรับเงิน (ต้องผูกกลุ่ม Telegram และเชื่อมแจ้งเตือน ABA ก่อน)');
+    return a;
+  }
+
+  // ---------- Telegram group <-> account ----------
+
+  async createPairingCode(accountId, merchantId, actor, ip = null) {
+    const a = await this.accountRow(accountId, merchantId);
+    if (a.tg_chat_id != null) throw new MerchantError(409, 'already_linked', 'บัญชีนี้ผูกกลุ่ม Telegram แล้ว ยกเลิกการผูกก่อน');
+    const code = pairingCode();
+    await this.pool.query(
+      `UPDATE ${this.t.accounts} SET pairing_code_hash = ?, pairing_expires_at = ? WHERE id = ?`,
+      [sha256hex(normalizePairingCode(code)), toDbTime(new Date(Date.now() + PAIRING_TTL_MIN * 60_000), this.tz), accountId],
+    );
+    await this.audit?.record({ actor: userActor(actor), merchantId, action: 'account.pairing_code', target: String(accountId), ip });
+    return { code, expires_in_min: PAIRING_TTL_MIN };
+  }
+
+  /** Called by the bot when someone sends "/pair CODE" in a group. */
+  async pairChat(code, { chatId, title }) {
+    const hash = sha256hex(normalizePairingCode(code));
+    const [a] = await this.pool.query(
+      `SELECT * FROM ${this.t.accounts} WHERE pairing_code_hash = ? AND pairing_expires_at > NOW(3) AND tg_chat_id IS NULL`,
+      [hash],
+    );
+    if (!a) throw new MerchantError(404, 'invalid_code', 'รหัสไม่ถูกต้องหรือหมดอายุ');
+    return this.#attachChat(a, { chatId, title, inviteLink: null, via: 'pairing' });
+  }
+
+  /** Called after the platform created a group for this account automatically. */
+  async attachCreatedGroup(accountId, merchantId, { chatId, title, inviteLink }) {
+    const a = await this.accountRow(accountId, merchantId);
+    if (a.tg_chat_id != null) throw new MerchantError(409, 'already_linked', 'บัญชีนี้ผูกกลุ่ม Telegram แล้ว');
+    return this.#attachChat(a, { chatId, title, inviteLink, via: 'auto' });
+  }
+
+  async #attachChat(a, { chatId, title, inviteLink, via }) {
+    try {
+      await this.pool.query(
+        `UPDATE ${this.t.accounts}
+            SET tg_chat_id = ?, tg_chat_title = ?, tg_invite_link = ?, pairing_code_hash = NULL, pairing_expires_at = NULL,
+                status = IF(status = 'disabled', 'disabled', IF(aba_connected_at IS NULL, 'waiting_aba', 'active'))
+          WHERE id = ?`,
+        [Number(chatId), title ? String(title).slice(0, 200) : null, inviteLink, a.id],
+      );
+    } catch (err) {
+      if (err.errno === 1062) throw new MerchantError(409, 'chat_in_use', 'กลุ่มนี้ผูกกับบัญชีอื่นอยู่แล้ว (1 กลุ่มใช้ได้กับ 1 บัญชี)');
+      throw err;
+    }
+    // Payments that arrived in this group before it was linked now belong to the account.
+    const claimed = await this.pool.query(
+      `UPDATE ${this.t.tx} SET merchant_id = ?, account_id = ? WHERE tg_chat_id = ? AND account_id IS NULL`,
+      [a.merchant_id, a.id, Number(chatId)],
+    );
+    this.invalidate();
+    await this.audit?.record({ merchantId: a.merchant_id, action: 'account.telegram_linked', target: String(chatId), details: { account: a.id, via, earlier_payments: claimed.affectedRows } });
+    return this.publicAccount(await this.accountRow(a.id, a.merchant_id));
+  }
+
+  async unlinkChat(accountId, merchantId, actor, ip = null) {
+    await this.accountRow(accountId, merchantId);
+    await this.pool.query(
+      `UPDATE ${this.t.accounts} SET tg_chat_id = NULL, tg_chat_title = NULL, tg_invite_link = NULL, aba_connected_at = NULL,
+              status = IF(status = 'disabled', 'disabled', 'setup') WHERE id = ?`,
+      [accountId],
+    );
+    this.invalidate();
+    await this.audit?.record({ actor: userActor(actor), merchantId, action: 'account.telegram_unlinked', target: String(accountId), ip });
+    return this.publicAccount(await this.accountRow(accountId, merchantId));
+  }
+
+  /** The ABA bot joined or posted in a linked group: the account can take payments. */
+  async markAbaConnected(chatId) {
+    const res = await this.pool.query(
+      `UPDATE ${this.t.accounts}
+          SET aba_connected_at = COALESCE(aba_connected_at, NOW(3)),
+              status = IF(status IN ('setup', 'waiting_aba'), 'active', status)
+        WHERE tg_chat_id = ? AND (aba_connected_at IS NULL OR status IN ('setup', 'waiting_aba'))`,
+      [Number(chatId)],
+    );
+    if (res.affectedRows) this.invalidate();
+    return res.affectedRows > 0;
+  }
+
+  async touchNotification(accountId) {
+    await this.pool.query(`UPDATE ${this.t.accounts} SET last_notification_at = NOW(3) WHERE id = ?`, [accountId]);
+  }
+
+  invalidate() {
+    this.#cacheAt = 0;
+  }
+
+  /** chat id -> { accountId, merchantId, khqrName, status, alerts }, refreshed every 15 s or after a change. */
+  async resolveChat(chatId) {
+    if (Date.now() - this.#cacheAt > 15_000) {
+      const rows = await this.pool.query(
+        `SELECT a.id, a.merchant_id, a.khqr_name, a.status, a.tg_chat_id, a.tg_alerts, m.status AS merchant_status, m.name AS merchant_name
+           FROM ${this.t.accounts} a JOIN ${this.t.merchants} m ON m.id = a.merchant_id WHERE a.tg_chat_id IS NOT NULL`,
+      );
+      this.#chatCache = new Map(rows.map((r) => [String(r.tg_chat_id), {
+        accountId: r.id, merchantId: r.merchant_id, khqrName: r.khqr_name, status: r.status,
+        merchantStatus: r.merchant_status, merchantName: r.merchant_name, alerts: Boolean(r.tg_alerts),
+      }]));
+      this.#cacheAt = Date.now();
+    }
+    return this.#chatCache.get(String(chatId)) ?? null;
+  }
+}
