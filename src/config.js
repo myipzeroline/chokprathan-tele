@@ -1,0 +1,103 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+// Real environment variables win over .env (process.loadEnvFile never overrides).
+const envFile = process.env.ENV_FILE || path.join(ROOT, '.env');
+if (fs.existsSync(envFile)) process.loadEnvFile(envFile);
+
+const str = (name, def = '') => (process.env[name] ?? def).trim();
+const list = (name) => str(name).split(',').map((s) => s.trim()).filter(Boolean);
+const bool = (name, def) => {
+  const raw = str(name).toLowerCase();
+  return raw === '' ? def : ['1', 'true', 'yes', 'on'].includes(raw);
+};
+function int(name, def) {
+  const raw = str(name);
+  if (raw === '') return def;
+  const n = Number(raw);
+  if (!Number.isInteger(n)) throw new Error(`${name} must be an integer (got "${raw}")`);
+  return n;
+}
+
+/** '+07:00' -> 420 (minutes east of UTC) */
+export function parseOffset(value, name = 'timezone') {
+  const m = /^([+-])(\d{2}):(\d{2})$/.exec(value);
+  if (!m) throw new Error(`${name} must look like +07:00 (got "${value}")`);
+  return (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3]));
+}
+
+const dbTimezone = str('DB_TIMEZONE', '+07:00');
+const abaTimezone = str('ABA_TIMEZONE', '+07:00');
+const tablePrefix = str('DB_TABLE_PREFIX');
+const httpPort = int('PORT', 3000);
+if (!/^[A-Za-z0-9_]*$/.test(tablePrefix)) throw new Error('DB_TABLE_PREFIX may only contain letters, digits and _');
+
+export const config = {
+  logLevel: str('LOG_LEVEL', 'info'),
+  db: {
+    host: str('DB_HOST', '127.0.0.1'),
+    port: int('DB_PORT', 3306),
+    database: str('DB_NAME'),
+    user: str('DB_USER'),
+    password: process.env.DB_PASSWORD ?? '',
+    poolSize: int('DB_POOL_SIZE', 10),
+    timezone: dbTimezone,
+    tzOffsetMinutes: parseOffset(dbTimezone, 'DB_TIMEZONE'),
+    tablePrefix,
+  },
+  http: {
+    host: str('HOST', '0.0.0.0'),
+    port: httpPort,
+    // address customers use to open payment pages, e.g. https://pay.yourshop.com
+    publicBaseUrl: str('PUBLIC_BASE_URL', `http://localhost:${httpPort}`),
+    apiToken: str('API_TOKEN'),
+    ingestToken: str('INGEST_TOKEN'),
+  },
+  // Payment requests: unique amount per order + one-time KHQR with that amount locked
+  intents: {
+    khqrTemplate: str('KHQR_TEMPLATE'), // text inside the shop's printed KHQR
+    ttlSec: int('INTENT_TTL_SEC', 600),
+    maxTtlSec: int('INTENT_MAX_TTL_SEC', 1800),
+    slots: int('INTENT_SLOTS', 10),
+    direction: ['up', 'both'].includes(str('INTENT_AMOUNT_DIRECTION', 'down')) ? str('INTENT_AMOUNT_DIRECTION') : 'down',
+    graceSec: int('INTENT_MATCH_GRACE_SEC', 180),
+    maxPendingPerCustomer: int('INTENT_MAX_PENDING_PER_CUSTOMER', 3),
+    alertAllUnmatched: bool('ALERT_ALL_UNMATCHED', false),
+  },
+  webhook: {
+    url: str('WEBHOOK_URL'),
+    secret: str('WEBHOOK_SECRET'),
+  },
+  alerts: {
+    chatId: str('TG_ALERT_CHAT_ID'),
+    onPaid: bool('ALERT_ON_PAID', true),
+  },
+  aba: {
+    // ABA prints local Cambodia time ("Nov 30, 05:02 PM") without a year or zone.
+    tzOffsetMinutes: parseOffset(abaTimezone, 'ABA_TIMEZONE'),
+  },
+  tg: {
+    // bot mode (recommended): a normal bot that is admin in the ABA group, Bot API 10.0+
+    botToken: str('TG_BOT_TOKEN'),
+    // user mode (fallback, e.g. notifications in a private chat with the ABA bot)
+    apiId: int('TG_API_ID', 0),
+    apiHash: str('TG_API_HASH'),
+    sessionFile: path.resolve(ROOT, str('TG_SESSION_FILE', './data/telegram.session')),
+    // shared by both modes (same id format)
+    chatIds: list('TG_CHAT_IDS'),
+    senderIds: list('TG_SENDER_IDS'),
+    pollIntervalSec: int('TG_POLL_INTERVAL_SEC', 15),
+    backfillLimit: int('TG_BACKFILL_LIMIT', 200),
+  },
+};
+
+export function tableNames(prefix = config.db.tablePrefix) {
+  return {
+    tx: `${prefix}aba_transactions`,
+    unparsed: `${prefix}aba_unparsed`,
+    intents: `${prefix}aba_payment_intents`,
+  };
+}

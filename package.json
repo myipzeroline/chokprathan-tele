@@ -1,0 +1,29 @@
+{
+  "name": "aba-tele",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ABA transaction notifications -> MariaDB -> realtime API (no duplicates)",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=20.12"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "demo": "DB_TABLE_PREFIX=demo_ TG_BOT_TOKEN= TG_API_ID= TG_API_HASH= node src/index.js",
+    "demo:clean": "node scripts/drop-demo.js demo_",
+    "migrate": "node scripts/migrate.js",
+    "tg:login": "node scripts/tg-login.js",
+    "tg:discover": "node scripts/tg-discover.js",
+    "smoke": "node scripts/smoke-test.js",
+    "test": "node --test --test-concurrency=1 \"test/*.test.js\""
+  },
+  "dependencies": {
+    "fastify": "^5.12.8",
+    "mariadb": "^3.5.5",
+    "pino": "^10.4.0",
+    "qrcode": "^1.5.4",
+    "telegram": "^2.26.22"
+  }
+}
