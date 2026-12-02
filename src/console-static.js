@@ -7,6 +7,8 @@ const DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'console');
 const EXAMPLES_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'examples');
 const EXAMPLE_FILES = ['node-client.mjs', 'php-client.php'];
 const TYPES = { '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+// static and dynamic imports of another console module: import … from './x.js' / import('./x.js')
+const IMPORT_RE = /(\bfrom\s*|\bimport\s*\(\s*)(['"])\.\/([\w.-]+\.js)\2/g;
 
 const CSP = [
   "default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self' data: blob:", "connect-src 'self'",
@@ -18,13 +20,26 @@ const CSP = [
  * Assets are referenced with a content hash, so they can be cached forever and still update on deploy.
  */
 export function registerConsoleStatic(app) {
+  const raw = new Map();
+  for (const name of fs.readdirSync(DIR)) if (TYPES[path.extname(name)]) raw.set(name, fs.readFileSync(path.join(DIR, name)));
+  // a module's imports of other console modules get the target's hash too, so everything the page loads is
+  // versioned and cacheable for good; files are hashed after their imports (a changed dictionary changes
+  // i18n.js's URL, which changes app.js's URL, which changes the page)
   const assets = new Map();
-  for (const name of fs.readdirSync(DIR)) {
-    const ext = path.extname(name);
-    if (!TYPES[ext]) continue;
-    const body = fs.readFileSync(path.join(DIR, name));
-    assets.set(name, { body, type: TYPES[ext], hash: crypto.createHash('sha256').update(body).digest('hex').slice(0, 12) });
-  }
+  const build = (name, chain = []) => {
+    if (assets.has(name)) return assets.get(name);
+    if (chain.includes(name)) throw new Error(`console modules import each other: ${[...chain, name].join(' -> ')}`);
+    let body = raw.get(name);
+    if (name.endsWith('.js')) {
+      body = Buffer.from(body.toString('utf8').replace(IMPORT_RE, (whole, lead, quote, target) => (raw.has(target)
+        ? `${lead}${quote}./${target}?v=${build(target, [...chain, name]).hash}${quote}`
+        : whole)));
+    }
+    const asset = { body, type: TYPES[path.extname(name)], hash: crypto.createHash('sha256').update(body).digest('hex').slice(0, 12) };
+    assets.set(name, asset);
+    return asset;
+  };
+  for (const name of raw.keys()) build(name);
   const html = fs.readFileSync(path.join(DIR, 'index.html'), 'utf8')
     .replace(/__ASSET:([\w.-]+)__/g, (_, name) => `/admin/assets/${name}?v=${assets.get(name)?.hash ?? '0'}`);
 

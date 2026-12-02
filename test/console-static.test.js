@@ -1,0 +1,38 @@
+// The console's files: every module the page loads (app.js, then what it imports) carries its content hash,
+// so browsers keep it for good and fetch a new copy only after a deploy changes it. Pure, no database.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import Fastify from 'fastify';
+
+const { registerConsoleStatic } = await import('../src/console-static.js');
+
+test('every module the console loads is versioned and cached for good', async () => {
+  const app = Fastify();
+  registerConsoleStatic(app);
+  await app.ready();
+  try {
+    const html = (await app.inject({ method: 'GET', url: '/admin' })).body;
+    const entry = /src="(\/admin\/assets\/app\.js\?v=\w+)"/.exec(html)?.[1];
+    assert.ok(entry, 'index.html loads app.js with a version');
+    const seen = new Set();
+    const queue = [entry];
+    while (queue.length) {
+      const url = queue.shift();
+      if (seen.has(url)) continue;
+      seen.add(url);
+      const res = await app.inject({ method: 'GET', url });
+      assert.equal(res.statusCode, 200, url);
+      assert.match(res.headers['cache-control'], /immutable/, `${url} is not cached for good`);
+      // console modules only (the example code shown on the API page imports ./node-client.mjs, not a console file)
+      for (const m of res.body.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*)['"](\.\/[\w.-]+\.js(?:\?[^'"]*)?)['"]/g)) {
+        assert.match(m[1], /\?v=\w+$/, `${url} imports ${m[1]} without a version`);
+        const next = new URL(m[1], `http://console${url}`);
+        queue.push(next.pathname + next.search);
+      }
+    }
+    const names = [...seen].map((u) => u.split('?')[0].split('/').pop()).sort();
+    assert.deepEqual(names, ['app.js', 'i18n.js', 'lang-en.js', 'lang-km.js']);
+  } finally {
+    await app.close();
+  }
+});
