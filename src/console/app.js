@@ -33,6 +33,9 @@ function build(el, attrs, kids) {
 }
 const h = (tag, attrs, ...kids) => build(document.createElement(tag), attrs, kids);
 const s = (tag, attrs, ...kids) => build(document.createElementNS(SVGNS, tag), attrs, kids);
+/** Children for the DOM's own append / replaceChildren, which print arrays and null as text: flattened, with
+ *  null, false and true left out, the way h() treats its children. */
+const nodes = (...kids) => kids.flat(Infinity).filter((k) => k != null && k !== false && k !== true);
 const safeHref = (url) => (/^(https?:\/\/|\/|#)/i.test(String(url ?? '')) ? String(url) : '#');
 
 // ---------- formatting ----------
@@ -634,7 +637,7 @@ function renderShell(ctx, pageEl) {
     if (e.target === drawer || e.target.closest('a')) drawer.close();
   });
   const top = h('header', { class: 'topbar' },
-    h('button', { class: 'btn icon menu-toggle', type: 'button', 'aria-label': t('เปิดเมนู'), on: { click: () => { drawer.replaceChildren(...sideContent(ctx).flat()); drawer.showModal(); } } }, '☰'),
+    h('button', { class: 'btn icon menu-toggle', type: 'button', 'aria-label': t('เปิดเมนู'), on: { click: () => { drawer.replaceChildren(...nodes(sideContent(ctx))); drawer.showModal(); } } }, '☰'),
     h('div', { class: 'brand topbar-brand' }, h('span', { class: 'mark', 'aria-hidden': 'true' }),
       h('span', { class: 'brand-name', text: ctx.merchant?.name ?? S.me.merchant?.name ?? 'Payments Console' })),
     h('div', { class: 'topbar-end' }, langMenu(), profileMenu()));
@@ -1209,13 +1212,13 @@ function dailyChart({ rows, from, to, currency, series = ALL_MONEY }) {
     toggle.textContent = showTable ? t('ดูเป็นกราฟ') : t('ดูเป็นตาราง');
   });
   const swatch = (k) => h('i', { class: `key ${series[k].cls}` });
-  wrap.append(
+  wrap.append(...nodes(
     h('div', { class: 'chart-head' },
       h('h3', monthly ? t('เงินเข้ารายเดือน · {currency}', { currency }) : t('เงินเข้ารายวัน · {currency}', { currency })),
       h('span', { class: 'muted small', text: t('รวม {money}', { money: money(sum, currency) }) }), toggle),
     multi ? h('div', { class: 'legend' }, series.map((sr, k) => h('span', { class: 'legend-item' },
       swatch(k), h('span', { text: t(sr.label) }), h('b', { text: money(seriesSum[k], currency) })))) : null,
-    plotBox, tableBox, tip);
+    plotBox, tableBox, tip));
   const cell = (p) => h('td', { class: 'money' }, money(p.total, currency), h('small', { class: 'cnt', text: t('{int} รายการ', { int: int(p.count) }) }));
   tableBox.append(h('table', { class: 'table' },
     h('thead', null, h('tr', null, h('th', { text: monthly ? t('เดือน') : t('วันที่') }),
@@ -1283,9 +1286,9 @@ function dailyChart({ rows, from, to, currency, series = ALL_MONEY }) {
       if (!b) return;
       focusIndex = i;
       for (const bar of svg.querySelectorAll('.bar')) bar.classList.toggle('dim', Number(bar.dataset.i) !== i);
-      tip.replaceChildren(h('b', { text: money(b.total, currency) }), h('span', { text: t('{long} · {int} รายการ', { long: b.long, int: int(b.count) }) }),
+      tip.replaceChildren(...nodes(h('b', { text: money(b.total, currency) }), h('span', { text: t('{long} · {int} รายการ', { long: b.long, int: int(b.count) }) }),
         multi ? b.parts.map((p, k) => h('span', { class: 'tip-row' }, swatch(k),
-          `${t(series[k].label)}: ${money(p.total, currency)} · ${t('{int} รายการ', { int: int(p.count) })}`)) : null);
+          `${t(series[k].label)}: ${money(p.total, currency)} · ${t('{int} รายการ', { int: int(p.count) })}`)) : null));
       tip.hidden = false;
       const cx = M.l + i * band + band / 2;
       const tw = tip.offsetWidth;
@@ -1460,13 +1463,13 @@ function dashboardView({ url, withRange = true, topSlot = null }) {
       draw();
     }) ?? '');
     const r = data.range;
-    body.replaceChildren(
+    body.replaceChildren(...nodes(
       m ? kpiTiles(m) : section({}, empty(t('ยังไม่มีเงินเข้าในช่วงนี้'), t('เมื่อลูกค้าจ่ายผ่าน KHQR รายการจะขึ้นที่นี่ภายในไม่กี่วินาที'))),
       m && data.daily ? section({}, h('div', { 'data-chart': 'match' },
         dailyChart({ rows: data.daily, from: r.from, to: r.to, currency: cur, series: MATCH_SERIES }))) : null,
       h('div', { class: 'grid2' },
         m ? section({ title: t('สัดส่วนการจับคู่'), en: 'Match rate' }, matchShare(m)) : null,
-        section({ title: t('คำขอชำระเงิน'), en: 'Requests', aside: t('สร้างในช่วงนี้') }, outcomeBar(data.requests))));
+        section({ title: t('คำขอชำระเงิน'), en: 'Requests', aside: t('สร้างในช่วงนี้') }, outcomeBar(data.requests)))));
     topSlot?.replaceChildren(data.top_shops
       ? section({ title: t('ร้านค้าที่รับเงินมากที่สุด'), en: 'Top shops', aside: can('platform.reports.view') ? h('a', { href: '#/report' }, t('รายงานเต็ม')) : null },
         h('div', { 'data-chart': 'top-shops' }, cur ? topShops(data.top_shops, cur) : empty(t('ยังไม่มีเงินเข้าในช่วงนี้'))))

@@ -249,3 +249,17 @@ test('the CSV export follows the filters and the search, never a page', async (t
   assert.equal(await lines('?page=2&page_size=1'), total, 'every row, whatever page the screen is on');
   assert.equal(await lines('?q=8.88'), 1);
 });
+
+test('a flagged payment linked to its order by hand no longer needs review anywhere', async (t) => {
+  if (!dbOk) return t.skip();
+  const [flagged] = (await page(owner, `/m/${A.m.id}/transactions?status=flagged`)).data;
+  assert.equal(flagged.amount, '7.77');
+  assert.equal((await owner.get(`/m/${A.m.id}/summary`)).json().data.flagged_today, 1);
+  const req = (await P.call(A.key, 'POST', '/v1/payments', { amount: '7.00', currency: 'USD' }, { headers: idem() })).json().data;
+  const linked = await owner.send('POST', `/m/${A.m.id}/payments/match`, { order_ref: req.order_ref, trx_id: flagged.trx_id, force: true, reason: 'customer sent the slip' });
+  assert.equal(linked.statusCode, 200, linked.body);
+  assert.equal((await page(owner, `/m/${A.m.id}/transactions?status=flagged`)).total, 0, 'the "needs review" filter');
+  assert.equal((await owner.get(`/m/${A.m.id}/summary`)).json().data.flagged_today, 0, "the shop overview's today list");
+  assert.equal((await root.get('/global/summary')).json().data.flagged_today, 0, 'the platform overview');
+  assert.equal(usd((await owner.get(`/m/${A.m.id}/dashboard`)).json()).review.count, 0, 'the dashboard tile');
+});

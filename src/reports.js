@@ -1,6 +1,12 @@
 import { dbTimeToIso, dayRange, DayRangeError } from './time.js';
 import { searchSql } from './search.js';
 
+/**
+ * "Needs review": flagged (e.g. the notice names another shop), not marked reviewed, and not linked to an order —
+ * linking it by hand, as the console suggests, settles it. One definition for the overview, filter and dashboard.
+ */
+const needsReview = (alias = '') => `${alias}review_flag IS NOT NULL AND ${alias}reviewed_at IS NULL AND ${alias}intent_id IS NULL`;
+
 export { DayRangeError as ReportError };
 
 /** Read models for the console: overviews, daily reports, transaction lists and CSV export. merchantId null = all. */
@@ -46,7 +52,7 @@ export class Reports {
     );
     const [open] = await this.pool.query(
       `SELECT SUM(intent_id IS NULL AND (review_flag IS NULL OR reviewed_at IS NOT NULL)) AS unlinked_today,
-              SUM(review_flag IS NOT NULL AND reviewed_at IS NULL) AS flagged_today
+              SUM(${needsReview()}) AS flagged_today
          FROM ${this.t.tx} WHERE received_at >= CURDATE() AND merchant_id IS NOT NULL${s.sql}`,
       s.params,
     );
@@ -101,7 +107,7 @@ export class Reports {
     const s = this.#scope(merchantId);
     const inRange = `received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL${s.sql}`;
     const args = [r.fromTs, r.toTs, ...s.params];
-    const open = 'review_flag IS NOT NULL AND reviewed_at IS NULL AND intent_id IS NULL';
+    const open = needsReview();
     const money = await this.pool.query(
       `SELECT currency, COUNT(*) AS received_count, SUM(amount) AS received_total,
               SUM(intent_id IS NOT NULL) AS matched_count, SUM(IF(intent_id IS NOT NULL, amount, 0)) AS matched_total,
@@ -201,7 +207,7 @@ export class Reports {
     }
     if (status === 'linked') where.push('x.intent_id IS NOT NULL');
     if (status === 'unlinked') where.push('x.intent_id IS NULL AND (x.review_flag IS NULL OR x.reviewed_at IS NOT NULL)');
-    if (status === 'flagged') where.push('x.review_flag IS NOT NULL AND x.reviewed_at IS NULL');
+    if (status === 'flagged') where.push(needsReview('x.'));
     if (status === 'reviewed') where.push('x.reviewed_at IS NOT NULL');
     // Trx ID, payer, the order it paid, or an exact amount
     const search = searchSql(q, { ascii: ['x.trx_id'], text: ['x.payer_name', 'x.payer_account', 'x.claimed_ref'], amounts: ['x.amount'] });
