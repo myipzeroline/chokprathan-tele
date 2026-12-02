@@ -48,15 +48,8 @@ try {
     await users.setPassword(user.id, password, { mustChange: true });
     console.log(`✅ สร้าง superadmin แล้ว: ${user.email}`);
   } else if (opts.reset) {
-    if (opts.email) {
-      await pool.query(`UPDATE ${tables.users} SET email = ? WHERE id = ?`, [opts.email.trim().toLowerCase(), existing.id]);
-    }
-    await users.setPassword(existing.id, password, { mustChange: true });
-    if (opts['reset-2fa']) {
-      await pool.query(`UPDATE ${tables.users} SET totp_enabled = 0, totp_secret_enc = NULL, totp_last_step = NULL WHERE id = ?`, [existing.id]);
-    }
-    await audit.record({ action: opts['reset-2fa'] ? 'superadmin.reset_password_2fa' : 'superadmin.reset_password', target: existing.email });
-    console.log(`✅ รีเซ็ตรหัสผ่าน superadmin (${opts.email ?? existing.email}) แล้ว และออกจากระบบทุกเครื่อง${opts['reset-2fa'] ? ' + ล้าง 2FA' : ''}`);
+    const su = await users.recoverSuperadmin({ email: opts.email ?? null, resetTotp: opts['reset-2fa'], password }).catch((err) => fail(err.message));
+    console.log(`✅ รีเซ็ตรหัสผ่าน superadmin (${su.email}) แล้ว และออกจากระบบทุกเครื่อง${opts['reset-2fa'] ? ' + ล้าง 2FA' : ''}`);
   } else {
     fail(`มี superadmin อยู่แล้ว (${existing.email}) ระบบมีได้ 1 คน ถ้าลืมรหัสผ่านใช้: npm run superadmin -- --reset`);
   }

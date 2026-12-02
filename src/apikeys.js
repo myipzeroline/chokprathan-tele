@@ -1,5 +1,5 @@
 import { apiSignature, ipAllowed, randomToken, safeEqual, sha256hex } from './security.js';
-import { userActor } from './audit.js';
+import { userActor, diffChanges } from './audit.js';
 import { dbTimeToIso } from './time.js';
 
 export class ApiError extends Error {
@@ -13,6 +13,7 @@ export class ApiError extends Error {
 
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX = 300; // requests per key per minute
+const FAILURES_SHOWN = 20; // refusals per key per minute that also go to the shop's API log
 const IDEM_KEY_RE = /^[A-Za-z0-9_.:-]{8,100}$/;
 const NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
 
@@ -24,6 +25,7 @@ const NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
  */
 export class ApiKeyService {
   #rate = new Map();
+  #failures = new Map();
   #lastTouch = new Map();
 
   constructor({ pool, tables, vault, settings = {}, tzOffsetMinutes, logger, audit }) {
@@ -73,6 +75,30 @@ export class ApiKeyService {
     return { key: this.publicKey(row), secret };
   }
 
+  async update(merchantId, id, { name, ip_allowlist: ipAllowlist }, actor, ip = null) {
+    const find = async () => (await this.pool.query(
+      `SELECT * FROM ${this.t.apiKeys} WHERE id = ? AND merchant_id = ? AND status = 'active'`, [id, merchantId]))[0];
+    const k = await find();
+    if (!k) throw new ApiError(404, 'not_found', 'ไม่พบ key หรือถูกยกเลิกแล้ว');
+    const sets = [];
+    const params = [];
+    if (name !== undefined) {
+      const clean = String(name ?? '').trim();
+      if (!clean || clean.length > 100) throw new ApiError(400, 'invalid_request', 'ชื่อ key ต้องยาว 1-100 ตัวอักษร');
+      sets.push('name = ?');
+      params.push(clean);
+    }
+    if (ipAllowlist !== undefined) {
+      sets.push('ip_allowlist = ?');
+      params.push(this.#cleanAllowlist(ipAllowlist));
+    }
+    if (sets.length) await this.pool.query(`UPDATE ${this.t.apiKeys} SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
+    const fresh = await find();
+    const changes = diffChanges(this.publicKey(k), this.publicKey(fresh), ['name', 'ip_allowlist']);
+    if (changes) await this.audit?.record({ actor: userActor(actor), merchantId, action: 'api_key.update', target: k.key_id, ip, changes });
+    return this.publicKey(fresh);
+  }
+
   async list(merchantId) {
     const rows = await this.pool.query(`SELECT * FROM ${this.t.apiKeys} WHERE merchant_id = ? ORDER BY id DESC`, [merchantId]);
     return rows.map(this.publicKey);
@@ -84,7 +110,22 @@ export class ApiKeyService {
       [id, merchantId],
     );
     if (!res.affectedRows) throw new ApiError(404, 'not_found', 'ไม่พบ key หรือถูกยกเลิกแล้ว');
-    await this.audit?.record({ actor: userActor(actor), merchantId, action: 'api_key.revoke', target: String(id), ip });
+    await this.audit?.record({
+      actor: userActor(actor), merchantId, action: 'api_key.revoke', target: String(id), ip, changes: { status: ['active', 'revoked'] },
+    });
+  }
+
+  /**
+   * Refusals anyone can cause with a known key id (no secret needed) reach the shop's API log only up to
+   * FAILURES_SHOWN a minute, so nobody can flood a shop's log; the platform log keeps every one.
+   */
+  #showFailure(keyId) {
+    const now = Date.now();
+    const list = (this.#failures.get(keyId) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+    list.push(now);
+    if (this.#failures.size > 10_000) this.#failures.clear();
+    this.#failures.set(keyId, list);
+    return list.length <= FAILURES_SHOWN;
   }
 
   #rateLimited(keyId) {
@@ -113,15 +154,18 @@ export class ApiKeyService {
       apiSignature('dummy-secret-for-constant-time', { timestamp: ts, nonce, method, path, body: rawBody });
       throw new ApiError(401, 'invalid_key', 'unknown or revoked API key');
     }
-    if (key.merchant_status !== 'active') throw new ApiError(403, 'merchant_suspended', 'this merchant is suspended');
+    // refusals once the key is known are attributed to its shop, so the shop's developers see them in the API log
+    const refuse = (...args) => Object.assign(new ApiError(...args), { keyRowId: key.id, merchantId: key.merchant_id });
+    const refuseAnyone = (...args) => (this.#showFailure(key.key_id) ? refuse(...args) : new ApiError(...args));
+    if (key.merchant_status !== 'active') throw refuseAnyone(403, 'merchant_suspended', 'this merchant is suspended');
     if (!ipAllowed(ip, key.ip_allowlist ? JSON.parse(key.ip_allowlist) : [])) {
-      throw new ApiError(403, 'ip_not_allowed', `requests from ${ip} are not allowed for this key`);
+      throw refuseAnyone(403, 'ip_not_allowed', `requests from ${ip} are not allowed for this key`);
     }
     const expected = apiSignature(this.vault.decrypt(key.secret_enc), { timestamp: ts, nonce, method, path, body: rawBody });
-    if (!safeEqual(expected, String(signature))) throw new ApiError(401, 'bad_signature', 'signature does not match');
-    if (this.#rateLimited(key.key_id)) throw new ApiError(429, 'rate_limited', `max ${RATE_MAX} requests per minute per key`);
+    if (!safeEqual(expected, String(signature))) throw refuseAnyone(401, 'bad_signature', 'signature does not match');
+    if (this.#rateLimited(key.key_id)) throw refuse(429, 'rate_limited', `max ${RATE_MAX} requests per minute per key`);
     const fresh = await this.pool.query(`INSERT IGNORE INTO ${this.t.apiNonces} (signature) VALUES (?)`, [sha256hex(`${key.key_id}:${nonce}`)]);
-    if (!fresh.affectedRows) throw new ApiError(401, 'replayed', 'this X-Nonce was already used; send a new random nonce with every request');
+    if (!fresh.affectedRows) throw refuse(401, 'replayed', 'this X-Nonce was already used; send a new random nonce with every request');
     if (Date.now() - (this.#lastTouch.get(key.id) ?? 0) > 60_000) {
       this.#lastTouch.set(key.id, Date.now());
       await this.pool.query(`UPDATE ${this.t.apiKeys} SET last_used_at = NOW(3), last_used_ip = ? WHERE id = ?`, [ip, key.id]);

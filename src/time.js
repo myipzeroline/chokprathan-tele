@@ -41,3 +41,22 @@ export function parseTimeInput(value) {
   }
   return Number.isNaN(d.getTime()) ? null : d;
 }
+
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export class DayRangeError extends Error {
+  constructor(message) {
+    super(message);
+    this.statusCode = 400;
+    this.code = 'invalid_request';
+  }
+}
+
+/** Calendar days [from, to] (YYYY-MM-DD, DB local time) -> DATETIME bounds [fromTs, toTs). At most 366 days. */
+export function dayRange(from, to) {
+  if (!DAY_RE.test(from ?? '') || !DAY_RE.test(to ?? '')) throw new DayRangeError('วันที่ต้องเป็นรูปแบบ YYYY-MM-DD');
+  const days = (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000;
+  if (!(days >= 0) || days > 366) throw new DayRangeError('ช่วงวันที่ไม่ถูกต้อง (สูงสุด 366 วัน)');
+  const end = new Date(Date.parse(`${to}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+  return { from, to, fromTs: `${from} 00:00:00.000`, toTs: `${end} 00:00:00.000` };
+}

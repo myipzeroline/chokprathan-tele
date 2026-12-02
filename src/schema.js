@@ -1,4 +1,5 @@
 import { validateTemplate } from './khqr.js';
+import { GENESIS_HASH, auditRowHash } from './audit-chain.js';
 
 const TABLE_OPTIONS = 'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci';
 
@@ -47,8 +48,8 @@ export function schemaStatements(t) {
       is_superadmin TINYINT(1) NOT NULL DEFAULT 0,
       superadmin_slot TINYINT AS (IF(is_superadmin = 1, 1, NULL)) PERSISTENT COMMENT 'unique -> only one superadmin',
       merchant_id   BIGINT UNSIGNED NULL,
-      role          VARCHAR(20) CHARACTER SET ascii NULL COMMENT 'owner | manager | developer | viewer | custom',
-      permissions   TEXT NULL COMMENT 'JSON array when role = custom',
+      role          VARCHAR(20) CHARACTER SET ascii NULL COMMENT 'shop: owner | manager | developer | viewer | custom; platform staff: platform_admin | platform_support | platform_finance | platform_custom',
+      permissions   TEXT NULL COMMENT 'JSON array when role = custom or platform_custom',
       status        VARCHAR(12) CHARACTER SET ascii NOT NULL DEFAULT 'active' COMMENT 'active | disabled',
       must_change_password TINYINT(1) NOT NULL DEFAULT 0,
       totp_secret_enc VARCHAR(400) NULL,
@@ -120,10 +121,49 @@ export function schemaStatements(t) {
       action        VARCHAR(60) CHARACTER SET ascii NOT NULL,
       target        VARCHAR(190) NULL,
       ip            VARCHAR(64) NULL,
+      user_agent    VARCHAR(300) NULL,
+      request_id    VARCHAR(32) CHARACTER SET ascii NULL,
+      reason        VARCHAR(500) NULL,
+      changes       TEXT NULL COMMENT 'JSON {field: [old, new]}',
       details       TEXT NULL,
+      prev_hash     CHAR(64) CHARACTER SET ascii NULL,
+      hash          CHAR(64) CHARACTER SET ascii NULL COMMENT 'sha256(prev_hash + row): edits/deletes break the chain',
       PRIMARY KEY (id),
       KEY idx_merchant_at (merchant_id, at),
-      KEY idx_at (at)
+      KEY idx_at (at),
+      KEY idx_actor (actor_type, actor_id, at),
+      KEY idx_action (action, at),
+      KEY idx_request (request_id)
+    ) ${TABLE_OPTIONS}`,
+    `CREATE TABLE IF NOT EXISTS ${t.auditHead} (
+      id            TINYINT UNSIGNED NOT NULL,
+      last_id       BIGINT UNSIGNED NULL,
+      last_hash     CHAR(64) CHARACTER SET ascii NOT NULL,
+      PRIMARY KEY (id)
+    ) ${TABLE_OPTIONS} COMMENT='one row: end of the audit hash chain (also the lock that serialises writers)'`,
+    `CREATE TABLE IF NOT EXISTS ${t.requestLog} (
+      id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      at            DATETIME(3) NOT NULL,
+      request_id    VARCHAR(32) CHARACTER SET ascii NULL,
+      kind          VARCHAR(12) CHARACTER SET ascii NOT NULL COMMENT 'console | api | pay | public | webhook_out',
+      method        VARCHAR(8) CHARACTER SET ascii NOT NULL,
+      path          VARCHAR(300) NOT NULL,
+      status        SMALLINT UNSIGNED NULL,
+      duration_ms   INT UNSIGNED NULL,
+      ip            VARCHAR(64) NULL,
+      user_agent    VARCHAR(300) NULL,
+      actor_type    VARCHAR(12) CHARACTER SET ascii NULL,
+      actor_id      BIGINT UNSIGNED NULL,
+      actor_label   VARCHAR(190) NULL,
+      merchant_id   BIGINT UNSIGNED NULL,
+      error_code    VARCHAR(60) CHARACTER SET ascii NULL,
+      summary       VARCHAR(300) NULL,
+      background    TINYINT(1) NOT NULL DEFAULT 0,
+      PRIMARY KEY (id),
+      KEY idx_at (at),
+      KEY idx_merchant_at (merchant_id, at),
+      KEY idx_actor_at (actor_type, actor_id, at),
+      KEY idx_request (request_id)
     ) ${TABLE_OPTIONS}`,
     `CREATE TABLE IF NOT EXISTS ${t.tx} (
       id             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'cursor for after_id',
@@ -144,6 +184,9 @@ export function schemaStatements(t) {
       tg_message_id  BIGINT        NULL,
       raw_text       TEXT          NOT NULL,
       review_flag    VARCHAR(30) CHARACTER SET ascii NULL COMMENT 'set when it must not be matched automatically',
+      reviewed_at    DATETIME(3)   NULL,
+      reviewed_by    BIGINT UNSIGNED NULL,
+      review_note    VARCHAR(500)  NULL,
       claimed_at     DATETIME(3)   NULL,
       claimed_ref    VARCHAR(191)  NULL,
       intent_id      BIGINT UNSIGNED NULL,
@@ -196,6 +239,8 @@ export function schemaStatements(t) {
       trx_id           VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NULL,
       matched_by       VARCHAR(10) CHARACTER SET ascii NULL COMMENT 'auto | manual',
       webhook_status   VARCHAR(10) CHARACTER SET ascii NULL COMMENT 'pending | sent | failed',
+      webhook_event    VARCHAR(40) CHARACTER SET ascii NULL COMMENT 'payment.paid | payment.unlinked',
+      webhook_seq      INT UNSIGNED  NOT NULL DEFAULT 0 COMMENT 'bumped on every link/unlink: unique event ids',
       webhook_attempts SMALLINT UNSIGNED NOT NULL DEFAULT 0,
       webhook_next_at  DATETIME(3)   NULL,
       webhook_error    VARCHAR(255)  NULL,
@@ -238,7 +283,93 @@ export function upgradeStatements(t) {
     `ALTER TABLE ${t.intents} DROP INDEX IF EXISTS uq_pending_amount`,
     `ALTER TABLE ${t.intents} ADD UNIQUE KEY IF NOT EXISTS uq_account_pending_amount (account_id, currency, pay_amount, pending_slot)`,
     `ALTER TABLE ${t.intents} ADD KEY IF NOT EXISTS idx_merchant_created (merchant_id, created_at)`,
+    // self-service + tamper-evident logs
+    `ALTER TABLE ${t.audit}
+       ADD COLUMN IF NOT EXISTS user_agent VARCHAR(300) NULL AFTER ip,
+       ADD COLUMN IF NOT EXISTS request_id VARCHAR(32) CHARACTER SET ascii NULL AFTER user_agent,
+       ADD COLUMN IF NOT EXISTS reason VARCHAR(500) NULL AFTER request_id,
+       ADD COLUMN IF NOT EXISTS changes TEXT NULL AFTER reason,
+       ADD COLUMN IF NOT EXISTS prev_hash CHAR(64) CHARACTER SET ascii NULL AFTER details,
+       ADD COLUMN IF NOT EXISTS hash CHAR(64) CHARACTER SET ascii NULL AFTER prev_hash`,
+    `ALTER TABLE ${t.audit} ADD KEY IF NOT EXISTS idx_actor (actor_type, actor_id, at)`,
+    `ALTER TABLE ${t.audit} ADD KEY IF NOT EXISTS idx_action (action, at)`,
+    `ALTER TABLE ${t.audit} ADD KEY IF NOT EXISTS idx_request (request_id)`,
+    `ALTER TABLE ${t.tx}
+       ADD COLUMN IF NOT EXISTS reviewed_at DATETIME(3) NULL AFTER review_flag,
+       ADD COLUMN IF NOT EXISTS reviewed_by BIGINT UNSIGNED NULL AFTER reviewed_at,
+       ADD COLUMN IF NOT EXISTS review_note VARCHAR(500) NULL AFTER reviewed_by`,
+    `ALTER TABLE ${t.intents} ADD COLUMN IF NOT EXISTS webhook_event VARCHAR(40) CHARACTER SET ascii NULL AFTER webhook_status`,
+    `ALTER TABLE ${t.intents} ADD COLUMN IF NOT EXISTS webhook_seq INT UNSIGNED NOT NULL DEFAULT 0 AFTER webhook_event`,
   ];
+}
+
+const noLog = { info() {}, warn() {}, error() {} };
+
+/**
+ * Makes pf_audit append-only: hashes any rows written before the chain existed (in id order, continuing
+ * from the head), then installs triggers that reject UPDATE and DELETE. The backfill only runs while the
+ * triggers are absent. A database user without TRIGGER rights gets a warning; the chain still exposes edits.
+ */
+export async function installAuditProtection(pool, t, logger = noLog) {
+  await pool.query(`INSERT IGNORE INTO ${t.auditHead} (id, last_id, last_hash) VALUES (1, NULL, ?)`, [GENESIS_HASH]);
+  const existing = await pool.query(
+    'SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = ?',
+    [t.audit],
+  );
+  let backfilled = 0;
+  if (existing.length === 0) {
+    // One transaction holding the chain-head lock: a crash rolls back to a clean state (the next start simply
+    // runs it again) and a second process starting at the same moment waits instead of hashing the same rows.
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [head] = await conn.query(`SELECT last_id, last_hash FROM ${t.auditHead} WHERE id = 1 FOR UPDATE`);
+      let prev = head.last_hash;
+      const startId = head.last_id == null ? 0 : Number(head.last_id);
+      let lastId = startId;
+      for (let more = true; more;) {
+        const rows = await conn.query(
+          `SELECT id, DATE_FORMAT(at, '%Y-%m-%d %H:%i:%s.%f') AS at_text, actor_type, actor_id, actor_label, merchant_id,
+                  action, target, ip, user_agent, request_id, reason, changes, details, hash
+             FROM ${t.audit} WHERE id > ? ORDER BY id LIMIT 500`,
+          [lastId],
+        );
+        more = rows.length === 500;
+        for (const r of rows) {
+          if (r.hash) {
+            more = false; // already chained: nothing older is left to add
+            break;
+          }
+          const hash = auditRowHash(prev, { ...r, at: r.at_text.slice(0, 23) });
+          await conn.query(`UPDATE ${t.audit} SET prev_hash = ?, hash = ? WHERE id = ?`, [prev, hash, r.id]);
+          prev = hash;
+          lastId = Number(r.id);
+          backfilled++;
+        }
+      }
+      if (lastId !== startId) await conn.query(`UPDATE ${t.auditHead} SET last_id = ?, last_hash = ? WHERE id = 1`, [lastId, prev]);
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
+    if (backfilled) logger.info({ rows: backfilled }, 'existing audit rows added to the hash chain');
+  }
+  let triggers = true;
+  try {
+    for (const [suffix, event] of [['no_update', 'UPDATE'], ['no_delete', 'DELETE']]) {
+      await pool.query(
+        `CREATE TRIGGER IF NOT EXISTS ${t.audit}_${suffix} BEFORE ${event} ON ${t.audit} FOR EACH ROW
+           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'audit log is append-only'`,
+      );
+    }
+  } catch (err) {
+    triggers = false;
+    logger.warn({ err: err.message }, 'audit log triggers not installed (no TRIGGER privilege?): edits are still detectable by the hash chain');
+  }
+  return { backfilled, triggers };
 }
 
 const slugify = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -288,6 +419,7 @@ export async function bootstrapLegacyMerchant(pool, t, { khqrTemplate, tgChatIds
 export async function migrate(pool, tables, options = {}) {
   for (const sql of schemaStatements(tables)) await pool.query(sql);
   for (const sql of upgradeStatements(tables)) await pool.query(sql);
+  await installAuditProtection(pool, tables, options.logger ?? options.bootstrap?.logger ?? noLog);
   if (options.bootstrap) return bootstrapLegacyMerchant(pool, tables, options.bootstrap);
   return null;
 }

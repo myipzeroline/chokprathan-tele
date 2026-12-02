@@ -62,3 +62,23 @@ test('reviews and failures go to the platform chat only; no chat configured = no
   await quiet.review({ transaction: { amount: '1.00', currency: 'USD', trx_id: 'X3' }, intent: null, reason: 'no_order' });
   assert.equal(quiet.api.sent.length, 0);
 });
+
+test('repeated system notices are held back, then counted', async () => {
+  const api = fakeApi();
+  let now = 1_000_000;
+  const alerts = new TelegramAlerts({ api, platformChatId: '-100', logger, now: () => now });
+  for (let i = 0; i < 5; i++) {
+    alerts.systemThrottled('audit-failure', 'เขียน log ไม่สำเร็จ');
+    now += 1000;
+  }
+  await alerts.flush();
+  assert.equal(api.sent.length, 1, 'one message for a burst');
+  now += 300_000;
+  alerts.systemThrottled('audit-failure', 'เขียน log ไม่สำเร็จ');
+  await alerts.flush();
+  assert.equal(api.sent.length, 2);
+  assert.match(api.sent[1].text, /อีก 4 ครั้ง/);
+  alerts.systemThrottled('other', 'อีกเรื่อง');
+  await alerts.flush();
+  assert.equal(api.sent.length, 3, 'each kind has its own limit');
+});

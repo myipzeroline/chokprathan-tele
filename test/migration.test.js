@@ -94,3 +94,93 @@ test('only one superadmin can exist (enforced by MariaDB)', async (t) => {
   );
   await pool.query(`INSERT INTO ${fresh.users} (email, name, password_hash, is_superadmin) VALUES ('c@x', 'C', 'h', 0), ('d@x', 'D', 'h', 0)`);
 });
+
+// ---------- tamper-evident change log ----------
+
+const { GENESIS_HASH, auditRowHash } = await import('../src/audit-chain.js');
+const triggersOn = async (table) => (await pool.query(
+  'SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = ?', [table],
+)).map((r) => r.TRIGGER_NAME);
+
+test('fresh migrate creates the log tables and the chain head', async (t) => {
+  if (!dbOk) return t.skip();
+  await migrate(pool, fresh);
+  await migrate(pool, fresh);
+  for (const table of [fresh.requestLog, fresh.auditHead]) {
+    assert.equal((await pool.query('SHOW TABLES LIKE ?', [table])).length, 1, `${table} exists`);
+  }
+  const heads = await pool.query(`SELECT id, last_id, last_hash FROM ${fresh.auditHead}`);
+  assert.equal(heads.length, 1);
+  assert.equal(Number(heads[0].id), 1);
+  assert.equal(heads[0].last_id, null);
+  assert.equal(heads[0].last_hash, GENESIS_HASH);
+});
+
+test('audit rows cannot be changed or deleted', async (t) => {
+  if (!dbOk) return t.skip();
+  await migrate(pool, fresh);
+  const res = await pool.query(`INSERT INTO ${fresh.audit} (actor_type, action, target) VALUES ('system', 'test.raw', 'a')`);
+  const appendOnly = (err) => err.errno === 1644 && /append-only/.test(err.message);
+  await assert.rejects(pool.query(`UPDATE ${fresh.audit} SET target = 'x' WHERE id = ?`, [res.insertId]), appendOnly);
+  await assert.rejects(pool.query(`DELETE FROM ${fresh.audit} WHERE id = ?`, [res.insertId]), appendOnly);
+});
+
+test('existing rows are chained before the triggers go on', async (t) => {
+  if (!dbOk) return t.skip();
+  await migrate(pool, up);
+  for (const name of await triggersOn(up.audit)) await pool.query(`DROP TRIGGER ${name}`);
+  const [before] = await pool.query(`SELECT last_hash FROM ${up.auditHead} WHERE id = 1`);
+  for (const target of ['a', 'ร้าน😀', null]) {
+    await pool.query(`INSERT INTO ${up.audit} (actor_type, action, target, details) VALUES ('system', 'test.legacy', ?, '{"n":1}')`, [target]);
+  }
+  await migrate(pool, up);
+  const rows = await pool.query(
+    `SELECT id, DATE_FORMAT(at, '%Y-%m-%d %H:%i:%s.%f') AS at_text, actor_type, actor_id, actor_label, merchant_id, action,
+            target, ip, user_agent, request_id, reason, changes, details, prev_hash, hash
+       FROM ${up.audit} WHERE action = 'test.legacy' ORDER BY id`,
+  );
+  assert.equal(rows.length, 3);
+  let prev = before.last_hash;
+  for (const r of rows) {
+    assert.equal(r.prev_hash, prev);
+    assert.equal(r.hash, auditRowHash(prev, { ...r, at: r.at_text.slice(0, 23) }));
+    prev = r.hash;
+  }
+  const [head] = await pool.query(`SELECT last_id, last_hash FROM ${up.auditHead} WHERE id = 1`);
+  assert.equal(Number(head.last_id), Number(rows[2].id));
+  assert.equal(head.last_hash, rows[2].hash);
+  assert.equal((await triggersOn(up.audit)).length, 2);
+});
+
+test('a backfill that dies half way can simply run again', async (t) => {
+  if (!dbOk) return t.skip();
+  const { installAuditProtection } = await import('../src/schema.js');
+  const { AuditLog } = await import('../src/audit.js');
+  const t2 = tableNames(`zzmc_${process.pid}_`);
+  try {
+    await migrate(pool, t2);
+    for (const name of await triggersOn(t2.audit)) await pool.query(`DROP TRIGGER ${name}`);
+    const values = Array.from({ length: 300 }, (_, i) => `('system', 'test.legacy', 'r${i}')`).join(', ');
+    await pool.query(`INSERT INTO ${t2.audit} (actor_type, action, target) VALUES ${values}`);
+    let calls = 0;
+    const flaky = (fn) => (...args) => (++calls > 150 ? Promise.reject(new Error('connection lost')) : fn(...args));
+    const dying = {
+      query: flaky((...a) => pool.query(...a)),
+      getConnection: async () => {
+        const c = await pool.getConnection();
+        return {
+          query: flaky((...a) => c.query(...a)), beginTransaction: () => c.beginTransaction(), commit: () => c.commit(),
+          rollback: () => c.rollback(), release: () => c.release(),
+        };
+      },
+    };
+    await assert.rejects(installAuditProtection(dying, t2));
+    await installAuditProtection(pool, t2);
+    const quiet = { child: () => quiet, info() {}, warn() {}, error() {} };
+    const v = await new AuditLog({ pool, tables: t2, logger: quiet, tzOffsetMinutes: config.db.tzOffsetMinutes }).verify();
+    assert.equal(v.ok, true, JSON.stringify(v));
+    assert.equal(v.checked, 300);
+  } finally {
+    await pool.query(`DROP TABLE IF EXISTS ${Object.values(t2).join(', ')}`);
+  }
+});

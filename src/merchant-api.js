@@ -1,6 +1,9 @@
 import { sha256hex } from './security.js';
 import { keyActor } from './audit.js';
 import { waitFor } from './longpoll.js';
+import { annotateRequest } from './request-context.js';
+
+const KEY_ID_RE = /^mk_[A-Za-z0-9_-]{1,40}$/;
 
 /**
  * Merchant API v1 (for the merchant's website / backend). Merchants can only create payment requests
@@ -8,18 +11,29 @@ import { waitFor } from './longpoll.js';
  */
 export function registerMerchantApi(app, { apiKeys, merchants, intents, intentBell, audit }) {
   const authenticate = async (req) => {
-    const { key, merchant } = await apiKeys.verifyRequest({
-      keyId: req.headers['x-api-key'],
-      timestamp: req.headers['x-timestamp'],
-      nonce: req.headers['x-nonce'],
-      signature: req.headers['x-signature'],
-      method: req.method,
-      path: req.url,
-      rawBody: req.rawBody ?? '',
-      ip: req.ip,
-    });
-    req.apiKey = key;
-    req.merchant = merchant;
+    const presented = String(req.headers['x-api-key'] ?? '');
+    let verified;
+    try {
+      verified = await apiKeys.verifyRequest({
+        keyId: req.headers['x-api-key'],
+        timestamp: req.headers['x-timestamp'],
+        nonce: req.headers['x-nonce'],
+        signature: req.headers['x-signature'],
+        method: req.method,
+        path: req.url,
+        rawBody: req.rawBody ?? '',
+        ip: req.ip,
+      });
+    } catch (err) {
+      annotateRequest({
+        actor: { type: 'api_key', id: err.keyRowId ?? null, label: KEY_ID_RE.test(presented) ? presented : null },
+        merchantId: err.merchantId ?? null,
+      });
+      throw err;
+    }
+    req.apiKey = verified.key;
+    req.merchant = verified.merchant;
+    annotateRequest({ actor: keyActor(verified.key), merchantId: verified.merchant.id });
   };
   const scope = { preHandler: authenticate };
   const wait = { type: 'integer', minimum: 0, maximum: 60, default: 0 };
@@ -72,6 +86,8 @@ export function registerMerchantApi(app, { apiKeys, merchants, intents, intentBe
       return { status: created ? 201 : 200, body: { ok: true, created, data: api(intent) } };
     });
     if (result.replayed) reply.header('idempotent-replayed', 'true');
+    const d = result.body?.data;
+    if (d) annotateRequest({ summary: `order ${d.order_ref} ${d.pay_amount} ${d.currency} ${result.body.created ? 'created' : 'existing'}${result.replayed ? ' replayed' : ''}` });
     return reply.code(result.status).send(result.body);
   });
 
@@ -99,7 +115,9 @@ export function registerMerchantApi(app, { apiKeys, merchants, intents, intentBe
     const found = await intents.getByPublicId(merchantId, req.params.id);
     if (!found) return reply.code(404).send({ ok: false, error: 'not_found', message: 'payment not found' });
     const intent = await intents.cancel(merchantId, found.order_ref);
-    await audit?.record({ actor: keyActor(req.apiKey), merchantId, action: 'payment.cancel', target: intent.order_ref, ip: req.ip });
+    annotateRequest({ summary: `cancel ${intent.order_ref}` });
+    // the change log never slows the API: written in the background (a failure is logged and alerted)
+    audit?.record({ actor: keyActor(req.apiKey), merchantId, action: 'payment.cancel', target: intent.order_ref, ip: req.ip }).catch(() => {});
     return { ok: true, data: api(intent) };
   });
 

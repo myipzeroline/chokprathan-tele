@@ -4,6 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'console');
+const EXAMPLES_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'examples');
+const EXAMPLE_FILES = ['node-client.mjs', 'php-client.php'];
 const TYPES = { '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
 
 const CSP = [
@@ -32,6 +34,22 @@ export function registerConsoleStatic(app) {
     .send(html);
   app.get('/admin', page);
   app.get('/admin/', page);
+
+  // ready-made API clients for shops' developers (the same files as examples/ in the repository)
+  const examples = new Map();
+  for (const name of EXAMPLE_FILES) {
+    try {
+      examples.set(name, fs.readFileSync(path.join(EXAMPLES_DIR, name)));
+    } catch { /* not deployed: the console just shows the code inline */ }
+  }
+  app.get('/admin/examples/:name', async (req, reply) => {
+    const body = examples.get(req.params.name);
+    if (!body) return reply.code(404).send({ ok: false, error: 'not_found' });
+    return reply
+      .type('text/plain; charset=utf-8')
+      .headers({ 'content-disposition': `attachment; filename="${req.params.name}"`, 'cache-control': 'no-cache' })
+      .send(body);
+  });
 
   app.get('/admin/assets/:name', {
     schema: { params: { type: 'object', properties: { name: { type: 'string', pattern: '^[\\w.-]{1,60}$' } } } },

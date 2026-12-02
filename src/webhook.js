@@ -20,7 +20,10 @@ export class WebhookDispatcher {
   #running = false;
   #again = false;
 
-  constructor({ pool, tables, intents, merchants, logger, fetchImpl = null, allowPrivate = false, onGiveUp = () => {}, concurrency = 8 }) {
+  constructor({
+    pool, tables, intents, merchants, logger, fetchImpl = null, allowPrivate = false, onGiveUp = () => {}, concurrency = 8, requestLog = null,
+  }) {
+    this.requestLog = requestLog;
     this.concurrency = concurrency;
     this.pool = pool;
     this.t = tables;
@@ -88,7 +91,7 @@ export class WebhookDispatcher {
       },
       body,
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
     return res.status;
   }
 
@@ -96,47 +99,78 @@ export class WebhookDispatcher {
   async sendTest(merchantId) {
     const config = await this.merchants.webhookConfig(merchantId);
     if (!config) return { ok: false, error: 'ยังไม่ได้ตั้ง URL และ secret' };
+    const eventId = `evt_test_${Date.now()}`;
+    const started = Date.now();
+    const row = { merchant_id: merchantId, order_ref: null };
     try {
-      const status = await this.post(config, `evt_test_${Date.now()}`, { id: `evt_test_${Date.now()}`, type: 'ping', created_at: new Date().toISOString(), data: {} });
+      const status = await this.post(config, eventId, { id: eventId, type: 'ping', created_at: new Date().toISOString(), data: {} });
+      this.#logAttempt(config.url, row, 'ping', eventId, status, started, null);
       return { ok: true, status };
     } catch (err) {
+      this.#logAttempt(config.url, row, 'ping', eventId, err.status ?? null, started, 'delivery_failed');
       return { ok: false, error: err.message };
     }
   }
 
+  #logAttempt(url, row, type, eventId, status, started, errorCode) {
+    if (!this.requestLog) return;
+    let path = String(url);
+    try {
+      const u = new URL(url);
+      path = `${u.host}${u.pathname}`;
+    } catch { /* keep as is */ }
+    this.requestLog.add({
+      at: new Date(), requestId: eventId, kind: 'webhook_out', method: 'POST', path, status, durationMs: Date.now() - started,
+      ip: null, userAgent: null, actorType: 'system', actorId: null, actorLabel: null, merchantId: row.merchant_id,
+      errorCode, summary: `${type} ${row.order_ref ?? ''}`.trim(), background: false,
+    });
+  }
+
   async #deliver(row) {
+    // the event this row carries now; updates below only apply while it is still the same event (webhook_seq):
+    // an unlink may replace a paid event while it is being sent, and must not be marked as sent by that delivery
+    const event = row.webhook_event ?? null;
+    const seq = Number(row.webhook_seq ?? 0);
+    const type = event ?? 'payment.paid';
     const config = await this.merchants.webhookConfig(row.merchant_id);
     if (!config) {
-      await this.pool.query(`UPDATE ${this.t.intents} SET webhook_status = NULL WHERE id = ?`, [row.id]);
+      await this.pool.query(`UPDATE ${this.t.intents} SET webhook_status = NULL WHERE id = ? AND webhook_seq = ?`, [row.id, seq]);
       return;
     }
-    const eventId = `evt_${row.id}_paid`;
+    // unique per event: an order can be paid, unlinked and paid again (receivers de-duplicate by this id)
+    const eventId = seq > 0 ? `evt_${row.id}_${type.split('.')[1]}_${seq}` : `evt_${row.id}_${type.split('.')[1]}`;
     const dto = this.intents.toDto(row);
     const { merchant_id: _m, webhook_status: _w, ...data } = dto;
+    const payloadData = type === 'payment.paid' ? { ...data, transaction: await this.intents.transaction(row.trx_id) } : data;
+    const started = Date.now();
     try {
-      await this.post(config, eventId, {
-        id: eventId,
-        type: 'payment.paid',
-        created_at: new Date().toISOString(),
-        data: { ...data, transaction: await this.intents.transaction(row.trx_id) },
-      });
+      const status = await this.post(config, eventId, { id: eventId, type, created_at: new Date().toISOString(), data: payloadData });
+      this.#logAttempt(config.url, row, type, eventId, status, started, null);
       await this.pool.query(
-        `UPDATE ${this.t.intents} SET webhook_status = 'sent', webhook_attempts = webhook_attempts + 1, webhook_error = NULL WHERE id = ?`,
-        [row.id],
+        `UPDATE ${this.t.intents} SET webhook_status = 'sent', webhook_attempts = webhook_attempts + 1, webhook_error = NULL
+          WHERE id = ? AND webhook_seq = ?`,
+        [row.id, seq],
       );
       this.log.info({ merchantId: row.merchant_id, order: row.order_ref, eventId }, 'webhook delivered');
     } catch (err) {
+      this.#logAttempt(config.url, row, type, eventId, err.status ?? null, started, 'delivery_failed');
       const attempts = row.webhook_attempts + 1;
       const giveUp = attempts > BACKOFF_SEC.length;
-      await this.pool.query(
+      const res = await this.pool.query(
         `UPDATE ${this.t.intents}
             SET webhook_status = ?, webhook_attempts = ?, webhook_error = ?, webhook_next_at = NOW(3) + INTERVAL ? SECOND
-          WHERE id = ?`,
+          WHERE id = ? AND webhook_seq = ?`,
         [giveUp ? 'failed' : 'pending', attempts, String(err.message).slice(0, 255),
-          BACKOFF_SEC[Math.min(attempts, BACKOFF_SEC.length) - 1], row.id],
+          BACKOFF_SEC[Math.min(attempts, BACKOFF_SEC.length) - 1], row.id, seq],
       );
-      this.log.warn({ order: row.order_ref, attempts, err: err.message }, giveUp ? 'webhook gave up' : 'webhook failed, will retry');
-      if (giveUp) this.onGiveUp(this.intents.toDto(row), err);
+      if (!res.affectedRows) return; // a newer event replaced this one meanwhile
+      if (giveUp) {
+        this.log.error({ merchantId: row.merchant_id, order: row.order_ref, eventId, err: err.message }, 'webhook given up');
+        this.onGiveUp(dto, err);
+      } else {
+        this.log.warn({ merchantId: row.merchant_id, order: row.order_ref, eventId, attempts, err: err.message }, 'webhook failed, will retry');
+      }
     }
   }
+
 }

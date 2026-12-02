@@ -15,6 +15,8 @@ import { UserService } from '../../src/users.js';
 import { MerchantService } from '../../src/merchants.js';
 import { ApiKeyService } from '../../src/apikeys.js';
 import { Reports } from '../../src/reports.js';
+import { RequestLog } from '../../src/request-log.js';
+import { TransactionAdmin } from '../../src/transactions.js';
 import { buildApi } from '../../src/api.js';
 import { crc16 } from '../../src/khqr.js';
 
@@ -55,6 +57,9 @@ export async function startPlatform(prefix, { fetchImpl, intentSettings = {} } =
   const merchants = new MerchantService({ pool, tables, vault, tzOffsetMinutes: tz, logger, audit, users });
   const apiKeys = new ApiKeyService({ pool, tables, vault, settings: testConfig.security, tzOffsetMinutes: tz, logger, audit });
   const reports = new Reports({ pool, tables, tzOffsetMinutes: tz });
+  const requestLog = new RequestLog({ pool, tables, logger, tzOffsetMinutes: tz, flushMs: 20 });
+  requestLog.start();
+  const txAdmin = new TransactionAdmin({ pool, tables, tzOffsetMinutes: tz, logger });
   const repo = new Repo(pool, { tables, tzOffsetMinutes: tz });
   const txBell = new Doorbell();
   const intentBell = new Doorbell();
@@ -76,16 +81,16 @@ export async function startPlatform(prefix, { fetchImpl, intentSettings = {} } =
       onReview: (r) => reviews.push(r),
     },
   });
-  webhook = new WebhookDispatcher({ pool, tables, intents, merchants, logger, fetchImpl, concurrency: 4 });
+  webhook = new WebhookDispatcher({ pool, tables, intents, merchants, logger, fetchImpl, concurrency: 4, requestLog });
   const app = buildApi({
     config: testConfig, logger, pingDb: () => pool.query('SELECT 1'),
-    users, merchants, apiKeys, intents, reports, audit, webhook, intentBell,
+    users, merchants, apiKeys, intents, reports, audit, webhook, intentBell, requestLog, txAdmin,
     groupCreator: null, telegramStatus: () => ({ enabled: false }), botInfo: () => ({ id: '1', username: 'test_bot' }),
   });
   await app.ready();
 
   const p = {
-    tables, pool, app, users, merchants, apiKeys, intents, pipeline, webhook, reports, audit, vault, paid, reviews, txBell, intentBell,
+    tables, pool, app, users, merchants, apiKeys, intents, pipeline, webhook, reports, audit, vault, paid, reviews, txBell, intentBell, requestLog, txAdmin,
     superadmin: null,
     chatSeq: 0,
 
@@ -94,10 +99,10 @@ export async function startPlatform(prefix, { fetchImpl, intentSettings = {} } =
       return p.superadmin;
     },
 
-    /** Merchant + owner (temporary password returned). */
-    async merchant(name, code) {
+    /** Merchant (generated code) + owner owner@<tag>.test (temporary password returned). */
+    async merchant(name, tag) {
       const actor = await p.ensureSuperadmin();
-      const r = await merchants.create({ name, code, owner: { email: `owner@${code}.test`, name: `${name} owner` } }, actor);
+      const r = await merchants.create({ name, owner: { email: `owner@${tag}.test`, name: `${name} owner` } }, actor);
       return { ...r.merchant, ownerUser: r.owner.user, ownerTemp: r.owner.temporaryPassword };
     },
 
@@ -176,6 +181,7 @@ export async function startPlatform(prefix, { fetchImpl, intentSettings = {} } =
       intentBell.close();
       await app.close();
       await pipeline.close(5000);
+      await requestLog.stop();
       await pool.query(`DROP TABLE IF EXISTS ${Object.values(tables).join(', ')}`);
       await pool.end();
     },

@@ -16,6 +16,7 @@
     "migrate": "node scripts/migrate.js",
     "superadmin": "node scripts/superadmin.js",
     "genkey": "node scripts/genkey.js",
+    "audit:verify": "node scripts/audit-verify.js",
     "tg:login": "node scripts/tg-login.js",
     "tg:discover": "node scripts/tg-discover.js",
     "smoke": "node scripts/smoke-test.js",

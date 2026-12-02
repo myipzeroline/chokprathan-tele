@@ -1,9 +1,13 @@
 import QRCode from 'qrcode';
-import { can, MERCHANT_PERMISSIONS, ROLES } from './rbac.js';
+import {
+  can, MERCHANT_PERMISSIONS, ROLES, PLATFORM_PERMISSIONS, PLATFORM_MENUS, PLATFORM_ROLES, isPlatformUser, isPlatformSide,
+} from './rbac.js';
 import { safeEqual, otpauthUri } from './security.js';
 import { Reports } from './reports.js';
 import { decodeQrImage } from './qrdecode.js';
-import { userActor } from './audit.js';
+import { userActor, diffChanges } from './audit.js';
+import { annotateRequest } from './request-context.js';
+import { registerLogRoutes } from './console-logs.js';
 
 export class ConsoleError extends Error {
   constructor(statusCode, code, message) {
@@ -14,6 +18,15 @@ export class ConsoleError extends Error {
 }
 
 const day = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' };
+const reasonField = { type: 'string', minLength: 3, maxLength: 500 };
+const trxParam = { type: 'string', pattern: '^[0-9A-Za-z]{4,40}$' };
+const publicIdParam = { type: 'string', pattern: '^[A-Za-z0-9_-]{16,32}$' };
+/** Corrections on money need a real explanation, not just spaces. */
+function reasonOf(req) {
+  const why = String(req.body?.reason ?? '').trim();
+  if (why.length < 3) throw new ConsoleError(400, 'invalid_request', 'ต้องใส่เหตุผลอย่างน้อย 3 ตัวอักษร');
+  return why;
+}
 const idParam = (name) => ({ type: 'object', properties: { [name]: { type: 'integer', minimum: 1 } } });
 
 /**
@@ -21,7 +34,9 @@ const idParam = (name) => ({ type: 'object', properties: { [name]: { type: 'inte
  * change; role permissions on every route; merchant users can only ever see their own merchant.
  */
 export function registerConsoleApi(app, deps) {
-  const { config, users, merchants, apiKeys, intents, reports, audit, webhook, groupCreator, telegramStatus, botInfo } = deps;
+  const {
+    config, users, merchants, apiKeys, intents, reports, audit, webhook, groupCreator, telegramStatus, botInfo, txAdmin,
+  } = deps;
   const secure = config.security.cookieSecure;
   const COOKIE = secure ? '__Host-aba_sid' : 'aba_sid';
   const maxAge = config.security.sessionMaxHours * 3600;
@@ -33,11 +48,12 @@ export function registerConsoleApi(app, deps) {
   const setCookie = (reply, value, age) => reply.header('set-cookie',
     `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict;${secure ? ' Secure;' : ''} Max-Age=${age}`);
 
-  /** Session + CSRF + forced steps (password change, superadmin 2FA). */
+  /** Session + CSRF + forced steps (password change; 2FA setup for the superadmin and platform staff). */
   const session = async (req) => {
     const token = readCookie(req);
     const auth = await users.authenticate(token);
     if (!auth) throw new ConsoleError(401, 'unauthorized', 'กรุณาเข้าสู่ระบบ');
+    annotateRequest({ actor: userActor(auth.user), merchantId: auth.user.merchant_id ?? null });
     if (!auth.session.mfa_ok) throw new ConsoleError(401, 'mfa_required', 'กรุณายืนยันรหัส 2FA');
     if (req.method !== 'GET' && req.method !== 'HEAD' && !safeEqual(req.headers['x-csrf-token'], auth.session.csrf)) {
       throw new ConsoleError(403, 'csrf', 'คำขอไม่ถูกต้อง (CSRF) โหลดหน้าใหม่แล้วลองอีกครั้ง');
@@ -46,8 +62,8 @@ export function registerConsoleApi(app, deps) {
     if (auth.user.must_change_password && !opts.allowPasswordChange) {
       throw new ConsoleError(403, 'password_change_required', 'ต้องเปลี่ยนรหัสผ่านก่อนใช้งาน');
     }
-    if (auth.user.is_superadmin && !auth.user.totp_enabled && !opts.allowMfaSetup) {
-      throw new ConsoleError(403, 'mfa_setup_required', 'superadmin ต้องเปิด 2FA ก่อนใช้งาน');
+    if ((auth.user.is_superadmin || isPlatformUser(auth.user)) && !auth.user.totp_enabled && !opts.allowMfaSetup) {
+      throw new ConsoleError(403, 'mfa_setup_required', 'ต้องเปิด 2FA ก่อนใช้งาน');
     }
     req.user = auth.user;
     req.session = auth.session;
@@ -56,17 +72,37 @@ export function registerConsoleApi(app, deps) {
   const need = (permission) => async (req) => {
     if (!can(req.user, permission)) throw new ConsoleError(403, 'forbidden', 'ไม่มีสิทธิ์ทำรายการนี้');
   };
+  const needAny = (...permissions) => async (req) => {
+    if (!permissions.some((p) => can(req.user, p))) throw new ConsoleError(403, 'forbidden', 'ไม่มีสิทธิ์ทำรายการนี้');
+  };
   const superadmin = async (req) => {
     if (!req.user.is_superadmin) throw new ConsoleError(403, 'forbidden', 'เฉพาะ superadmin');
   };
-  /** /m/:mid/... : superadmin = any merchant, everyone else = only their own. */
+  /** Platform menus: the user needs one of these platform rights (the superadmin has all of them). */
+  const needPlatform = (...keys) => async (req) => {
+    if (!keys.some((k) => can(req.user, k))) throw new ConsoleError(403, 'forbidden', 'ไม่มีสิทธิ์ทำรายการนี้');
+  };
+  const platformSide = async (req) => {
+    if (!isPlatformSide(req.user)) throw new ConsoleError(403, 'forbidden', 'ไม่มีสิทธิ์ทำรายการนี้');
+  };
+  const SHOP_ACCESS = ['platform.shops.view', 'platform.shops.edit', 'platform.users.view', 'platform.users.edit'];
+  /** /m/:mid/... : superadmin and platform staff with shop rights = any merchant, everyone else = only their own. */
   const merchantScope = async (req) => {
     const mid = Number(req.params.mid);
-    if (!req.user.is_superadmin && req.user.merchant_id !== mid) throw new ConsoleError(404, 'not_found', 'ไม่พบข้อมูล');
+    const staffMayOpen = isPlatformUser(req.user) && SHOP_ACCESS.some((k) => can(req.user, k));
+    if (!req.user.is_superadmin && !staffMayOpen && req.user.merchant_id !== mid) throw new ConsoleError(404, 'not_found', 'ไม่พบข้อมูล');
     if (!(await merchants.getRow(mid))) throw new ConsoleError(404, 'not_found', 'ไม่พบร้านค้า');
     req.mid = mid;
+    annotateRequest({ merchantId: mid });
   };
   const route = (method, url, opts, handler) => app.route({ method, url: `/admin/api${url}`, ...opts, handler });
+  const readQrImage = (dataUrl) => {
+    try {
+      return decodeQrImage(Buffer.from(String(dataUrl).replace(/^data:[^,]*,/, ''), 'base64'));
+    } catch (err) {
+      throw new ConsoleError(400, 'invalid_image', err.message);
+    }
+  };
 
   // Every change through the console must come from the console's own page (in addition to SameSite=Strict
   // cookies and the CSRF header): browsers always send Origin on cross-site POSTs.
@@ -86,6 +122,8 @@ export function registerConsoleApi(app, deps) {
     if (!host || !allowed.includes(host)) throw new ConsoleError(403, 'bad_origin', 'คำขอไม่ถูกต้อง (origin)');
   });
   const authed = (...extra) => ({ preHandler: [session, ...extra] });
+  /** Shop route only the superadmin may use (issuing API credentials). */
+  const superScoped = (extra = {}) => ({ preHandler: [session, merchantScope, superadmin], ...extra });
   const scoped = (permission, extra = {}) => ({ preHandler: [session, merchantScope, need(permission)], ...extra });
   const actor = (req) => req.user;
   const csv = (reply, name, body) => reply
@@ -123,6 +161,21 @@ export function registerConsoleApi(app, deps) {
     merchant: req.user.merchant_id ? await merchants.get(req.user.merchant_id) : null,
     features: { auto_groups: Boolean(groupCreator), bot_username: botInfo()?.username ?? null },
   }));
+
+  route('PATCH', '/me', {
+    ...authed(),
+    schema: { body: { type: 'object', required: ['name'], additionalProperties: false, properties: { name: { type: 'string', maxLength: 150 } } } },
+  }, async (req) => ({ ok: true, data: await users.updateProfile(req.user, req.body) }));
+
+  route('POST', '/me/email', {
+    ...authed(),
+    schema: {
+      body: {
+        type: 'object', required: ['email', 'password'], additionalProperties: false,
+        properties: { email: { type: 'string', maxLength: 254 }, password: { type: 'string', maxLength: 200 }, code: { type: 'string', maxLength: 10 } },
+      },
+    },
+  }, async (req) => ({ ok: true, data: await users.changeEmail(req.user, req.body, req.token) }));
 
   route('POST', '/me/password', {
     ...authed(),
@@ -163,23 +216,58 @@ export function registerConsoleApi(app, deps) {
     return { ok: true };
   });
 
-  route('GET', '/meta', authed(), async () => ({
+  route('GET', '/meta', authed(), async (req) => ({
     ok: true,
     permissions: MERCHANT_PERMISSIONS,
     roles: Object.fromEntries(Object.entries(ROLES).map(([k, v]) => [k, v])),
+    platform: isPlatformSide(req.user) ? { permissions: PLATFORM_PERMISSIONS, menus: PLATFORM_MENUS, roles: PLATFORM_ROLES } : undefined,
   }));
 
-  // ---------- platform (superadmin) ----------
+  // ---------- platform staff (only the superadmin manages them) ----------
 
-  route('GET', '/global/summary', authed(superadmin), async () => ({ ok: true, data: await reports.summary(null) }));
+  const staffBody = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      email: { type: 'string', maxLength: 254 }, name: { type: 'string', maxLength: 150 }, role: { type: 'string', maxLength: 40 },
+      permissions: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 60 } }, status: { type: 'string', enum: ['active', 'disabled'] },
+    },
+  };
+  const staffTarget = async (id) => {
+    const u = await users.getById(id);
+    if (!u || !isPlatformUser(u)) throw new ConsoleError(404, 'not_found', 'ไม่พบผู้ใช้');
+  };
+  route('POST', '/platform-users', { ...authed(superadmin), schema: { body: { ...staffBody, required: ['email', 'name', 'role'] } } },
+    async (req, reply) => {
+      const r = await users.createPlatformUser(req.body, actor(req));
+      return reply.code(201).send({ ok: true, data: r.user, temporary_password: r.temporaryPassword });
+    });
+  route('PATCH', '/platform-users/:id', { ...authed(superadmin), schema: { params: idParam('id'), body: staffBody } },
+    async (req) => ({ ok: true, data: await users.updatePlatformUser(req.params.id, req.body, actor(req)) }));
+  route('POST', '/platform-users/:id/reset-password', { ...authed(superadmin), schema: { params: idParam('id') } }, async (req) => {
+    await staffTarget(req.params.id);
+    return { ok: true, temporary_password: await users.resetPassword(req.params.id, actor(req), req.ip) };
+  });
+  route('POST', '/platform-users/:id/reset-2fa', {
+    ...authed(superadmin),
+    schema: { params: idParam('id'), body: { type: 'object', additionalProperties: false, properties: { reason: { type: 'string', maxLength: 500 } } } },
+  }, async (req) => {
+    await staffTarget(req.params.id);
+    await users.resetTotp(req.params.id, actor(req), { reason: req.body?.reason?.trim() || null });
+    return { ok: true };
+  });
+
+  // ---------- platform (superadmin and staff, each route by its platform right) ----------
+
+  route('GET', '/global/summary', authed(needPlatform('platform.overview.view')), async () => ({ ok: true, data: await reports.summary(null) }));
 
   route('GET', '/global/report', {
-    ...authed(superadmin),
+    ...authed(needPlatform('platform.reports.view')),
     schema: { querystring: { type: 'object', properties: { from: day, to: day } } },
   }, async (req) => ({ ok: true, ...(await reports.byMerchant(req.query)) }));
 
   route('GET', '/global/report.csv', {
-    ...authed(superadmin),
+    ...authed(needPlatform('platform.reports.view')),
     schema: { querystring: { type: 'object', properties: { from: day, to: day } } },
   }, async (req, reply) => {
     const r = await reports.byMerchant(req.query);
@@ -191,43 +279,67 @@ export function registerConsoleApi(app, deps) {
   });
 
   route('GET', '/global/daily', {
-    ...authed(superadmin),
+    ...authed(needPlatform('platform.overview.view', 'platform.reports.view')),
     schema: { querystring: { type: 'object', properties: { from: day, to: day } } },
   }, async (req) => ({ ok: true, ...(await reports.daily({ merchantId: null, ...req.query })) }));
 
-  route('GET', '/merchants', authed(superadmin), async () => ({ ok: true, data: await merchants.list() }));
+  route('GET', '/merchants', authed(platformSide), async (req) => {
+    const list = await merchants.list();
+    if (can(req.user, 'platform.merchants.view')) return { ok: true, data: list };
+    // everyone else on the platform side needs names for filters and shop pages, nothing more
+    return { ok: true, data: list.map(({ id, code, name, status }) => ({ id, code, name, status })) };
+  });
 
   route('POST', '/merchants', {
-    ...authed(superadmin),
+    ...authed(needPlatform('platform.merchants.edit')),
     schema: {
       body: {
         type: 'object',
-        required: ['name', 'code', 'owner_email', 'owner_name'],
-        properties: { name: { type: 'string' }, code: { type: 'string' }, owner_email: { type: 'string' }, owner_name: { type: 'string' } },
+        required: ['name', 'owner_email', 'owner_name'],
+        additionalProperties: false, // the shop code is generated
+        properties: { name: { type: 'string' }, owner_email: { type: 'string' }, owner_name: { type: 'string' } },
       },
     },
   }, async (req, reply) => {
-    const r = await merchants.create({ name: req.body.name, code: req.body.code, owner: { email: req.body.owner_email, name: req.body.owner_name } }, actor(req), req.ip);
+    const r = await merchants.create({ name: req.body.name, owner: { email: req.body.owner_email, name: req.body.owner_name } }, actor(req), req.ip);
     return reply.code(201).send({ ok: true, data: r.merchant, owner: r.owner.user, temporary_password: r.owner.temporaryPassword });
   });
 
   route('PATCH', '/merchants/:id', {
-    ...authed(superadmin),
+    ...authed(needPlatform('platform.merchants.edit')),
     schema: { params: idParam('id'), body: { type: 'object', properties: { name: { type: 'string' }, status: { type: 'string', enum: ['active', 'suspended'] } } } },
   }, async (req) => ({ ok: true, data: await merchants.update(req.params.id, req.body, actor(req), req.ip) }));
 
-  route('GET', '/users', authed(superadmin), async () => ({ ok: true, data: await users.listUsers(null) }));
+  route('POST', '/merchants/:id/owner', {
+    ...authed(needPlatform('platform.merchants.edit')),
+    schema: {
+      params: idParam('id'),
+      body: {
+        type: 'object', required: ['email', 'name'], additionalProperties: false,
+        properties: { email: { type: 'string' }, name: { type: 'string' } },
+      },
+    },
+  }, async (req, reply) => {
+    const r = await merchants.addOwner(req.params.id, req.body, actor(req), req.ip);
+    return reply.code(201).send({ ok: true, data: r.user, temporary_password: r.temporaryPassword });
+  });
 
-  route('GET', '/unrouted', authed(superadmin), async () => ({
+  // where a payment can go: for whoever may move payments (no Telegram or ABA details)
+  route('GET', '/merchants/:id/accounts', {
+    ...authed(needPlatform('platform.unrouted.edit', 'platform.shops.view')),
+    schema: { params: idParam('id') },
+  }, async (req) => ({
+    ok: true,
+    data: (await merchants.listAccounts(req.params.id)).map(({ id, label, khqr_name, status }) => ({ id, label, khqr_name, status })),
+  }));
+
+  route('GET', '/users', authed(needPlatform('platform.users.view')), async () => ({ ok: true, data: await users.listUsers(null) }));
+
+  route('GET', '/unrouted', authed(needPlatform('platform.unrouted.view')), async () => ({
     ok: true, data: await reports.transactions({ unrouted: true, limit: 100 }),
   }));
 
-  route('GET', '/audit', {
-    ...authed(superadmin),
-    schema: { querystring: { type: 'object', properties: { before_id: { type: 'integer', minimum: 1 } } } },
-  }, async (req) => ({ ok: true, data: await audit.list({ beforeId: req.query.before_id, limit: 100 }) }));
-
-  route('GET', '/system', authed(superadmin), async () => ({
+  route('GET', '/system', authed(needPlatform('platform.system.view')), async () => ({
     ok: true,
     telegram: telegramStatus(),
     bot: botInfo(),
@@ -241,6 +353,10 @@ export function registerConsoleApi(app, deps) {
     ok: true, data: await merchants.get(req.mid),
   }));
 
+  route('PATCH', '/m/:mid', scoped('merchant.manage', {
+    schema: { params: idParam('mid'), body: { type: 'object', required: ['name'], additionalProperties: false, properties: { name: { type: 'string', maxLength: 150 } } } },
+  }), async (req) => ({ ok: true, data: await merchants.update(req.mid, { name: req.body.name }, actor(req), req.ip) }));
+
   route('GET', '/m/:mid/summary', scoped('overview.view', { schema: { params: idParam('mid') } }), async (req) => ({
     ok: true, data: await reports.summary(req.mid),
   }));
@@ -251,7 +367,7 @@ export function registerConsoleApi(app, deps) {
       account_id: { type: 'integer', minimum: 1 },
       from: day,
       to: day,
-      status: { type: 'string', enum: ['all', 'linked', 'unlinked', 'flagged'], default: 'all' },
+      status: { type: 'string', enum: ['all', 'linked', 'unlinked', 'flagged', 'reviewed'], default: 'all' },
       before_id: { type: 'integer', minimum: 1 },
       limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
     },
@@ -318,23 +434,28 @@ export function registerConsoleApi(app, deps) {
     },
   }), async (req, reply) => {
     let khqr = req.body.khqr;
-    if (!khqr && req.body.qr_image) {
-      try {
-        khqr = decodeQrImage(Buffer.from(String(req.body.qr_image).replace(/^data:[^,]*,/, ''), 'base64'));
-      } catch (err) {
-        throw new ConsoleError(400, 'invalid_image', err.message);
-      }
-    }
+    if (!khqr && req.body.qr_image) khqr = readQrImage(req.body.qr_image);
     if (!khqr) throw new ConsoleError(400, 'invalid_request', 'ต้องแนบรูป QR หรือวางข้อความ KHQR');
     return reply.code(201).send({ ok: true, data: await merchants.createAccount(req.mid, { label: req.body.label, khqr }, actor(req), req.ip) });
   });
 
   route('PATCH', '/m/:mid/accounts/:aid', scoped('accounts.manage', {
+    bodyLimit: 8 * 1024 * 1024,
     schema: {
       params: { type: 'object', properties: { mid: { type: 'integer' }, aid: { type: 'integer' } } },
-      body: { type: 'object', properties: { label: { type: 'string' }, status: { type: 'string', enum: ['active', 'disabled'] }, tg_alerts: { type: 'boolean' } } },
+      body: {
+        type: 'object',
+        properties: {
+          label: { type: 'string' }, status: { type: 'string', enum: ['active', 'disabled'] }, tg_alerts: { type: 'boolean' },
+          khqr: { type: 'string', maxLength: 2000 }, qr_image: { type: 'string', maxLength: 7_500_000 },
+        },
+      },
     },
-  }), async (req) => ({ ok: true, data: await merchants.updateAccount(req.params.aid, req.mid, req.body, actor(req), req.ip) }));
+  }), async (req) => {
+    const { qr_image: image, ...changes } = req.body;
+    if (!changes.khqr && image) changes.khqr = readQrImage(image);
+    return { ok: true, data: await merchants.updateAccount(req.params.aid, req.mid, changes, actor(req), req.ip) };
+  });
 
   route('POST', '/m/:mid/accounts/:aid/pairing-code', scoped('accounts.manage', {
     schema: { params: { type: 'object', properties: { mid: { type: 'integer' }, aid: { type: 'integer' } } } },
@@ -366,7 +487,7 @@ export function registerConsoleApi(app, deps) {
   route('GET', '/m/:mid/api-keys', scoped('api_keys.manage', { schema: { params: idParam('mid') } }),
     async (req) => ({ ok: true, data: await apiKeys.list(req.mid) }));
 
-  route('POST', '/m/:mid/api-keys', scoped('api_keys.manage', {
+  route('POST', '/m/:mid/api-keys', superScoped({
     schema: {
       params: idParam('mid'),
       body: { type: 'object', required: ['name'], properties: { name: { type: 'string' }, ip_allowlist: { type: ['array', 'string'] } } },
@@ -375,6 +496,13 @@ export function registerConsoleApi(app, deps) {
     const r = await apiKeys.create(req.mid, req.body, actor(req), req.ip);
     return reply.code(201).send({ ok: true, data: r.key, secret: r.secret });
   });
+
+  route('PATCH', '/m/:mid/api-keys/:kid', superScoped({
+    schema: {
+      params: { type: 'object', properties: { mid: { type: 'integer' }, kid: { type: 'integer' } } },
+      body: { type: 'object', additionalProperties: false, properties: { name: { type: 'string' }, ip_allowlist: { type: ['array', 'string'] } } },
+    },
+  }), async (req) => ({ ok: true, data: await apiKeys.update(req.mid, req.params.kid, req.body, actor(req), req.ip) }));
 
   route('POST', '/m/:mid/api-keys/:kid/revoke', scoped('api_keys.manage', {
     schema: { params: { type: 'object', properties: { mid: { type: 'integer' }, kid: { type: 'integer' } } } },
@@ -389,14 +517,14 @@ export function registerConsoleApi(app, deps) {
     return { ok: true, data: { url: m.webhook_url, secret_set: m.webhook_secret_set } };
   });
 
-  route('PUT', '/m/:mid/webhook', scoped('webhooks.manage', {
+  route('PUT', '/m/:mid/webhook', superScoped({
     schema: { params: idParam('mid'), body: { type: 'object', properties: { url: { type: ['string', 'null'], maxLength: 500 } } } },
   }), async (req) => {
     const m = await merchants.setWebhook(req.mid, req.body.url, actor(req), req.ip);
     return { ok: true, data: { url: m.webhook_url, secret_set: m.webhook_secret_set } };
   });
 
-  route('POST', '/m/:mid/webhook/rotate', scoped('webhooks.manage', { schema: { params: idParam('mid') } }),
+  route('POST', '/m/:mid/webhook/rotate', superScoped({ schema: { params: idParam('mid') } }),
     async (req) => ({ ok: true, secret: await merchants.rotateWebhookSecret(req.mid, actor(req), req.ip) }));
 
   route('POST', '/m/:mid/webhook/test', scoped('webhooks.manage', { schema: { params: idParam('mid') } }),
@@ -412,11 +540,12 @@ export function registerConsoleApi(app, deps) {
       body: {
         type: 'object',
         required: ['email', 'name', 'role'],
+        additionalProperties: false, // the shop comes from the URL only
         properties: { email: { type: 'string' }, name: { type: 'string' }, role: { type: 'string' }, permissions: { type: 'array', items: { type: 'string' } } },
       },
     },
   }), async (req, reply) => {
-    const r = await users.createUser({ merchantId: req.mid, ...req.body }, actor(req), req.ip);
+    const r = await users.createUser({ ...req.body, merchantId: req.mid }, actor(req), req.ip);
     return reply.code(201).send({ ok: true, data: r.user, temporary_password: r.temporaryPassword });
   });
 
@@ -425,7 +554,10 @@ export function registerConsoleApi(app, deps) {
       params: { type: 'object', properties: { mid: { type: 'integer' }, uid: { type: 'integer' } } },
       body: {
         type: 'object',
-        properties: { name: { type: 'string' }, role: { type: 'string' }, permissions: { type: 'array', items: { type: 'string' } }, status: { type: 'string', enum: ['active', 'disabled'] } },
+        properties: {
+          name: { type: 'string' }, email: { type: 'string', maxLength: 254 }, role: { type: 'string' },
+          permissions: { type: 'array', items: { type: 'string' } }, status: { type: 'string', enum: ['active', 'disabled'] },
+        },
       },
     },
   }), async (req) => {
@@ -442,20 +574,126 @@ export function registerConsoleApi(app, deps) {
     return { ok: true, temporary_password: await users.resetPassword(req.params.uid, actor(req), req.ip) };
   });
 
-  route('GET', '/m/:mid/audit', scoped('audit.view', {
-    schema: { params: idParam('mid'), querystring: { type: 'object', properties: { before_id: { type: 'integer', minimum: 1 } } } },
-  }), async (req) => ({ ok: true, data: await audit.list({ merchantId: req.mid, beforeId: req.query.before_id, limit: 100 }) }));
+  route('POST', '/m/:mid/users/:uid/reset-2fa', scoped('users.manage', {
+    schema: {
+      params: { type: 'object', properties: { mid: { type: 'integer' }, uid: { type: 'integer' } } },
+      body: { type: 'object', additionalProperties: false, properties: { reason: { type: 'string', maxLength: 500 } } },
+    },
+  }), async (req) => {
+    const target = await users.getById(req.params.uid);
+    if (!target || target.merchant_id !== req.mid) throw new ConsoleError(404, 'not_found', 'ไม่พบผู้ใช้');
+    await users.resetTotp(req.params.uid, actor(req), { reason: req.body?.reason?.trim() || null });
+    return { ok: true };
+  });
 
   // manual link (platform staff only: merchants can only create payment requests via the API)
-  route('POST', '/m/:mid/payments/match', {
-    preHandler: [session, merchantScope, superadmin],
+  // ---------- payment corrections (reason required, logged with old and new values) ----------
+
+  route('POST', '/m/:mid/payments/match', scoped('payments.manage', {
     schema: {
       params: idParam('mid'),
-      body: { type: 'object', required: ['order_ref', 'trx_id'], properties: { order_ref: { type: 'string', maxLength: 100 }, trx_id: { type: 'string', maxLength: 40 }, force: { type: 'boolean', default: false } } },
+      body: {
+        type: 'object',
+        required: ['order_ref', 'trx_id', 'reason'],
+        properties: { order_ref: { type: 'string', maxLength: 100 }, trx_id: { type: 'string', maxLength: 40 }, force: { type: 'boolean', default: false }, reason: reasonField },
+      },
     },
-  }, async (req) => {
-    const intent = await intents.manualMatch(req.mid, req.body.order_ref.trim(), req.body.trx_id.trim(), { force: req.body.force });
-    await audit.record({ actor: userActor(actor(req)), merchantId: req.mid, action: 'payment.manual_link', target: intent.order_ref, ip: req.ip, details: { trx_id: req.body.trx_id, force: req.body.force } });
+  }), async (req) => {
+    const why = reasonOf(req);
+    const orderRef = req.body.order_ref.trim();
+    const before = await intents.getByOrderRef(req.mid, orderRef).catch(() => null);
+    const intent = await intents.manualMatch(req.mid, orderRef, req.body.trx_id.trim(), { force: req.body.force });
+    await audit.record({
+      actor: userActor(actor(req)), merchantId: req.mid, action: 'payment.link', target: intent.order_ref, ip: req.ip, reason: why,
+      changes: { status: [before?.status ?? null, intent.status], trx_id: [before?.trx_id ?? null, intent.trx_id] },
+      details: { trx_id: req.body.trx_id, force: req.body.force },
+    });
     return { ok: true, data: intent };
   });
+
+  route('POST', '/m/:mid/payments/:pid/cancel', scoped('payments.manage', {
+    schema: {
+      params: { type: 'object', properties: { mid: { type: 'integer' }, pid: publicIdParam } },
+      body: { type: 'object', required: ['reason'], properties: { reason: reasonField } },
+    },
+  }), async (req) => {
+    const why = reasonOf(req);
+    const found = await intents.getByPublicId(req.mid, req.params.pid);
+    if (!found) throw new ConsoleError(404, 'not_found', 'ไม่พบคำขอชำระเงิน');
+    const intent = await intents.cancel(req.mid, found.order_ref);
+    await audit.record({
+      actor: userActor(actor(req)), merchantId: req.mid, action: 'payment.cancel', target: intent.order_ref, ip: req.ip, reason: why,
+      changes: diffChanges({ status: found.status }, { status: intent.status }, ['status']),
+    });
+    return { ok: true, data: intent };
+  });
+
+  route('POST', '/m/:mid/transactions/:trx/unlink', scoped('payments.manage', {
+    schema: {
+      params: { type: 'object', properties: { mid: { type: 'integer' }, trx: trxParam } },
+      body: { type: 'object', required: ['reason'], properties: { reason: reasonField } },
+    },
+  }), async (req) => {
+    const why = reasonOf(req);
+    const { intent, before } = await intents.unlink(req.mid, req.params.trx);
+    webhook?.kick();
+    await audit.record({
+      actor: userActor(actor(req)), merchantId: req.mid, action: 'payment.unlink', target: intent.order_ref, ip: req.ip, reason: why,
+      changes: diffChanges(before, { status: intent.status, trx_id: null, matched_by: null }, ['status', 'trx_id', 'matched_by']),
+      details: { trx_id: req.params.trx },
+    });
+    return { ok: true, data: intent };
+  });
+
+  route('POST', '/m/:mid/transactions/:trx/review', scoped('payments.manage', {
+    schema: {
+      params: { type: 'object', properties: { mid: { type: 'integer' }, trx: trxParam } },
+      body: { type: 'object', required: ['reason'], properties: { reason: reasonField } },
+    },
+  }), async (req) => {
+    const why = reasonOf(req);
+    const r = await txAdmin.review(req.mid, req.params.trx, req.user.id, why);
+    await audit.record({
+      actor: userActor(actor(req)), merchantId: req.mid, action: 'transaction.reviewed', target: req.params.trx, ip: req.ip,
+      reason: why, details: { flag: r.review_flag },
+    });
+    return { ok: true, data: r };
+  });
+
+  route('POST', '/transactions/:trx/move', {
+    ...authed(needPlatform('platform.unrouted.edit')),
+    schema: {
+      params: { type: 'object', properties: { trx: trxParam } },
+      body: {
+        type: 'object',
+        required: ['merchant_id', 'account_id', 'reason'],
+        properties: { merchant_id: { type: 'integer', minimum: 1 }, account_id: { type: 'integer', minimum: 1 }, reason: reasonField },
+      },
+    },
+  }, async (req) => {
+    const why = reasonOf(req);
+    const r = await txAdmin.move(req.params.trx, {
+      merchantId: req.body.merchant_id,
+      accountId: req.body.account_id,
+      onlyUnrouted: !can(req.user, 'platform.shops.edit'), // the unrouted right alone never takes a payment from a shop
+    });
+    const entry = {
+      actor: userActor(actor(req)), action: 'transaction.moved', target: req.params.trx, ip: req.ip,
+      reason: why, changes: diffChanges(r.before, r.after, ['merchant_id', 'account_id']),
+    };
+    await audit.record({ ...entry, merchantId: req.body.merchant_id });
+    // the shop the payment left sees why it disappeared from its list and reports
+    if (r.before.merchant_id != null && r.before.merchant_id !== r.after.merchant_id) {
+      await audit.record({ ...entry, merchantId: r.before.merchant_id });
+    }
+    return { ok: true, data: r.after };
+  });
+
+  // ---------- logs ----------
+  if (deps.requestLog) {
+    registerLogRoutes(
+      { route, authed, superadmin, needPlatform, session, merchantScope, needAny, csv, actor, idParam },
+      { audit, requestLog: deps.requestLog, users },
+    );
+  }
 }

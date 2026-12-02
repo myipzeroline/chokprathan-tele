@@ -149,7 +149,7 @@ test('ABA messages are stored for the account linked to the group; confirmed onl
   assert.equal(collector.status().ignoredUntrusted, 2);
   assert.deepEqual(merchants.calls.filter(([k]) => k === 'connected'), [['connected', String(CHAT)]]); // first message proves the link
   assert.deepEqual(tg.calls.find((c) => c.method === 'setMySettings').params, { can_communicate_with_bots: true });
-  assert.deepEqual(tg.calls.find((c) => c.method === 'getUpdates').params.allowed_updates, ['message', 'channel_post']);
+  assert.deepEqual(tg.calls.find((c) => c.method === 'getUpdates').params.allowed_updates, ['message', 'channel_post', 'my_chat_member']);
 });
 
 test('if storing fails, the update is not confirmed and is processed again (no loss)', async () => {
@@ -238,4 +238,62 @@ test('network errors never leak the bot token', async () => {
     return true;
   });
   assert.equal(chatIdHint('1005555555555'), 'group ids are negative: did you mean -1005555555555?');
+});
+
+test('pairing failures and bot removal are logged', async () => {
+  const records = [];
+  const audit = {
+    record: async (e) => {
+      records.push(e);
+      return null;
+    },
+  };
+  const member = (status) => ({ user: { id: 999, is_bot: true, first_name: 'b' }, status });
+  const tg = fakeTelegram({
+    updates: [
+      upd({ id: 60, chat: -100555, from: STAFF, text: '/pair@shop_bot WRNG-0000' }),
+      {
+        update_id: nextUpdateId++,
+        my_chat_member: {
+          chat: { id: -100555, type: 'supergroup', title: 'Gone' },
+          from: { id: STAFF, is_bot: false, first_name: 'x' },
+          date: 1796000100,
+          old_chat_member: member('member'),
+          new_chat_member: member('kicked'),
+        },
+      },
+    ],
+  });
+  const collector = new TelegramBotCollector({
+    config: { tg: { botToken: TOKEN, senderIds: [String(ABA_BOT)] } }, pipeline: fakePipeline([]), merchants: fakeMerchants(),
+    logger: captureLogger(), api: tg.api, audit,
+  });
+  await collector.start();
+  await until(() => tg.pending().length === 0);
+  await collector.stop();
+  assert.ok(records.some((r) => r.action === 'telegram.pairing_failed' && r.target === '-100555'), JSON.stringify(records));
+  assert.ok(records.some((r) => r.action === 'telegram.bot_removed' && r.target === '-100555'), JSON.stringify(records));
+});
+
+test('the bot being blocked in a private chat is not logged', async () => {
+  const records = [];
+  const audit = { record: async (e) => { records.push(e); return null; } };
+  const member = (status) => ({ user: { id: 999, is_bot: true, first_name: 'b' }, status });
+  const tg = fakeTelegram({
+    updates: [{
+      update_id: nextUpdateId++,
+      my_chat_member: {
+        chat: { id: 4242, type: 'private', first_name: 'someone' }, from: { id: 4242, is_bot: false, first_name: 'someone' },
+        date: 1796000200, old_chat_member: member('member'), new_chat_member: member('kicked'),
+      },
+    }],
+  });
+  const collector = new TelegramBotCollector({
+    config: { tg: { botToken: TOKEN, senderIds: [String(ABA_BOT)] } }, pipeline: fakePipeline([]), merchants: fakeMerchants(),
+    logger: captureLogger(), api: tg.api, audit,
+  });
+  await collector.start();
+  await until(() => tg.pending().length === 0);
+  await collector.stop();
+  assert.deepEqual(records, []);
 });

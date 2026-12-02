@@ -3,6 +3,7 @@ import { registerMerchantApi } from './merchant-api.js';
 import { registerConsoleApi } from './console-api.js';
 import { registerConsoleStatic } from './console-static.js';
 import { registerPayRoutes } from './pay-routes.js';
+import { registerRequestLogging } from './request-log.js';
 
 // Cloudflare edge ranges (https://www.cloudflare.com/ips/). Requests are only believed to come "via a proxy"
 // when the TCP peer is one of these (or a local proxy); otherwise X-Forwarded-For is ignored, so nobody can
@@ -42,6 +43,9 @@ export function buildApi(deps) {
     ajv: { customOptions: { allowUnionTypes: true, removeAdditional: false } },
   });
 
+  // request context + request log first, so every later hook and route runs inside it
+  if (deps.requestLog) registerRequestLogging(app, deps);
+
   // JSON only (no text/plain: blocks "simple" cross-site form posts), and keep the exact bytes for signatures.
   const parseJson = app.getDefaultJsonParser('error', 'error');
   app.removeAllContentTypeParsers();
@@ -73,14 +77,22 @@ export function buildApi(deps) {
   registerConsoleStatic(app);
   registerPayRoutes(app, deps);
 
-  app.setNotFoundHandler((req, reply) => reply.code(404).send({ ok: false, error: 'route_not_found' }));
+  const noteError = (req, code) => {
+    if (req.logStore) req.logStore.errorCode = code;
+  };
+  app.setNotFoundHandler((req, reply) => {
+    noteError(req, 'route_not_found');
+    return reply.code(404).send({ ok: false, error: 'route_not_found' });
+  });
   app.setErrorHandler((err, req, reply) => {
     if (err.validation) {
+      noteError(req, 'invalid_request');
       return reply.code(400).send({ ok: false, error: 'invalid_request', message: err.message });
     }
     const status = Number(err.statusCode);
     if (status >= 400 && status < 500) {
       const ours = typeof err.code === 'string' && !/^(FST_|ERR_)/.test(err.code);
+      noteError(req, ours ? err.code : 'bad_request');
       if (status === 429 || status === 401 || status === 403) {
         req.log.warn({ url: req.url.split('?')[0], code: err.code, ip: req.ip }, 'request refused');
       }
@@ -92,12 +104,15 @@ export function buildApi(deps) {
       });
     }
     if (isDbError(err)) {
+      noteError(req, 'database_unavailable');
       req.log.error({ err }, 'database error');
       return reply.code(503).send({ ok: false, error: 'database_unavailable', message: 'database unavailable, try again' });
     }
     if (status === 503 && err.code) {
+      noteError(req, err.code);
       return reply.code(503).send({ ok: false, error: err.code, message: err.message });
     }
+    noteError(req, 'internal_error');
     req.log.error({ err }, 'request failed');
     return reply.code(500).send({ ok: false, error: 'internal_error', message: 'internal error' });
   });

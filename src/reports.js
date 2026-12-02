@@ -1,14 +1,6 @@
-import { dbTimeToIso } from './time.js';
+import { dbTimeToIso, dayRange, DayRangeError } from './time.js';
 
-const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-export class ReportError extends Error {
-  constructor(message) {
-    super(message);
-    this.statusCode = 400;
-    this.code = 'invalid_request';
-  }
-}
+export { DayRangeError as ReportError };
 
 /** Read models for the console: overviews, daily reports, transaction lists and CSV export. merchantId null = all. */
 export class Reports {
@@ -22,12 +14,7 @@ export class Reports {
   range(from, to) {
     const today = new Date(Date.now() + this.tz * 60_000).toISOString().slice(0, 10);
     const f = from ?? new Date(Date.parse(`${today}T00:00:00Z`) - 29 * 86_400_000).toISOString().slice(0, 10);
-    const tDay = to ?? today;
-    if (!DAY_RE.test(f) || !DAY_RE.test(tDay)) throw new ReportError('วันที่ต้องเป็นรูปแบบ YYYY-MM-DD');
-    const days = (Date.parse(`${tDay}T00:00:00Z`) - Date.parse(`${f}T00:00:00Z`)) / 86_400_000;
-    if (!(days >= 0) || days > 366) throw new ReportError('ช่วงวันที่ไม่ถูกต้อง (สูงสุด 366 วัน)');
-    const end = new Date(Date.parse(`${tDay}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
-    return { from: f, to: tDay, fromTs: `${f} 00:00:00.000`, toTs: `${end} 00:00:00.000` };
+    return dayRange(f, to ?? today);
   }
 
   #scope(merchantId, column = 'merchant_id') {
@@ -57,8 +44,8 @@ export class Reports {
       s.params,
     );
     const [open] = await this.pool.query(
-      `SELECT SUM(intent_id IS NULL AND review_flag IS NULL) AS unlinked_today,
-              SUM(review_flag IS NOT NULL) AS flagged_today
+      `SELECT SUM(intent_id IS NULL AND (review_flag IS NULL OR reviewed_at IS NOT NULL)) AS unlinked_today,
+              SUM(review_flag IS NOT NULL AND reviewed_at IS NULL) AS flagged_today
          FROM ${this.t.tx} WHERE received_at >= CURDATE() AND merchant_id IS NOT NULL${s.sql}`,
       s.params,
     );
@@ -134,8 +121,9 @@ export class Reports {
       params.push(r.fromTs, r.toTs);
     }
     if (status === 'linked') where.push('x.intent_id IS NOT NULL');
-    if (status === 'unlinked') where.push('x.intent_id IS NULL AND x.review_flag IS NULL');
-    if (status === 'flagged') where.push('x.review_flag IS NOT NULL');
+    if (status === 'unlinked') where.push('x.intent_id IS NULL AND (x.review_flag IS NULL OR x.reviewed_at IS NOT NULL)');
+    if (status === 'flagged') where.push('x.review_flag IS NOT NULL AND x.reviewed_at IS NULL');
+    if (status === 'reviewed') where.push('x.reviewed_at IS NOT NULL');
     if (beforeId) {
       where.push('x.id < ?');
       params.push(beforeId);
@@ -144,7 +132,7 @@ export class Reports {
     const rows = await this.pool.query(
       `SELECT x.id, x.trx_id, x.apv, x.amount, x.currency, x.payer_name, x.payer_account, x.method, x.merchant AS notice_name,
               x.received_at, x.paid_at, x.merchant_id, m.name AS merchant_name, x.account_id, a.label AS account_label,
-              x.claimed_ref, x.intent_id, x.review_flag, x.tg_chat_id
+              x.claimed_ref, x.intent_id, x.review_flag, x.reviewed_at, x.review_note, x.tg_chat_id
          FROM ${this.t.tx} x
          LEFT JOIN ${this.t.merchants} m ON m.id = x.merchant_id
          LEFT JOIN ${this.t.accounts} a ON a.id = x.account_id
@@ -157,6 +145,7 @@ export class Reports {
       tg_chat_id: x.tg_chat_id != null ? String(x.tg_chat_id) : null,
       received_at: dbTimeToIso(x.received_at, this.tz),
       paid_at: dbTimeToIso(x.paid_at, this.tz),
+      reviewed_at: dbTimeToIso(x.reviewed_at, this.tz),
     }));
   }
 

@@ -68,7 +68,7 @@ p{margin:0}
 @keyframes drawer-in{from{transform:translateX(-24px);opacity:0}}
 
 .main{min-width:0}
-.page{max-width:1180px;margin:0 auto;padding:22px clamp(14px,3vw,32px) 64px;display:grid;gap:20px;animation:page-in .22s ease-out}
+.page{max-width:none;margin:0;padding:22px clamp(14px,3vw,32px) 64px;display:grid;grid-template-columns:minmax(0,1fr);gap:20px;animation:page-in .22s ease-out}
 @keyframes page-in{from{opacity:0}}
 .page-head{display:flex;align-items:flex-end;gap:12px 16px;flex-wrap:wrap}
 .page-head .titles{display:grid;gap:4px;margin-right:auto;min-width:0}
@@ -84,7 +84,7 @@ p{margin:0}
 .section.flush .section-head{padding:16px 18px 0}
 .split{display:grid;gap:20px;grid-template-columns:minmax(0,1fr)}
 @media (min-width:1060px){.split{grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);align-items:start}}
-.stack{display:grid;gap:12px}
+.stack{display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
 .note{font-size:13.5px;color:var(--ink-2);max-width:72ch}
 .callout{padding:12px 14px;border-radius:var(--r-sm);background:var(--surface-2);font-size:14px;display:grid;gap:6px}
 .callout.warn{background:var(--wait-bg);color:oklch(0.36 0.08 70)}
@@ -296,3 +296,46 @@ dialog.modal::backdrop{background:oklch(0.23 0.012 25 / .4)}
 .boot{min-height:100dvh;display:grid;place-items:center;color:var(--ink-2)}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 @media (forced-colors:active){.badge::before,.mark{forced-color-adjust:none}.chart .bar{fill:CanvasText}}
+
+/* ---------- logs ---------- */
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line)}
+.tab{min-height:40px;padding:0 14px;border:0;border-bottom:2px solid transparent;margin-bottom:-1px;background:none;cursor:pointer;font-weight:600;color:var(--ink-2)}
+.tab:hover{color:var(--ink)}
+.tab[aria-selected="true"]{color:var(--ink);border-bottom-color:var(--brand)}
+.tab:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.filters{display:flex;gap:8px 10px;flex-wrap:wrap;align-items:center}
+.filters select.inp{width:auto;min-width:150px;min-height:36px}
+.filters input[type="search"]{width:auto;flex:1 1 220px;min-height:36px}
+.filters .check{align-items:center;font-size:13.5px}
+.filters .check input{margin-top:0}
+.chain{display:flex;gap:8px 12px;flex-wrap:wrap;align-items:center;padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surface);font-size:14px}
+.chain .muted{flex:1 1 260px}
+.log-table td{font-size:13.5px}
+.log-table td .mono{overflow-wrap:anywhere}
+.table.diff td.old{color:var(--ink-2)}
+.table.diff td.new{font-weight:600}
+textarea.inp[name="reason"]{font-family:inherit;font-size:14px}
+
+/* ---------- platform staff permission table ---------- */
+.perm-matrix td,.perm-matrix th{padding:8px 12px}
+.perm-matrix th.c,.perm-matrix td.c{text-align:center;width:72px}
+.perm-matrix input[type="checkbox"]{width:18px;height:18px;accent-color:var(--action);cursor:pointer}
+
+/* ---------- API page ---------- */
+.codebox{position:relative;min-width:0}
+.codebox .codebox-copy{position:absolute;top:8px;right:8px;background:oklch(0.32 0.012 25);color:oklch(0.95 0.005 25);border-color:oklch(0.42 0.012 25)}
+.codebox .codebox-copy:hover{background:oklch(0.38 0.012 25)}
+.codebox pre.code{padding-top:40px}
+.steps-list{margin:0;padding-left:22px;display:grid;gap:12px}
+.steps-list li{display:grid;gap:2px;font-size:14px}
+.steps-list li span{color:var(--ink-2)}
+.endpoints{display:grid;gap:8px}
+.endpoint{border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surface)}
+.endpoint>summary{width:auto;display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:12px 14px;color:var(--ink)}
+.endpoint[open]>summary{border-bottom:1px solid var(--line)}
+.endpoint .ep-body{padding:14px}
+.endpoint .ep-title{color:var(--ink-2)}
+.verb{font:700 12px/1 var(--mono);padding:5px 8px;border-radius:6px;background:var(--info-bg);color:var(--info);min-width:48px;text-align:center}
+.verb.post{background:var(--ok-bg);color:var(--ok)}
+.ep-label{font-size:13px;font-weight:600;color:var(--ink-2)}
+.ep-pad{padding:14px 18px;display:grid;gap:8px;border-top:1px solid var(--line)}

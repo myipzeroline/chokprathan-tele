@@ -39,7 +39,7 @@ test('merchant API: every request must be signed, fresh, single-use, from an all
   if (!dbOk) return t.skip();
   const ok = await P.call(A.key, 'GET', '/v1/ping');
   assert.equal(ok.statusCode, 200);
-  assert.equal(ok.json().merchant.code, 'shop-a');
+  assert.equal(ok.json().merchant.code, A.m.code);
   assert.equal(ok.headers['cache-control'], 'no-store');
 
   const bare = await P.app.inject({ method: 'GET', url: '/v1/ping' });
@@ -131,6 +131,27 @@ test('merchant API: long-poll answers the moment the order is paid; paid orders 
   assert.equal((await P.call(A.key, 'POST', `/v1/payments/${other.id}/cancel`)).json().data.status, 'cancelled');
 });
 
+test('merchant API: cancelling never waits for a slow change log', async (t) => {
+  if (!dbOk) return t.skip();
+  const p = (await P.call(A.key, 'POST', '/v1/payments', { order_ref: 'WEB-SLOWLOG', amount: '3.30' }, { headers: idem() })).json().data;
+  const record = P.audit.record;
+  let late;
+  P.audit.record = (...args) => (late = new Promise((r) => setTimeout(r, 3000)).then(() => record.apply(P.audit, args)));
+  let took;
+  try {
+    const started = Date.now();
+    const res = await P.call(A.key, 'POST', `/v1/payments/${p.id}/cancel`);
+    took = Date.now() - started;
+    assert.equal(res.statusCode, 200, res.body);
+  } finally {
+    P.audit.record = record;
+  }
+  assert.ok(took < 2000, `answered after ${took} ms`);
+  await late;
+  const [row] = await P.audit.list({ action: 'payment.cancel' });
+  assert.equal(row.target, 'WEB-SLOWLOG', 'the change log row still lands');
+});
+
 test('merchant API: several accounts need account_id; accounts that are not ready refuse payments', async (t) => {
   if (!dbOk) return t.skip();
   const actor = await P.ensureSuperadmin();
@@ -209,8 +230,10 @@ test('console: wrong passwords lock the account; CSRF token, Origin and JSON are
   const form = await P.app.inject({ method: 'POST', url: `/admin/api/m/${A.m.id}/api-keys`, headers: { cookie: s.cookie, 'x-csrf-token': s.csrf, 'content-type': 'text/plain' }, payload: '{"name":"x"}' });
   assert.equal(form.statusCode, 415);
   const good = await s.send('POST', `/m/${A.m.id}/api-keys`, { name: 'from console' }, { headers: { origin: 'http://pay.test' } });
-  assert.equal(good.statusCode, 201);
-  assert.match(good.json().secret, /^sk_/);
+  assert.equal(good.json().error, 'forbidden', 'past CSRF/Origin/JSON checks; API keys are issued by the superadmin only');
+  const byRoot = await rootSession.send('POST', `/m/${A.m.id}/api-keys`, { name: 'from console' });
+  assert.equal(byRoot.statusCode, 201);
+  assert.match(byRoot.json().secret, /^sk_/);
 });
 
 test('console: a temporary password must be changed before anything else', async (t) => {
@@ -229,8 +252,9 @@ test('console roles: staff see only their merchant and only what their role allo
   assert.equal((await owner.get(`/m/${B.m.id}/transactions`)).statusCode, 404);
   assert.equal((await owner.get('/global/summary')).json().error, 'forbidden');
   assert.equal((await owner.get('/merchants')).json().error, 'forbidden');
-  // manual linking is for platform staff only
-  assert.equal((await owner.send('POST', `/m/${A.m.id}/payments/match`, { order_ref: 'x', trx_id: 'y' })).json().error, 'forbidden');
+  // linking by hand needs a written reason; moving a payment between shops is platform-only
+  assert.equal((await owner.send('POST', `/m/${A.m.id}/payments/match`, { order_ref: 'x', trx_id: 'y' })).json().error, 'invalid_request');
+  assert.equal((await owner.send('POST', '/transactions/TX0001/move', { merchant_id: A.m.id, account_id: 1, reason: 'mine' })).json().error, 'forbidden');
 
   const viewer = await owner.send('POST', `/m/${A.m.id}/users`, { email: 'viewer@shop-a.test', name: 'Viewer', role: 'viewer' });
   assert.equal(viewer.statusCode, 201);
@@ -278,7 +302,7 @@ test('console reports: per merchant and across all merchants; CSV is formula-saf
   const daily = (await rootSession.get(`/m/${B.m.id}/daily`)).json();
   assert.ok(daily.rows.every((r) => r.merchant_id === B.m.id));
   assert.equal((await rootSession.get('/global/report?from=2026-01-01&to=2028-01-01')).json().error, 'invalid_request');
-  const audit = (await rootSession.get('/audit')).json().data;
+  const audit = (await rootSession.get('/logs/changes')).json().data;
   assert.ok(audit.some((a) => a.action === 'transactions.export'));
 });
 
@@ -341,7 +365,7 @@ test('the published example client works against a real server (signing, retries
   await P.app.listen({ host: '127.0.0.1', port: 0 });
   const { port } = P.app.server.address();
   const aba = new AbaPayClient({ baseUrl: `http://127.0.0.1:${port}`, keyId: A.key.keyId, secret: A.key.secret });
-  assert.equal((await aba.ping()).merchant.code, 'shop-a');
+  assert.equal((await aba.ping()).merchant.code, A.m.code);
   const { data } = await aba.createPayment({ orderRef: 'CLIENT-1/A', amount: '5.00', metadata: { source: 'test' } });
   const again = await aba.createPayment({ orderRef: 'CLIENT-1/A', amount: '5.00' });
   assert.equal(again.data.id, data.id, 'same order, same amount -> same request');
@@ -361,4 +385,18 @@ test('the published example client works against a real server (signing, retries
   assert.equal(event.type, 'payment.paid');
   assert.throws(() => AbaPayClient.verifyWebhook({ secret: 'whsec_test', rawBody: `${body} `, timestamp: ts, signature: signWebhook('whsec_test', ts, body) }), /bad webhook signature/);
   assert.throws(() => AbaPayClient.verifyWebhook({ secret: 'whsec_test', rawBody: body, timestamp: ts - 3600, signature: signWebhook('whsec_test', ts - 3600, body) }), /too old/);
+});
+
+test('example clients can be downloaded from the console', async (t) => {
+  if (!dbOk) return t.skip();
+  const node = await P.app.inject({ method: 'GET', url: '/admin/examples/node-client.mjs' });
+  assert.equal(node.statusCode, 200);
+  assert.match(node.headers['content-disposition'], /^attachment; filename="node-client\.mjs"$/);
+  assert.match(node.headers['content-type'], /^text\/plain/);
+  assert.ok(node.body.includes('class AbaPayClient'));
+  const php = await P.app.inject({ method: 'GET', url: '/admin/examples/php-client.php' });
+  assert.equal(php.statusCode, 200);
+  assert.ok(php.body.includes('class AbaPayClient'));
+  assert.equal((await P.app.inject({ method: 'GET', url: '/admin/examples/README.md' })).statusCode, 404);
+  assert.equal((await P.app.inject({ method: 'GET', url: '/admin/examples/..%2F.env' })).statusCode, 404);
 });

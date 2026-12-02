@@ -2,8 +2,8 @@ import {
   hashPassword, verifyPassword, dummyPasswordCheck, passwordProblem, temporaryPassword, randomToken, sha256hex,
   newTotpSecret, verifyTotp, otpauthUri,
 } from './security.js';
-import { resolveRole, canAssign, permissionsOf } from './rbac.js';
-import { userActor } from './audit.js';
+import { resolveRole, canAssign, permissionsOf, resolvePlatformRole, isPlatformUser, isOwnerLike } from './rbac.js';
+import { userActor, diffChanges } from './audit.js';
 import { toDbTime, dbTimeToIso, fromDbTime } from './time.js';
 
 export class AuthError extends Error {
@@ -21,6 +21,9 @@ const IP_WINDOW_MS = 15 * 60_000;
 const IP_MAX_ATTEMPTS = 30;
 const MFA_MAX_ATTEMPTS = 5;
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,180}\.[^\s@]{2,}$/;
+/** A preset is its own set of rights: a permission list only goes with platform_custom, never silently dropped. */
+const presetWithList = (role, permissions) => role !== 'platform_custom' && Array.isArray(permissions);
+const PRESET_WITH_LIST = () => new AuthError(400, 'invalid_role', 'บทบาทสำเร็จรูปกำหนดสิทธิ์เองไม่ได้ ใช้บทบาท "กำหนดเอง"');
 const bad = (msg) => new AuthError(400, 'invalid_request', msg);
 
 /** Users, sessions, passwords and two-factor authentication for the console. */
@@ -48,10 +51,11 @@ export class UserService {
     email: u.email,
     name: u.name,
     is_superadmin: Boolean(u.is_superadmin),
+    kind: u.is_superadmin ? 'superadmin' : isPlatformUser(u) ? 'platform' : 'shop',
     merchant_id: u.merchant_id,
     role: u.is_superadmin ? 'superadmin' : u.role,
     permissions: [...permissionsOf(u)],
-    custom_permissions: u.role === 'custom' ? JSON.parse(u.permissions || '[]') : undefined,
+    custom_permissions: u.role === 'custom' || u.role === 'platform_custom' ? JSON.parse(u.permissions || '[]') : undefined,
     status: u.status,
     totp_enabled: Boolean(u.totp_enabled),
     must_change_password: Boolean(u.must_change_password),
@@ -76,7 +80,8 @@ export class UserService {
 
   #cleanEmail(email) {
     const e = String(email ?? '').trim().toLowerCase();
-    if (!EMAIL_RE.test(e)) throw bad('อีเมลไม่ถูกต้อง');
+    if (!e.isWellFormed() || !EMAIL_RE.test(e)) throw bad('อีเมลไม่ถูกต้อง');
+    if (e.length > 190) throw bad('อีเมลยาวได้ไม่เกิน 190 ตัวอักษร'); // the column's size
     return e;
   }
 
@@ -101,6 +106,39 @@ export class UserService {
     return this.getById(res.insertId);
   }
 
+  /**
+   * Server-side recovery of the one superadmin (npm run superadmin -- --reset): a new temporary password,
+   * optionally a new email and no 2FA, signed out everywhere; logged with the old and new values.
+   */
+  async recoverSuperadmin({ email = null, resetTotp = false, password }) {
+    const su = await this.superadmin();
+    if (!su) throw new AuthError(404, 'not_found', 'ยังไม่มี superadmin');
+    const newEmail = email == null ? su.email : this.#cleanEmail(email);
+    const problem = passwordProblem(password);
+    if (problem) throw bad(problem);
+    if (newEmail !== su.email) {
+      try {
+        await this.pool.query(`UPDATE ${this.t.users} SET email = ? WHERE id = ?`, [newEmail, su.id]);
+      } catch (err) {
+        if (err.errno === 1062) throw new AuthError(409, 'email_taken', 'อีเมลนี้มีผู้ใช้แล้ว');
+        throw err;
+      }
+    }
+    if (resetTotp) {
+      await this.pool.query(`UPDATE ${this.t.users} SET totp_enabled = 0, totp_secret_enc = NULL, totp_last_step = NULL WHERE id = ?`, [su.id]);
+    }
+    await this.setPassword(su.id, password, { mustChange: true });
+    const changes = {
+      ...(newEmail !== su.email && { email: [su.email, newEmail] }),
+      ...(resetTotp && su.totp_enabled && { totp_enabled: [true, false] }),
+    };
+    await this.audit?.record({
+      action: resetTotp ? 'superadmin.reset_password_2fa' : 'superadmin.reset_password', target: newEmail,
+      changes: Object.keys(changes).length ? changes : null,
+    });
+    return this.getById(su.id);
+  }
+
   /** Server-side recovery (CLI only): new password, unlock, sign out everywhere. */
   async setPassword(userId, password, { mustChange = false } = {}) {
     const problem = passwordProblem(password);
@@ -112,9 +150,94 @@ export class UserService {
     await this.pool.query(`DELETE FROM ${this.t.sessions} WHERE user_id = ?`, [userId]);
   }
 
+  /** Shop users: their own shop's managers, platform staff (routes check their rights). Platform staff: superadmin only. */
   #assertScope(actor, merchantId) {
     if (actor.is_superadmin) return;
-    if (!merchantId || actor.merchant_id !== merchantId) throw new AuthError(404, 'not_found', 'ไม่พบข้อมูล');
+    if (!merchantId) throw new AuthError(404, 'not_found', 'ไม่พบข้อมูล');
+    if (isPlatformUser(actor)) return;
+    if (actor.merchant_id !== merchantId) throw new AuthError(404, 'not_found', 'ไม่พบข้อมูล');
+  }
+
+  /**
+   * Editing, resetting or disabling someone takes their account over: allowed for owner-level actors, otherwise
+   * only on users whose rights are all within the actor's own (never an owner).
+   */
+  #assertMayManage(actor, u) {
+    if (isOwnerLike(actor)) return;
+    const mine = permissionsOf(actor);
+    if (u.role === 'owner' || [...permissionsOf(u)].some((p) => !mine.has(p))) {
+      throw new AuthError(403, 'cannot_assign', 'จัดการผู้ใช้ที่มีสิทธิ์มากกว่าคุณไม่ได้');
+    }
+  }
+
+  /** Everyone who works for the platform (superadmin + staff, any status): shown anonymised to shops. */
+  async platformUserIds() {
+    return (await this.pool.query(`SELECT id FROM ${this.t.users} WHERE merchant_id IS NULL`)).map((r) => Number(r.id));
+  }
+
+  async createPlatformUser({ email, name, role, permissions }, actor) {
+    if (!actor?.is_superadmin) throw new AuthError(403, 'forbidden', 'เฉพาะ superadmin');
+    if (presetWithList(role, permissions)) throw PRESET_WITH_LIST();
+    const resolved = resolvePlatformRole(role, permissions);
+    const temp = temporaryPassword();
+    const cleanEmail = this.#cleanEmail(email);
+    let res;
+    try {
+      res = await this.pool.query(
+        `INSERT INTO ${this.t.users} (email, name, password_hash, merchant_id, role, permissions, must_change_password)
+         VALUES (?, ?, ?, NULL, ?, ?, 1)`,
+        [cleanEmail, this.#cleanName(name), await hashPassword(temp), resolved.role, resolved.permissions],
+      );
+    } catch (err) {
+      if (err.errno === 1062) throw new AuthError(409, 'email_taken', 'อีเมลนี้มีผู้ใช้แล้ว');
+      throw err;
+    }
+    await this.audit?.record({
+      actor: userActor(actor), merchantId: null, action: 'user.create', target: cleanEmail,
+      details: { role: resolved.role, kind: 'platform', ...(resolved.permissions && { permissions: JSON.parse(resolved.permissions) }) },
+    });
+    return { user: this.publicUser(await this.getById(res.insertId)), temporaryPassword: temp };
+  }
+
+  async updatePlatformUser(id, changes, actor) {
+    if (!actor?.is_superadmin) throw new AuthError(403, 'forbidden', 'เฉพาะ superadmin');
+    const u = await this.getById(id);
+    if (!u || !isPlatformUser(u)) throw new AuthError(404, 'not_found', 'ไม่พบผู้ใช้');
+    const sets = [];
+    const params = [];
+    if (changes.name !== undefined) {
+      sets.push('name = ?');
+      params.push(this.#cleanName(changes.name));
+    }
+    if (changes.email !== undefined) {
+      sets.push('email = ?');
+      params.push(this.#cleanEmail(changes.email));
+    }
+    if (changes.role !== undefined || changes.permissions !== undefined) {
+      if (presetWithList(changes.role ?? u.role, changes.permissions)) throw PRESET_WITH_LIST();
+      const resolved = resolvePlatformRole(changes.role ?? u.role, changes.permissions ?? JSON.parse(u.permissions || '[]'));
+      sets.push('role = ?', 'permissions = ?');
+      params.push(resolved.role, resolved.permissions);
+    }
+    if (changes.status !== undefined) {
+      if (!['active', 'disabled'].includes(changes.status)) throw bad('สถานะไม่ถูกต้อง');
+      sets.push('status = ?');
+      params.push(changes.status);
+    }
+    if (!sets.length) return this.publicUser(u);
+    try {
+      await this.pool.query(`UPDATE ${this.t.users} SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
+    } catch (err) {
+      if (err.errno === 1062) throw new AuthError(409, 'email_taken', 'อีเมลนี้มีผู้ใช้แล้ว');
+      throw err;
+    }
+    const fresh = await this.getById(id);
+    const diff = diffChanges(u, fresh, ['name', 'email', 'role', 'permissions', 'status']);
+    if (diff?.email || diff?.role || diff?.permissions || diff?.status) {
+      await this.pool.query(`DELETE FROM ${this.t.sessions} WHERE user_id = ?`, [id]); // rights changed: sign in again
+    }
+    if (diff) await this.audit?.record({ actor: userActor(actor), merchantId: null, action: 'user.update', target: u.email, changes: diff });
+    return this.publicUser(fresh);
   }
 
   async listUsers(merchantId) {
@@ -124,12 +247,13 @@ export class UserService {
     return rows.map(this.publicUser);
   }
 
-  async createUser({ merchantId, email, name, role, permissions }, actor, ip = null) {
+  /** trusted: the caller already checked the actor's right to add this user (a shop's owner, by merchants.edit). */
+  async createUser({ merchantId, email, name, role, permissions }, actor, ip = null, { trusted = false } = {}) {
     this.#assertScope(actor, merchantId);
     if (!merchantId) throw bad('ต้องระบุร้านค้า');
     const resolved = resolveRole(role, permissions);
     const requested = resolved.permissions ?? null;
-    if (!canAssign(actor, resolved.role, requested)) {
+    if (!trusted && !canAssign(actor, resolved.role, requested)) {
       throw new AuthError(403, 'cannot_assign', 'คุณให้สิทธิ์เกินกว่าที่ตัวเองมีไม่ได้');
     }
     const temp = temporaryPassword();
@@ -162,14 +286,17 @@ export class UserService {
     if (!u || u.is_superadmin) throw new AuthError(404, 'not_found', 'ไม่พบผู้ใช้');
     this.#assertScope(actor, u.merchant_id);
     if (u.id === actor.id) throw new AuthError(403, 'self_change', 'แก้สิทธิ์หรือสถานะของตัวเองไม่ได้');
-    if (u.role === 'owner' && !actor.is_superadmin && actor.role !== 'owner') {
-      throw new AuthError(403, 'cannot_assign', 'เฉพาะเจ้าของร้านแก้ไขเจ้าของร้านคนอื่นได้');
-    }
+    this.#assertMayManage(actor, u);
     const sets = [];
     const params = [];
     if (changes.name !== undefined) {
       sets.push('name = ?');
       params.push(this.#cleanName(changes.name));
+    }
+    const newEmail = changes.email === undefined ? u.email : this.#cleanEmail(changes.email);
+    if (newEmail !== u.email) {
+      sets.push('email = ?');
+      params.push(newEmail);
     }
     if (changes.role !== undefined) {
       const resolved = resolveRole(changes.role, changes.permissions);
@@ -191,23 +318,46 @@ export class UserService {
       params.push(changes.status);
     }
     if (!sets.length) return this.publicUser(u);
-    await this.pool.query(`UPDATE ${this.t.users} SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
-    if (changes.status === 'disabled' || changes.role !== undefined) {
-      await this.pool.query(`DELETE FROM ${this.t.sessions} WHERE user_id = ?`, [id]);
+    try {
+      await this.pool.query(`UPDATE ${this.t.users} SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
+    } catch (err) {
+      if (err.errno === 1062) throw new AuthError(409, 'email_taken', 'อีเมลนี้มีผู้ใช้แล้ว');
+      throw err;
     }
-    await this.audit?.record({ actor: userActor(actor), merchantId: u.merchant_id, action: 'user.update', target: u.email, ip, details: changes });
-    return this.publicUser(await this.getById(id));
+    const fresh = await this.getById(id);
+    const diff = diffChanges(u, fresh, ['name', 'email', 'role', 'permissions', 'status']);
+    if (diff?.email || diff?.role || diff?.permissions || changes.status === 'disabled') {
+      await this.pool.query(`DELETE FROM ${this.t.sessions} WHERE user_id = ?`, [id]); // identity or rights changed
+    }
+    if (diff) await this.audit?.record({ actor: userActor(actor), merchantId: u.merchant_id, action: 'user.update', target: u.email, ip, changes: diff });
+    return this.publicUser(fresh);
   }
 
   async resetPassword(id, actor, ip = null) {
     const u = await this.getById(id);
     if (!u || u.is_superadmin) throw new AuthError(404, 'not_found', 'ไม่พบผู้ใช้');
     this.#assertScope(actor, u.merchant_id);
-    if (u.role === 'owner' && !actor.is_superadmin && actor.role !== 'owner') throw new AuthError(403, 'cannot_assign', 'ไม่มีสิทธิ์');
+    this.#assertMayManage(actor, u);
     const temp = temporaryPassword();
     await this.setPassword(id, temp, { mustChange: true });
     await this.audit?.record({ actor: userActor(actor), merchantId: u.merchant_id, action: 'user.reset_password', target: u.email, ip });
     return temp;
+  }
+
+  /** Lost phone: removes the user's 2FA and signs them out everywhere (same rules as a password reset). */
+  async resetTotp(id, actor, { reason = null } = {}) {
+    const u = await this.getById(id);
+    if (!u || u.is_superadmin) throw new AuthError(404, 'not_found', 'ไม่พบผู้ใช้');
+    this.#assertScope(actor, u.merchant_id);
+    if (u.id === actor.id) throw new AuthError(403, 'self_change', 'รีเซ็ต 2FA ของตัวเองไม่ได้ ใช้หน้าบัญชีของฉัน');
+    this.#assertMayManage(actor, u);
+    await this.pool.query(
+      `UPDATE ${this.t.users} SET totp_enabled = 0, totp_secret_enc = NULL, totp_last_step = NULL WHERE id = ?`, [id]);
+    await this.pool.query(`DELETE FROM ${this.t.sessions} WHERE user_id = ?`, [id]);
+    await this.audit?.record({
+      actor: userActor(actor), merchantId: u.merchant_id, action: 'user.reset_2fa', target: u.email, reason,
+      changes: u.totp_enabled ? { totp_enabled: [true, false] } : null,
+    });
   }
 
   // ---------- sign in ----------
@@ -317,7 +467,54 @@ export class UserService {
   }
 
   async logout(token) {
-    if (token) await this.pool.query(`DELETE FROM ${this.t.sessions} WHERE id = ?`, [sha256hex(String(token))]);
+    if (!token) return;
+    const id = sha256hex(String(token));
+    const [s] = await this.pool.query(`SELECT user_id FROM ${this.t.sessions} WHERE id = ?`, [id]);
+    if (!s) return;
+    await this.pool.query(`DELETE FROM ${this.t.sessions} WHERE id = ?`, [id]);
+    const u = await this.getById(s.user_id);
+    if (u) await this.audit?.record({ actor: userActor(u), merchantId: u.merchant_id, action: 'logout' });
+  }
+
+  async updateProfile(user, { name }) {
+    const clean = this.#cleanName(name);
+    if (clean !== user.name) {
+      await this.pool.query(`UPDATE ${this.t.users} SET name = ? WHERE id = ?`, [clean, user.id]);
+      await this.audit?.record({
+        actor: userActor(user), merchantId: user.merchant_id, action: 'user.profile_update', target: user.email,
+        changes: { name: [user.name, clean] },
+      });
+    }
+    return this.publicUser(await this.getById(user.id));
+  }
+
+  /** Own sign-in email: needs the current password and, when 2FA is on, a fresh code. Other sessions end. */
+  async changeEmail(user, { email, password, code }, keepToken) {
+    const next = this.#cleanEmail(email);
+    if (!(await verifyPassword(password ?? '', user.password_hash))) throw new AuthError(400, 'wrong_password', 'รหัสผ่านไม่ถูกต้อง');
+    if (next === user.email) throw new AuthError(400, 'same_email', 'เป็นอีเมลที่ใช้อยู่แล้ว');
+    if (user.totp_enabled) {
+      const fresh = await this.getById(user.id);
+      const step = verifyTotp(this.vault.decrypt(fresh.totp_secret_enc), code, { lastStep: fresh.totp_last_step });
+      if (step == null) throw new AuthError(400, 'invalid_code', 'รหัส 2FA ไม่ถูกต้อง');
+      const used = await this.pool.query(
+        `UPDATE ${this.t.users} SET totp_last_step = ? WHERE id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)`,
+        [step, user.id, step],
+      );
+      if (used.affectedRows !== 1) throw new AuthError(400, 'invalid_code', 'รหัสนี้ถูกใช้ไปแล้ว รอรหัสถัดไป');
+    }
+    try {
+      await this.pool.query(`UPDATE ${this.t.users} SET email = ? WHERE id = ?`, [next, user.id]);
+    } catch (err) {
+      if (err.errno === 1062) throw new AuthError(409, 'email_taken', 'อีเมลนี้มีผู้ใช้แล้ว');
+      throw err;
+    }
+    await this.pool.query(`DELETE FROM ${this.t.sessions} WHERE user_id = ? AND id <> ?`, [user.id, sha256hex(String(keepToken ?? ''))]);
+    await this.audit?.record({
+      actor: userActor({ ...user, email: next }), merchantId: user.merchant_id, action: 'user.email_change', target: next,
+      changes: { email: [user.email, next] },
+    });
+    return this.publicUser(await this.getById(user.id));
   }
 
   async changePassword(user, current, next, keepToken, ip = null) {
@@ -346,17 +543,21 @@ export class UserService {
     const step = verifyTotp(this.vault.decrypt(fresh.totp_secret_enc), code);
     if (step == null) throw new AuthError(400, 'invalid_code', 'รหัสไม่ถูกต้อง ตรวจเวลาในมือถือแล้วลองใหม่');
     await this.pool.query(`UPDATE ${this.t.users} SET totp_enabled = 1, totp_last_step = ? WHERE id = ?`, [step, user.id]);
-    await this.audit?.record({ actor: userActor(user), merchantId: user.merchant_id, action: 'user.2fa_enabled', ip });
+    await this.audit?.record({
+      actor: userActor(user), merchantId: user.merchant_id, action: 'user.2fa_enabled', ip, changes: { totp_enabled: [false, true] },
+    });
   }
 
   async totpDisable(user, password, code, ip = null) {
-    if (user.is_superadmin) throw new AuthError(403, 'required', 'superadmin ต้องเปิด 2FA ตลอดเวลา');
+    if (user.is_superadmin || isPlatformUser(user)) throw new AuthError(403, 'required', 'ผู้ดูแลแพลตฟอร์มต้องเปิด 2FA ตลอดเวลา');
     if (!(await verifyPassword(password ?? '', user.password_hash))) throw new AuthError(400, 'wrong_password', 'รหัสผ่านไม่ถูกต้อง');
     if (verifyTotp(this.vault.decrypt(user.totp_secret_enc), code, { lastStep: user.totp_last_step }) == null) {
       throw new AuthError(400, 'invalid_code', 'รหัส 2FA ไม่ถูกต้อง');
     }
     await this.pool.query(`UPDATE ${this.t.users} SET totp_enabled = 0, totp_secret_enc = NULL, totp_last_step = NULL WHERE id = ?`, [user.id]);
-    await this.audit?.record({ actor: userActor(user), merchantId: user.merchant_id, action: 'user.2fa_disabled', ip });
+    await this.audit?.record({
+      actor: userActor(user), merchantId: user.merchant_id, action: 'user.2fa_disabled', ip, changes: { totp_enabled: [true, false] },
+    });
   }
 
   async cleanupSessions() {

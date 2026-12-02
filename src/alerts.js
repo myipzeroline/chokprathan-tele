@@ -20,11 +20,14 @@ const REASONS = {
 export class TelegramAlerts {
   #queues = new Map();
   #paid = new Map();
+  #throttled = new Map();
 
-  constructor({ api, platformChatId = null, logger, batchMs = 5000 }) {
+  constructor({ api, platformChatId = null, logger, batchMs = 5000, throttleMs = 300_000, now = () => Date.now() }) {
     this.api = api;
     this.platformChatId = platformChatId || null;
     this.batchMs = batchMs;
+    this.throttleMs = throttleMs;
+    this.now = now;
     this.log = logger.child({ mod: 'alerts' });
   }
 
@@ -47,6 +50,26 @@ export class TelegramAlerts {
       this.log.warn({ err: err.message, chatId }, 'alert not sent');
     }
     return undefined;
+  }
+
+  /** A plain notice to the platform chat (log checkpoints, log write failures). */
+  system(text) {
+    if (this.platformChatId) this.send(this.platformChatId, text);
+  }
+
+  /**
+   * A notice that can repeat in bursts (a database outage fails every log write): at most one per kind every
+   * few minutes; the next one says how many were held back.
+   */
+  systemThrottled(kind, text) {
+    const at = this.now();
+    const last = this.#throttled.get(kind);
+    if (last && at - last.at < this.throttleMs) {
+      last.held++;
+      return;
+    }
+    this.#throttled.set(kind, { at, held: 0 });
+    this.system(last?.held ? `${text} (และอีก ${last.held} ครั้งก่อนหน้านี้)` : text);
   }
 
   paid(chatId, intent, tx) {

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
-import { validateTemplate } from './khqr.js';
+import { validateTemplate, decodeKhqr } from './khqr.js';
 import { randomToken, sha256hex } from './security.js';
-import { userActor } from './audit.js';
+import { userActor, diffChanges } from './audit.js';
 import { dbTimeToIso, toDbTime } from './time.js';
 
 export class MerchantError extends Error {
@@ -13,10 +13,21 @@ export class MerchantError extends Error {
   }
 }
 
-const CODE_RE = /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/;
+/** Shop codes: 'M' + 7 characters without look-alikes (0/O, 1/I/L, U): random, so they reveal nothing. */
+export const MERCHANT_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+export function newMerchantCode(randomInt = crypto.randomInt) {
+  let code = 'M';
+  for (let i = 0; i < 7; i++) code += MERCHANT_CODE_ALPHABET[randomInt(MERCHANT_CODE_ALPHABET.length)];
+  return code;
+}
+
 const PAIRING_TTL_MIN = 30;
 const bad = (msg) => new MerchantError(400, 'invalid_request', msg);
 const notFound = () => new MerchantError(404, 'not_found', 'ไม่พบข้อมูล');
+/** Where the money goes: the merchant-account field of a KHQR (tag 30, or 29 for individuals) with all sub-tags. */
+const destinationOf = (khqr) => decodeKhqr(khqr).fields.filter((f) => f.tag === '29' || f.tag === '30').map((f) => `${f.tag}:${f.value}`).join('|');
+const cityOf = (khqr) => decodeKhqr(khqr).merchantCity ?? null;
+
 export const normalizePairingCode = (code) => String(code ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 
 function pairingCode() {
@@ -32,7 +43,8 @@ export class MerchantService {
   #chatCache = new Map();
   #cacheAt = 0;
 
-  constructor({ pool, tables, vault, tzOffsetMinutes, logger, audit, users }) {
+  constructor({ pool, tables, vault, tzOffsetMinutes, logger, audit, users, newCode = newMerchantCode }) {
+    this.newCode = newCode;
     this.pool = pool;
     this.t = tables;
     this.vault = vault;
@@ -76,23 +88,24 @@ export class MerchantService {
     return this.publicMerchant(m);
   }
 
-  async create({ name, code, owner }, actor, ip = null) {
+  async create({ name, owner }, actor, ip = null) {
     const cleanName = String(name ?? '').trim();
     if (!cleanName || cleanName.length > 150) throw bad('ชื่อร้านต้องยาว 1-150 ตัวอักษร');
-    const cleanCode = String(code ?? '').trim().toLowerCase();
-    if (!CODE_RE.test(cleanCode)) throw bad('รหัสร้านใช้ a-z 0-9 และ - ยาว 3-40 ตัว');
     if (!owner?.email || !owner?.name) throw bad('ต้องระบุอีเมลและชื่อเจ้าของร้าน');
     let res;
-    try {
-      res = await this.pool.query(`INSERT INTO ${this.t.merchants} (code, name) VALUES (?, ?)`, [cleanCode, cleanName]);
-    } catch (err) {
-      if (err.errno === 1062) throw new MerchantError(409, 'code_taken', 'รหัสร้านนี้ถูกใช้แล้ว');
-      throw err;
+    let cleanCode;
+    for (let attempt = 1; !res; attempt++) {
+      cleanCode = this.newCode();
+      try {
+        res = await this.pool.query(`INSERT INTO ${this.t.merchants} (code, name) VALUES (?, ?)`, [cleanCode, cleanName]);
+      } catch (err) {
+        if (err.errno !== 1062 || attempt >= 5) throw err; // a taken code: draw another
+      }
     }
     const merchantId = Number(res.insertId);
     let ownerResult;
     try {
-      ownerResult = await this.users.createUser({ merchantId, email: owner.email, name: owner.name, role: 'owner' }, actor, ip);
+      ownerResult = await this.users.createUser({ merchantId, email: owner.email, name: owner.name, role: 'owner' }, actor, ip, { trusted: true });
     } catch (err) {
       await this.pool.query(`DELETE FROM ${this.t.merchants} WHERE id = ?`, [merchantId]);
       throw err;
@@ -101,9 +114,22 @@ export class MerchantService {
     return { merchant: await this.get(merchantId), owner: ownerResult };
   }
 
+  /**
+   * The first owner of a shop that has nobody yet (whoever may add shops may add their owners). A shop with
+   * people gets more owners from its team page: an owner whose temporary password the staff member sees would
+   * be their way into that shop.
+   */
+  async addOwner(id, { email, name }, actor, ip = null) {
+    if (!(await this.getRow(id))) throw notFound();
+    const [{ n }] = await this.pool.query(`SELECT COUNT(*) AS n FROM ${this.t.users} WHERE merchant_id = ?`, [id]);
+    if (Number(n) > 0) throw new MerchantError(409, 'has_users', 'ร้านนี้มีผู้ใช้แล้ว เพิ่มเจ้าของร้านได้จากหน้าพนักงานของร้าน');
+    return this.users.createUser({ merchantId: id, email, name, role: 'owner' }, actor, ip, { trusted: true });
+  }
+
   async update(id, { name, status }, actor, ip = null) {
     const m = await this.getRow(id);
     if (!m) throw notFound();
+    const before = { name: m.name, status: m.status };
     const sets = [];
     const params = [];
     if (name !== undefined) {
@@ -119,8 +145,10 @@ export class MerchantService {
     }
     if (sets.length) await this.pool.query(`UPDATE ${this.t.merchants} SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
     this.invalidate();
-    await this.audit?.record({ actor: userActor(actor), merchantId: id, action: 'merchant.update', ip, details: { name, status } });
-    return this.get(id);
+    const after = await this.get(id);
+    const changes = diffChanges(before, after, ['name', 'status']);
+    if (changes) await this.audit?.record({ actor: userActor(actor), merchantId: id, action: 'merchant.update', target: after.code, ip, changes });
+    return after;
   }
 
   // ---------- webhook ----------
@@ -137,8 +165,12 @@ export class MerchantService {
         throw bad('webhook URL ต้องเป็น https://');
       }
     }
+    const before = (await this.getRow(merchantId))?.webhook_url ?? null;
     await this.pool.query(`UPDATE ${this.t.merchants} SET webhook_url = ? WHERE id = ?`, [clean, merchantId]);
-    await this.audit?.record({ actor: userActor(actor), merchantId, action: 'webhook.update', target: clean, ip });
+    await this.audit?.record({
+      actor: userActor(actor), merchantId, action: 'webhook.update', target: clean, ip,
+      changes: diffChanges({ webhook_url: before }, { webhook_url: clean }, ['webhook_url']),
+    });
     return this.get(merchantId);
   }
 
@@ -212,8 +244,23 @@ export class MerchantService {
     return this.publicAccount(await this.accountRow(res.insertId, merchantId));
   }
 
-  async updateAccount(id, merchantId, { label, status, tg_alerts: tgAlerts }, actor, ip = null) {
+  async updateAccount(id, merchantId, { label, status, tg_alerts: tgAlerts, khqr }, actor, ip = null) {
     const a = await this.accountRow(id, merchantId);
+    let qr = null;
+    if (khqr !== undefined) {
+      let info;
+      try {
+        info = validateTemplate(String(khqr ?? '').trim());
+      } catch (err) {
+        throw bad(`QR ใช้ไม่ได้: ${err.message}`);
+      }
+      const identity = info.merchantId ?? info.accountId;
+      // same ABA account = the same destination (Bakong account, merchant id, bank); only name/city may differ
+      if (identity !== a.khqr_identity || destinationOf(khqr) !== destinationOf(a.khqr_template)) {
+        throw new MerchantError(409, 'different_account', 'QR นี้เป็นบัญชี ABA อื่น ให้เพิ่มเป็นบัญชีใหม่แล้วปิดบัญชีเดิม');
+      }
+      qr = { template: String(khqr).trim(), name: info.merchantName, identity };
+    }
     const sets = [];
     const params = [];
     if (label !== undefined) {
@@ -232,10 +279,35 @@ export class MerchantService {
       sets.push('tg_alerts = ?');
       params.push(tgAlerts ? 1 : 0);
     }
+    if (qr && qr.template !== a.khqr_template) {
+      // one statement, before anything else is written: a payment request made after a separate check would
+      // still get the old QR (requests also insert only while the QR they were built from is current)
+      const res = await this.pool.query(
+        `UPDATE ${this.t.accounts} SET khqr_template = ?, khqr_name = ?
+          WHERE id = ? AND NOT EXISTS (SELECT 1 FROM ${this.t.intents} WHERE account_id = ? AND pending_slot = 1)`,
+        [qr.template, qr.name, id, id],
+      );
+      if (!res.affectedRows) throw new MerchantError(409, 'pending_payments', 'มีคำขอชำระเงินที่ยังจ่ายได้อยู่ รอให้หมดอายุก่อน');
+      await this.audit?.record({
+        actor: userActor(actor), merchantId, action: 'account.replace_qr', target: String(id), ip,
+        changes: diffChanges(
+          { khqr_name: a.khqr_name, khqr_city: cityOf(a.khqr_template) },
+          { khqr_name: qr.name, khqr_city: cityOf(qr.template) },
+          ['khqr_name', 'khqr_city'],
+        ),
+        details: { identity: qr.identity, destination: destinationOf(qr.template) },
+      });
+    }
     if (sets.length) await this.pool.query(`UPDATE ${this.t.accounts} SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
     this.invalidate();
-    await this.audit?.record({ actor: userActor(actor), merchantId, action: 'account.update', target: String(id), ip, details: { label, status, tg_alerts: tgAlerts } });
-    return this.publicAccount(await this.accountRow(id, merchantId));
+    const fresh = await this.accountRow(id, merchantId);
+    const changes = diffChanges(
+      { label: a.label, status: a.status, tg_alerts: Boolean(a.tg_alerts) },
+      { label: fresh.label, status: fresh.status, tg_alerts: Boolean(fresh.tg_alerts) },
+      ['label', 'status', 'tg_alerts'],
+    );
+    if (changes) await this.audit?.record({ actor: userActor(actor), merchantId, action: 'account.update', target: String(id), ip, changes });
+    return this.publicAccount(fresh);
   }
 
   /** Account used for a new payment request: the given one, or the merchant's only active account. */
@@ -304,19 +376,25 @@ export class MerchantService {
       [a.merchant_id, a.id, Number(chatId)],
     );
     this.invalidate();
-    await this.audit?.record({ merchantId: a.merchant_id, action: 'account.telegram_linked', target: String(chatId), details: { account: a.id, via, earlier_payments: claimed.affectedRows } });
+    await this.audit?.record({
+      merchantId: a.merchant_id, action: 'account.telegram_linked', target: String(chatId),
+      changes: { tg_chat_id: [null, String(chatId)] }, details: { account: a.id, via, earlier_payments: claimed.affectedRows },
+    });
     return this.publicAccount(await this.accountRow(a.id, a.merchant_id));
   }
 
   async unlinkChat(accountId, merchantId, actor, ip = null) {
-    await this.accountRow(accountId, merchantId);
+    const a = await this.accountRow(accountId, merchantId);
     await this.pool.query(
       `UPDATE ${this.t.accounts} SET tg_chat_id = NULL, tg_chat_title = NULL, tg_invite_link = NULL, aba_connected_at = NULL,
               status = IF(status = 'disabled', 'disabled', 'setup') WHERE id = ?`,
       [accountId],
     );
     this.invalidate();
-    await this.audit?.record({ actor: userActor(actor), merchantId, action: 'account.telegram_unlinked', target: String(accountId), ip });
+    await this.audit?.record({
+      actor: userActor(actor), merchantId, action: 'account.telegram_unlinked', target: String(accountId), ip,
+      changes: { tg_chat_id: [a.tg_chat_id == null ? null : String(a.tg_chat_id), null] },
+    });
     return this.publicAccount(await this.accountRow(accountId, merchantId));
   }
 

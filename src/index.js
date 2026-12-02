@@ -17,6 +17,9 @@ import { UserService } from './users.js';
 import { MerchantService } from './merchants.js';
 import { ApiKeyService } from './apikeys.js';
 import { Reports } from './reports.js';
+import { RequestLog } from './request-log.js';
+import { TransactionAdmin } from './transactions.js';
+import { Maintenance } from './maintenance.js';
 
 const logger = pino({ level: config.logLevel });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -61,7 +64,13 @@ for (let attempt = 1; ; attempt++) {
 const botApi = config.tg.botToken ? new TelegramBotApi(config.tg.botToken) : null;
 const alerts = botApi ? new TelegramAlerts({ api: botApi, platformChatId: config.alerts.chatId, logger }) : null;
 
-const audit = new AuditLog({ pool, tables, logger, tzOffsetMinutes: tz });
+const audit = new AuditLog({
+  pool, tables, logger, tzOffsetMinutes: tz,
+  onFailure: ({ action }) => alerts?.systemThrottled('audit-failure', `⚠️ เขียน log ไม่สำเร็จ: ${action}`),
+});
+const requestLog = new RequestLog({ pool, tables, logger, tzOffsetMinutes: tz });
+requestLog.start();
+const txAdmin = new TransactionAdmin({ pool, tables, tzOffsetMinutes: tz, logger });
 const users = new UserService({ pool, tables, vault, settings: config.security, tzOffsetMinutes: tz, logger, audit, issuer: 'ABA Payments' });
 const merchants = new MerchantService({ pool, tables, vault, tzOffsetMinutes: tz, logger, audit, users });
 const apiKeys = new ApiKeyService({ pool, tables, vault, settings: config.security, tzOffsetMinutes: tz, logger, audit });
@@ -102,7 +111,7 @@ const intents = new PaymentIntents({
   },
 });
 webhook = new WebhookDispatcher({
-  pool, tables, intents, merchants, logger, allowPrivate: config.webhook.allowPrivate,
+  pool, tables, intents, merchants, logger, allowPrivate: config.webhook.allowPrivate, requestLog,
   onGiveUp: (intent, err) => {
     if (alerts) merchantName(intent.merchant_id).then((name) => alerts.webhookFailed(intent, err, name));
   },
@@ -113,7 +122,7 @@ let collector = null;
 if (config.tg.botToken) {
   const problem = telegramBotConfigProblem(config.tg);
   if (problem) logger.warn(`Telegram bot disabled: ${problem}`);
-  else collector = new TelegramBotCollector({ config, pipeline, merchants, logger, api: botApi });
+  else collector = new TelegramBotCollector({ config, pipeline, merchants, logger, api: botApi, audit });
 } else {
   logger.warn('TG_BOT_TOKEN not set: no ABA notifications will be read');
 }
@@ -129,11 +138,12 @@ else groupCreator = new TelegramGroupCreator({ config, logger });
 const app = buildApi({
   config, logger,
   pingDb: () => pool.query('SELECT 1'),
-  users, merchants, apiKeys, intents, reports, audit, webhook, intentBell, groupCreator, telegramStatus, botInfo,
+  users, merchants, apiKeys, intents, reports, audit, webhook, intentBell, groupCreator, telegramStatus, botInfo, requestLog, txAdmin,
 });
 await app.listen({ host: config.http.host, port: config.http.port });
 intents.start();
 webhook.start();
+await audit.record({ action: 'system.start', details: { pid: process.pid, node: process.version } });
 
 const superadmin = await users.superadmin().catch(() => null);
 if (!superadmin) logger.warn('no superadmin yet: create one on the server with  npm run superadmin -- --email you@example.com');
@@ -150,10 +160,16 @@ async function startCollector(attempt = 1) {
 }
 if (collector) startCollector();
 
-// housekeeping: expired sessions, used API signatures, old idempotency records
+// housekeeping: expired sessions, used API signatures, old idempotency records; once a day: request-log
+// retention, change-log chain check and a checkpoint (chain end) posted to the platform Telegram chat
+const maintenance = new Maintenance({
+  audit, requestLog, alerts, requestLogDays: config.logs.requestLogDays, tzOffsetMinutes: tz, logger,
+});
+maintenance.tick();
 const cleanup = setInterval(() => {
   users.cleanupSessions().catch((err) => logger.warn({ err: err.message }, 'session cleanup failed'));
   apiKeys.cleanup().catch((err) => logger.warn({ err: err.message }, 'api cleanup failed'));
+  maintenance.tick();
 }, 10 * 60_000);
 
 let stopping = false;
@@ -162,6 +178,7 @@ async function shutdown(signal) {
   stopping = true;
   logger.info({ signal }, 'shutting down');
   clearInterval(cleanup);
+  await audit.record({ action: 'system.stop', details: { signal } });
   doorbell.close(); // answer pending long-polls right away
   intentBell.close();
   intents.stop();
@@ -171,6 +188,7 @@ async function shutdown(signal) {
   await groupCreator?.stop();
   await app.close();
   await pipeline.close(10_000); // flush anything still queued
+  await requestLog.stop(); // last request-log rows
   await pool.end().catch(() => {});
   process.exit(0);
 }

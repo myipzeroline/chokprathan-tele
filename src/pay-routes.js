@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import { renderPayPage, renderMessagePage } from './paypage.js';
 import { waitFor } from './longpoll.js';
+import { annotateRequest } from './request-context.js';
 
 /**
  * Public payment page for customers. No login: the random public id (128 bits) in the link is the
@@ -23,6 +24,7 @@ export function registerPayRoutes(app, { intents, intentBell }) {
     const nonce = crypto.randomBytes(16).toString('base64');
     secure(reply, nonce).type('text/html; charset=utf-8');
     const row = await intents.getRowByPublicId(req.params.public_id);
+    if (row) annotateRequest({ merchantId: row.merchant_id });
     if (!row) return reply.code(404).send(renderMessagePage('Payment request not found', nonce));
     return reply.send(renderPayPage({ state: intents.toPublic(row), publicId: req.params.public_id, nonce }));
   });
@@ -32,6 +34,7 @@ export function registerPayRoutes(app, { intents, intentBell }) {
   }, async (req, reply) => {
     secure(reply);
     const row = await intents.getRowByPublicId(req.params.public_id);
+    if (row) annotateRequest({ merchantId: row.merchant_id });
     if (!row) return reply.code(404).send({ ok: false, error: 'not_found' });
     const view = intents.toPublic(row);
     if (view.status !== 'pending') return reply.code(410).send({ ok: false, error: 'gone', message: `payment request is ${view.status}` });
@@ -50,6 +53,7 @@ export function registerPayRoutes(app, { intents, intentBell }) {
     const view = await waitFor({
       fetch: async () => {
         const row = await intents.getRowByPublicId(req.params.public_id);
+        if (row) annotateRequest({ merchantId: row.merchant_id });
         return row ? intents.toPublic(row) : null;
       },
       isDone: (v) => !v || v.status !== 'pending',

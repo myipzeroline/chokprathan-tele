@@ -129,25 +129,35 @@ export class PaymentIntents {
       }
     }
 
+    let template = account.khqr_template;
     for (const payAmount of candidateAmounts(p.amount, p.currency, this.s)) {
-      const created = Date.now();
-      const expires = created + p.ttlSec * 1000;
-      const { qr, md5 } = buildDynamicKhqr(account.khqr_template, { amount: payAmount, currency: p.currency, createdAt: created, expiresAt: expires });
-      try {
-        await retrying(() => this.pool.query(
-          `INSERT INTO ${this.t.intents}
-             (merchant_id, account_id, public_id, order_ref, customer_ref, currency, amount, pay_amount, status, pending_slot,
-              qr_string, qr_md5, return_url, metadata, created_via, created_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?)`,
-          [merchantId, account.id, newPublicId(), p.orderRef, p.customerRef, p.currency, p.amount, payAmount, qr, md5,
-            p.returnUrl, p.metadata, createdVia, this.#db(created), this.#db(expires)],
-        ));
-      } catch (err) {
-        if (err.errno !== ER_DUP_ENTRY) throw err;
-        if (/uq_merchant_order/.test(err.message)) return this.#createExisting(await this.#rowByOrder(merchantId, p.orderRef), p, account);
-        if (/uq_account_pending_amount/.test(err.message)) continue; // amount taken by another pending order of this account
-        throw err;
+      let inserted = false;
+      for (let attempt = 1; !inserted; attempt++) {
+        const created = Date.now();
+        const expires = created + p.ttlSec * 1000;
+        const { qr, md5 } = buildDynamicKhqr(template, { amount: payAmount, currency: p.currency, createdAt: created, expiresAt: expires });
+        let res;
+        try {
+          // INSERT … SELECT: only while the account still has the QR this request was built from
+          res = await retrying(() => this.pool.query(
+            `INSERT INTO ${this.t.intents}
+               (merchant_id, account_id, public_id, order_ref, customer_ref, currency, amount, pay_amount, status, pending_slot,
+                qr_string, qr_md5, return_url, metadata, created_via, created_at, expires_at)
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?
+               FROM ${this.t.accounts} WHERE id = ? AND khqr_template = ?`,
+            [merchantId, account.id, newPublicId(), p.orderRef, p.customerRef, p.currency, p.amount, payAmount, qr, md5,
+              p.returnUrl, p.metadata, createdVia, this.#db(created), this.#db(expires), account.id, template],
+          ));
+        } catch (err) {
+          if (err.errno !== ER_DUP_ENTRY) throw err;
+          if (/uq_merchant_order/.test(err.message)) return this.#createExisting(await this.#rowByOrder(merchantId, p.orderRef), p, account);
+          if (/uq_account_pending_amount/.test(err.message)) break; // amount taken by another pending order of this account
+          throw err;
+        }
+        inserted = res.affectedRows === 1;
+        if (!inserted) template = await this.#currentTemplate(account.id, attempt); // the QR was replaced meanwhile
       }
+      if (!inserted) continue;
       const intent = this.toDto(await this.#rowByOrder(merchantId, p.orderRef));
       this.log.info({ merchantId, account: account.id, order: p.orderRef, amount: p.amount, payAmount, currency: p.currency }, 'payment request created');
       return { created: true, intent };
@@ -179,39 +189,52 @@ export class PaymentIntents {
     return a ?? null;
   }
 
+  /** The account's QR right now, after a payment request found it replaced (gives up after 3 tries). */
+  async #currentTemplate(accountId, attempt) {
+    const acc = attempt < 3 ? await this.#account(accountId) : null;
+    if (!acc?.khqr_template) throw new IntentError(409, 'account_changed', 'the account QR changed meanwhile; try again');
+    return acc.khqr_template;
+  }
+
   async #renew(row, p, countRenewal, account = null, { keepAmount = false } = {}) {
-    const acc = account ?? (await this.#account(row.account_id));
+    let acc = account ?? (await this.#account(row.account_id));
     if (!acc || acc.status !== 'active') throw new IntentError(409, 'account_not_ready', 'this ABA account cannot take payments right now');
     // keepAmount: the row has reserved its amount since it was created -> same amount and same start of the
     // matching window, only a new QR and expiry (so an old QR paid late still pays this same order)
     const others = candidateAmounts(p.amount, p.currency, this.s);
     const candidates = keepAmount ? [row.pay_amount, ...others.filter((a) => a !== row.pay_amount)] : others;
     for (const payAmount of candidates) {
-      const created = Date.now();
-      const expires = created + p.ttlSec * 1000;
-      const kept = keepAmount && payAmount === row.pay_amount;
-      const { qr, md5 } = buildDynamicKhqr(acc.khqr_template, { amount: payAmount, currency: p.currency, createdAt: created, expiresAt: expires });
-      let res;
-      try {
-        res = await retrying(() => this.pool.query(
-          `UPDATE ${this.t.intents}
-              SET account_id = ?, currency = ?, amount = ?, pay_amount = ?, status = 'pending', pending_slot = 1,
-                  qr_string = ?, qr_md5 = ?, created_at = ?, expires_at = ?, renewals = renewals + ?,
-                  customer_ref = COALESCE(?, customer_ref), return_url = COALESCE(?, return_url), metadata = COALESCE(?, metadata)
-            WHERE id = ? AND status <> 'paid'`,
-          [acc.id, p.currency, p.amount, payAmount, qr, md5, kept ? row.created_at : this.#db(created), this.#db(expires),
-            countRenewal ? 1 : 0, p.customerRef ?? null, p.returnUrl ?? null, p.metadata ?? null, row.id],
-        ));
-      } catch (err) {
-        if (err.errno === ER_DUP_ENTRY && /uq_account_pending_amount/.test(err.message)) continue;
-        throw err;
+      for (let attempt = 1; ; attempt++) {
+        const created = Date.now();
+        const expires = created + p.ttlSec * 1000;
+        const kept = keepAmount && payAmount === row.pay_amount;
+        const { qr, md5 } = buildDynamicKhqr(acc.khqr_template, { amount: payAmount, currency: p.currency, createdAt: created, expiresAt: expires });
+        let res;
+        try {
+          // only while the account still has the QR this one was built from
+          res = await retrying(() => this.pool.query(
+            `UPDATE ${this.t.intents}
+                SET account_id = ?, currency = ?, amount = ?, pay_amount = ?, status = 'pending', pending_slot = 1,
+                    qr_string = ?, qr_md5 = ?, created_at = ?, expires_at = ?, renewals = renewals + ?,
+                    customer_ref = COALESCE(?, customer_ref), return_url = COALESCE(?, return_url), metadata = COALESCE(?, metadata)
+              WHERE id = ? AND status <> 'paid'
+                AND EXISTS (SELECT 1 FROM ${this.t.accounts} a WHERE a.id = ? AND a.khqr_template = ?)`,
+            [acc.id, p.currency, p.amount, payAmount, qr, md5, kept ? row.created_at : this.#db(created), this.#db(expires),
+              countRenewal ? 1 : 0, p.customerRef ?? null, p.returnUrl ?? null, p.metadata ?? null, row.id, acc.id, acc.khqr_template],
+          ));
+        } catch (err) {
+          if (err.errno === ER_DUP_ENTRY && /uq_account_pending_amount/.test(err.message)) break; // next amount
+          throw err;
+        }
+        const fresh = await this.#row('id', row.id);
+        if (res.affectedRows === 1) {
+          this.#notify(row);
+          this.log.info({ merchantId: row.merchant_id, order: row.order_ref, payAmount, kept }, 'payment request renewed');
+          return this.toDto(fresh);
+        }
+        if (fresh.status === 'paid') return this.toDto(fresh); // paid meanwhile: return that state
+        acc = { ...acc, khqr_template: await this.#currentTemplate(acc.id, attempt) }; // the QR was replaced meanwhile
       }
-      const dto = this.toDto(await this.#row('id', row.id));
-      if (res.affectedRows === 1) {
-        this.#notify(row);
-        this.log.info({ merchantId: row.merchant_id, order: row.order_ref, payAmount, kept }, 'payment request renewed');
-      }
-      return dto; // affectedRows 0 = it was paid meanwhile; return that state
     }
     throw new IntentError(503, 'no_free_amount', `all unique amounts near ${p.amount} ${p.currency} are in use; try again shortly`);
   }
@@ -357,8 +380,9 @@ export class PaymentIntents {
     if (!row) throw new IntentError(404, 'not_found', 'payment request not found');
     if (row.status === 'paid') throw new IntentError(409, 'already_paid', 'this order is already paid', this.toDto(row));
     const [tx] = await this.pool.query(
-      `SELECT trx_id, amount, currency, account_id, claimed_at, claimed_ref FROM ${this.t.tx} WHERE trx_id = ?`, [trxId]);
-    if (!tx) throw new IntentError(404, 'transaction_not_found', 'no transaction with this trx_id');
+      `SELECT trx_id, merchant_id, amount, currency, account_id, claimed_at, claimed_ref FROM ${this.t.tx} WHERE trx_id = ?`, [trxId]);
+    // another shop's payment answers like an unknown one: shops cannot probe what others received
+    if (!tx || tx.merchant_id !== merchantId) throw new IntentError(404, 'transaction_not_found', 'no transaction with this trx_id');
     if (tx.account_id !== row.account_id) {
       throw new IntentError(409, 'wrong_account', 'this payment went to a different ABA account than the order');
     }
@@ -371,6 +395,45 @@ export class PaymentIntents {
     const linked = await this.#link(row.id, trxId, 'manual', ['pending', 'expired', 'cancelled'], true);
     if (!linked) throw new IntentError(409, 'conflict', 'could not link (changed meanwhile), try again');
     return linked.intent;
+  }
+
+  /**
+   * Undo a link (wrong order): the payment becomes unlinked again and can be linked elsewhere; the order is
+   * cancelled (the shop may create a new request with the same order_ref) and its website gets payment.unlinked.
+   */
+  async unlink(merchantId, trxId) {
+    const { intentId, before } = await retrying(() => this.#unlinkTx(merchantId, trxId));
+    const row = await this.#row('id', intentId);
+    this.#notify(row);
+    this.log.info({ merchantId, order: row.order_ref, trxId }, 'payment unlinked from order');
+    return { intent: this.toDto(row), before };
+  }
+
+  async #unlinkTx(merchantId, trxId) {
+    const conn = await this.pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [tx] = await conn.query(`SELECT id, merchant_id, intent_id FROM ${this.t.tx} WHERE trx_id = ? FOR UPDATE`, [trxId]);
+      if (!tx || tx.merchant_id !== merchantId) throw new IntentError(404, 'transaction_not_found', 'no transaction with this trx_id');
+      if (tx.intent_id == null) throw new IntentError(409, 'not_linked', 'this payment is not linked to an order');
+      const [row] = await conn.query(`SELECT id, status, trx_id, matched_by FROM ${this.t.intents} WHERE id = ? FOR UPDATE`, [tx.intent_id]);
+      await conn.query(`UPDATE ${this.t.tx} SET intent_id = NULL, claimed_ref = NULL, claimed_at = NULL WHERE id = ?`, [tx.id]);
+      await conn.query(
+        `UPDATE ${this.t.intents}
+            SET status = 'cancelled', trx_id = NULL, matched_by = NULL, paid_at = NULL, pending_slot = NULL,
+                webhook_event = 'payment.unlinked', webhook_seq = webhook_seq + 1, webhook_status = 'pending', webhook_attempts = 0,
+                webhook_next_at = NOW(3), webhook_error = NULL
+          WHERE id = ?`,
+        [row.id],
+      );
+      await conn.commit();
+      return { intentId: row.id, before: { status: row.status, trx_id: row.trx_id, matched_by: row.matched_by } };
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   async #link(intentId, trxId, by, allowed, ignoreFlag = false) {
@@ -412,7 +475,8 @@ export class PaymentIntents {
       await conn.query(
         `UPDATE ${this.t.intents}
             SET status = 'paid', pending_slot = NULL, paid_at = NOW(3), trx_id = ?, matched_by = ?,
-                webhook_status = 'pending', webhook_attempts = 0, webhook_next_at = NOW(3), webhook_error = NULL
+                webhook_event = 'payment.paid', webhook_seq = webhook_seq + 1, webhook_status = 'pending', webhook_attempts = 0,
+                webhook_next_at = NOW(3), webhook_error = NULL
           WHERE id = ?`,
         [trxId, by, intentId],
       );

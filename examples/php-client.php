@@ -11,6 +11,7 @@
 //   $event = AbaPayClient::verifyWebhook($webhookSecret, file_get_contents('php://input'),
 //       $_SERVER['HTTP_X_WEBHOOK_TIMESTAMP'] ?? '', $_SERVER['HTTP_X_WEBHOOK_SIGNATURE'] ?? '');
 //   if ($event['type'] === 'payment.paid') { /* mark order $event['data']['order_ref'] paid, once */ }
+//   if ($event['type'] === 'payment.unlinked') { /* staff undid a wrong link: order is unpaid again (status 'cancelled') */ }
 //   http_response_code(200);
 //
 // Keep the secret on the server only.

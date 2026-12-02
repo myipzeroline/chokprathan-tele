@@ -79,6 +79,10 @@ export const config = {
     // only for local testing: let webhooks reach localhost / private network addresses
     allowPrivate: bool('WEBHOOK_ALLOW_PRIVATE', false),
   },
+  logs: {
+    // HTTP request log retention; the change log (pf_audit) is kept forever
+    requestLogDays: int('REQUEST_LOG_DAYS', 180),
+  },
   alerts: {
     // platform staff chat: payments that need review, unreadable ABA messages, webhook failures
     chatId: str('TG_ALERT_CHAT_ID'),
@@ -116,5 +120,7 @@ export function tableNames(prefix = config.db.tablePrefix) {
     idempotency: `${prefix}pf_idempotency`,
     apiNonces: `${prefix}pf_api_nonces`,
     audit: `${prefix}pf_audit`,
+    auditHead: `${prefix}pf_audit_head`,
+    requestLog: `${prefix}pf_request_log`,
   };
 }

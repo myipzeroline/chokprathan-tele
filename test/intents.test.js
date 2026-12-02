@@ -133,7 +133,9 @@ test('wrong amount is not linked but reported; staff can link it by hand with fo
   // payments of another ABA account can never be linked, not even by hand
   const foreign = await P.notify(B.acct.chatId, { amount: '2.22' });
   await create(A, { order_ref: 'foreign', amount: '2.23' });
-  await assert.rejects(P.intents.manualMatch(A.m.id, 'foreign', foreign.trx, { force: true }), (err) => err.code === 'wrong_account');
+  // another shop's payment answers exactly like an unknown Trx: no way to probe what other shops received
+  await assert.rejects(P.intents.manualMatch(A.m.id, 'foreign', foreign.trx, { force: true }),
+    (err) => err.statusCode === 404 && err.code === 'transaction_not_found');
 });
 
 test('late payment after expiry (+grace) is not linked and is reported', async (t) => {
@@ -287,4 +289,53 @@ test('webhook: each merchant gets its own signed events; failures are retried; n
   P.webhook.kick();
   await later(300);
   assert.equal(attempts('hooked').length, 2, 'a delivered event is not sent again');
+});
+
+// ---------- QR replaced while payment requests are being made ----------
+
+test('a payment request built from a QR that was just replaced gets the current QR', async (t) => {
+  if (!dbOk) return t.skip();
+  const root = await P.ensureSuperadmin();
+  const m = await P.merchant('Shop Q', 'shop-q');
+  const acct = await P.account(m.id, makeKhqr('125101107900077', 'OLD Q'));
+  const stale = await P.merchants.accountRow(acct.id, m.id);
+  await P.merchants.updateAccount(acct.id, m.id, { khqr: makeKhqr('125101107900077', 'NEW Q') }, root);
+  const { intent } = await P.intents.create({ merchantId: m.id, account: stale, input: { order_ref: 'q-1', amount: '1.00', currency: 'USD' } });
+  assert.match(intent.qr_string, /NEW Q/);
+  // the same when an old order gets a fresh QR
+  await P.pool.query(`UPDATE ${P.tables.intents} SET status = 'expired', pending_slot = NULL WHERE merchant_id = ? AND order_ref = 'q-1'`, [m.id]);
+  const stale2 = await P.merchants.accountRow(acct.id, m.id);
+  await P.merchants.updateAccount(acct.id, m.id, { khqr: makeKhqr('125101107900077', 'NEWER Q') }, root);
+  const again = await P.intents.create({ merchantId: m.id, account: stale2, input: { order_ref: 'q-1', amount: '1.00', currency: 'USD' } });
+  assert.equal(again.intent.status, 'pending');
+  assert.match(again.intent.qr_string, /NEWER Q/);
+});
+
+test('a payment request made during a QR replacement stops the replacement', async (t) => {
+  if (!dbOk) return t.skip();
+  const root = await P.ensureSuperadmin();
+  const m = await P.merchant('Shop R', 'shop-r');
+  const acct = await P.account(m.id, makeKhqr('125101107900088', 'OLD R'));
+  const row = await P.merchants.accountRow(acct.id, m.id);
+  const real = P.merchants.pool;
+  let injected = false;
+  P.merchants.pool = {
+    // a customer's payment request lands right before the new QR is written
+    query: async (sql, params) => {
+      if (!injected && /SET khqr_template/.test(sql)) {
+        injected = true;
+        await P.intents.create({ merchantId: m.id, account: row, input: { order_ref: 'r-1', amount: '1.00', currency: 'USD' } });
+      }
+      return real.query(sql, params);
+    },
+    getConnection: () => real.getConnection(),
+  };
+  try {
+    await assert.rejects(P.merchants.updateAccount(acct.id, m.id, { khqr: makeKhqr('125101107900088', 'NEW R') }, root),
+      (err) => err.code === 'pending_payments');
+  } finally {
+    P.merchants.pool = real;
+  }
+  assert.ok(injected);
+  assert.equal((await P.merchants.accountRow(acct.id, m.id)).khqr_name, 'OLD R', 'the QR stays as it was');
 });

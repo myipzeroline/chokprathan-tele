@@ -3,7 +3,7 @@ import { looksLikeAba } from './parser.js';
 
 const API_BASE = 'https://api.telegram.org';
 const LONG_POLL_SEC = 50;
-const ALLOWED_UPDATES = ['message', 'channel_post'];
+const ALLOWED_UPDATES = ['message', 'channel_post', 'my_chat_member'];
 
 /** Minimal Bot API client on top of the built-in fetch. Error messages never contain the token. */
 export class TelegramBotApi {
@@ -78,7 +78,8 @@ export class TelegramBotCollector {
   #touched = new Map();
   #pairAttempts = new Map();
 
-  constructor({ config, pipeline, merchants, logger, api }) {
+  constructor({ config, pipeline, merchants, logger, api, audit = null }) {
+    this.audit = audit;
     this.api = api ?? new TelegramBotApi(config.tg.botToken);
     this.pipeline = pipeline;
     this.merchants = merchants;
@@ -168,11 +169,36 @@ export class TelegramBotCollector {
         account.aba_connected_at ? 'บัญชีพร้อมรับเงินแล้ว' : 'ขั้นต่อไป: เปิดแอป ABA แล้วตั้งให้ส่งแจ้งเตือนรายการเข้าที่กลุ่มนี้',
       ].join('\n'));
     } catch (err) {
+      this.audit?.record({ action: 'telegram.pairing_failed', target: String(chatId), merchantId: null, details: { error: err.code ?? 'error' } });
       return this.#reply(chatId, `❌ ${err.message}`);
     }
   }
 
+  /** The bot itself was added to or removed from a group (Telegram's my_chat_member update). */
+  async #membership(m) {
+    if (!this.me || String(m.new_chat_member?.user?.id) !== String(this.me.id)) return undefined;
+    if (!['group', 'supergroup', 'channel'].includes(m.chat?.type)) return undefined; // private chats: anyone can block a bot
+    const inGroup = (s) => ['member', 'administrator', 'creator', 'restricted'].includes(s);
+    const now = m.new_chat_member.status;
+    const was = m.old_chat_member?.status;
+    let action = null;
+    if (!inGroup(was) && inGroup(now)) action = 'telegram.bot_added';
+    else if (inGroup(was) && (now === 'left' || now === 'kicked')) action = 'telegram.bot_removed';
+    if (!action) return undefined;
+    const chatId = String(m.chat.id);
+    const link = await this.merchants.resolveChat(chatId).catch(() => null);
+    if (action === 'telegram.bot_removed' && link) {
+      this.log.warn({ chatId, account: link.accountId }, 'bot was removed from a linked group: payments there are no longer read');
+    }
+    this.audit?.record({ // not awaited: logging must not hold up the ABA messages behind it
+      action, target: chatId, merchantId: link?.merchantId ?? null,
+      details: { title: m.chat.title ?? null, by: m.from?.id != null ? String(m.from.id) : null },
+    });
+    return undefined;
+  }
+
   async #handle(update) {
+    if (update.my_chat_member) return this.#membership(update.my_chat_member);
     const msg = update.message ?? update.channel_post;
     if (!msg?.chat) return undefined;
     const chatId = String(msg.chat.id);

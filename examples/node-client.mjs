@@ -102,6 +102,11 @@ export class AbaPayClient {
   /**
    * Webhook check (express: use express.raw({ type: 'application/json' }) so you get the exact bytes).
    * Returns the parsed event, or throws. Process each event id once (deliveries can repeat).
+   * Event types:
+   *   payment.paid      the order was paid: event.data.status 'paid', event.data.transaction = the ABA payment
+   *   payment.unlinked  shop staff undid a wrong link: the order is no longer paid (event.data.status 'cancelled');
+   *                     create a new payment request with the same order_ref if the customer still has to pay
+   *   ping              "send test event" button in the console
    */
   static verifyWebhook({ secret, rawBody, timestamp, signature, toleranceSec = 300 }) {
     const body = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody);
