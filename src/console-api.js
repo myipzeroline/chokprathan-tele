@@ -18,6 +18,12 @@ export class ConsoleError extends Error {
 }
 
 const day = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' };
+/** Long lists: 1-based page, page size (the console offers 25 / 50 / 100) and the search box. */
+const paging = {
+  page: { type: 'integer', minimum: 1, maximum: 100_000, default: 1 },
+  page_size: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+  q: { type: 'string', maxLength: 100 },
+};
 const reasonField = { type: 'string', minLength: 3, maxLength: 500 };
 const trxParam = { type: 'string', pattern: '^[0-9A-Za-z]{4,40}$' };
 const publicIdParam = { type: 'string', pattern: '^[A-Za-z0-9_-]{16,32}$' };
@@ -278,6 +284,15 @@ export function registerConsoleApi(app, deps) {
     ]));
   });
 
+  route('GET', '/global/dashboard', {
+    ...authed(needPlatform('platform.overview.view')),
+    schema: { querystring: { type: 'object', properties: { from: day, to: day } } },
+  }, async (req) => ({
+    ok: true,
+    // per-shop totals are the all-shops report
+    ...(await reports.dashboard({ merchantId: null, from: req.query.from, to: req.query.to, topShops: can(req.user, 'platform.reports.view') })),
+  }));
+
   route('GET', '/global/daily', {
     ...authed(needPlatform('platform.overview.view', 'platform.reports.view')),
     schema: { querystring: { type: 'object', properties: { from: day, to: day } } },
@@ -335,9 +350,13 @@ export function registerConsoleApi(app, deps) {
 
   route('GET', '/users', authed(needPlatform('platform.users.view')), async () => ({ ok: true, data: await users.listUsers(null) }));
 
-  route('GET', '/unrouted', authed(needPlatform('platform.unrouted.view')), async () => ({
-    ok: true, data: await reports.transactions({ unrouted: true, limit: 100 }),
-  }));
+  route('GET', '/unrouted', {
+    ...authed(needPlatform('platform.unrouted.view')),
+    schema: { querystring: { type: 'object', properties: paging } },
+  }, async (req) => {
+    const { rows, total } = await reports.transactionPage({ unrouted: true, q: req.query.q, page: req.query.page, pageSize: req.query.page_size });
+    return { ok: true, data: rows, total, page: req.query.page, page_size: req.query.page_size };
+  });
 
   route('GET', '/system', authed(needPlatform('platform.system.view')), async () => ({
     ok: true,
@@ -368,18 +387,19 @@ export function registerConsoleApi(app, deps) {
       from: day,
       to: day,
       status: { type: 'string', enum: ['all', 'linked', 'unlinked', 'flagged', 'reviewed'], default: 'all' },
-      before_id: { type: 'integer', minimum: 1 },
-      limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+      ...paging,
     },
   };
   const txArgs = (req) => ({
-    merchantId: req.mid, accountId: req.query.account_id, from: req.query.from, to: req.query.to,
-    status: req.query.status, beforeId: req.query.before_id, limit: req.query.limit,
+    merchantId: req.mid, accountId: req.query.account_id, from: req.query.from, to: req.query.to, status: req.query.status, q: req.query.q,
   });
 
-  route('GET', '/m/:mid/transactions', scoped('transactions.view', { schema: { params: idParam('mid'), querystring: txQuery } }),
-    async (req) => ({ ok: true, data: await reports.transactions(txArgs(req)) }));
+  route('GET', '/m/:mid/transactions', scoped('transactions.view', { schema: { params: idParam('mid'), querystring: txQuery } }), async (req) => {
+    const { rows, total } = await reports.transactionPage({ ...txArgs(req), page: req.query.page, pageSize: req.query.page_size });
+    return { ok: true, data: rows, total, page: req.query.page, page_size: req.query.page_size };
+  });
 
+  // everything the filters and the search find (up to 10,000 rows), whatever page the screen shows
   route('GET', '/m/:mid/transactions.csv', scoped('transactions.export', { schema: { params: idParam('mid'), querystring: txQuery } }),
     async (req, reply) => {
       const rows = await reports.transactions({ ...txArgs(req), limit: 10_000 });
@@ -399,15 +419,25 @@ export function registerConsoleApi(app, deps) {
         properties: {
           status: { type: 'string', enum: ['pending', 'paid', 'expired', 'cancelled'] },
           account_id: { type: 'integer', minimum: 1 },
-          before_id: { type: 'integer', minimum: 1 },
-          limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+          ...paging,
         },
       },
     },
-  }), async (req) => ({
-    ok: true,
-    data: await intents.list({ merchantId: req.mid, status: req.query.status, accountId: req.query.account_id, beforeId: req.query.before_id, limit: req.query.limit }),
-  }));
+  }), async (req) => {
+    const { rows, total } = await intents.page({
+      merchantId: req.mid, status: req.query.status, accountId: req.query.account_id, q: req.query.q, page: req.query.page, pageSize: req.query.page_size,
+    });
+    return { ok: true, data: rows, total, page: req.query.page, page_size: req.query.page_size };
+  });
+
+  route('GET', '/m/:mid/dashboard', scoped('overview.view', {
+    schema: { params: idParam('mid'), querystring: { type: 'object', properties: { from: day, to: day } } },
+  }), async (req) => {
+    // without reports: what the overview always showed (the last 30 days), no daily series and no other ranges
+    const reportsOk = can(req.user, 'reports.view');
+    const range = reportsOk ? { from: req.query.from, to: req.query.to } : {};
+    return { ok: true, ...(await reports.dashboard({ merchantId: req.mid, ...range, daily: reportsOk })) };
+  });
 
   route('GET', '/m/:mid/daily', scoped('reports.view', { schema: { params: idParam('mid'), querystring: { type: 'object', properties: { from: day, to: day } } } }),
     async (req) => ({ ok: true, ...(await reports.daily({ merchantId: req.mid, ...req.query })) }));

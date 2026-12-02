@@ -4,6 +4,7 @@ import { normalizeAmount, normalizeCurrency } from './parser.js';
 import { candidateAmounts, fromCents, toCents } from './money.js';
 import { toDbTime, dbTimeToIso, fromDbTime } from './time.js';
 import { uuidv7 } from './security.js';
+import { searchSql } from './search.js';
 
 export class IntentError extends Error {
   constructor(statusCode, code, message, data) {
@@ -279,8 +280,11 @@ export class PaymentIntents {
     return this.#row('public_id', publicId);
   }
 
-  /** merchantId null = every merchant (superadmin). */
-  async list({ merchantId = null, status = null, accountId = null, beforeId = null, limit = 50 } = {}) {
+  /**
+   * One page (1-based, newest first) of payment requests and how many match in all. merchantId null = every
+   * merchant. q: order ref, public id or customer ref (any case, % and _ literal), or an exact amount.
+   */
+  async page({ merchantId = null, status = null, accountId = null, q = null, page = 1, pageSize = 50 } = {}) {
     const where = [];
     const params = [];
     if (merchantId != null) {
@@ -291,24 +295,26 @@ export class PaymentIntents {
       where.push('i.account_id = ?');
       params.push(accountId);
     }
-    if (beforeId) {
-      where.push('i.id < ?');
-      params.push(beforeId);
-    }
     if (status === 'pending') where.push(`i.status = 'pending' AND i.expires_at > NOW(3)`);
     else if (status === 'expired') where.push(`(i.status = 'expired' OR (i.status = 'pending' AND i.expires_at <= NOW(3)))`);
     else if (status) {
       where.push('i.status = ?');
       params.push(status);
     }
-    params.push(limit);
+    const search = searchSql(q, { ascii: ['i.order_ref', 'i.public_id'], text: ['i.customer_ref'], amounts: ['i.amount', 'i.pay_amount'] });
+    if (search) {
+      where.push(search.sql);
+      params.push(...search.params);
+    }
+    const sql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const [{ n }] = await this.pool.query(`SELECT COUNT(*) AS n FROM ${this.t.intents} i ${sql}`, params);
     const rows = await this.pool.query(
       `SELECT i.*, a.khqr_name AS account_name, a.label AS account_label
          FROM ${this.t.intents} i LEFT JOIN ${this.t.accounts} a ON a.id = i.account_id
-        ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY i.id DESC LIMIT ?`,
-      params,
+        ${sql} ORDER BY i.id DESC LIMIT ? OFFSET ?`,
+      [...params, pageSize, (page - 1) * pageSize],
     );
-    return rows.map((r) => ({ row_id: r.id, account_label: r.account_label, ...this.toDto(r) }));
+    return { rows: rows.map((r) => ({ row_id: r.id, account_label: r.account_label, ...this.toDto(r) })), total: Number(n) };
   }
 
   async transaction(trxId) {

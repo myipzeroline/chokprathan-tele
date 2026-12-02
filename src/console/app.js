@@ -77,9 +77,12 @@ function compact(n) {
 
 // ---------- state + API ----------
 
+const PAGE_SIZES = [25, 50, 100];
+const storedPageSize = Number(localStorage.getItem('console.pageSize'));
 const S = {
   me: null, csrf: null, meta: null, features: {}, merchants: null, merchantCache: new Map(), platform: null,
-  range: { preset: '30d', from: null, to: null },
+  range: { preset: '30d', from: null, to: null }, dashCurrency: null,
+  pageSize: PAGE_SIZES.includes(storedPageSize) ? storedPageSize : 50,
   sound: localStorage.getItem('console.sound') !== 'off',
 };
 const isSuper = () => Boolean(S.me?.user?.is_superadmin);
@@ -476,25 +479,53 @@ function renderForceMfa() {
 
 // ---------- shell + navigation ----------
 
+// [path, label, permission(s), icon, section]
 const MERCHANT_NAV = [
-  ['', tk('ภาพรวม'), ['overview.view']],
-  ['/transactions', tk('เงินเข้า'), ['transactions.view']],
-  ['/payments', tk('คำขอชำระเงิน'), ['payments.view']],
-  ['/reports', tk('รายงาน'), ['reports.view']],
-  ['/accounts', tk('บัญชี ABA และ Telegram'), ['accounts.view']],
-  ['/developers', tk('เชื่อมต่อเว็บไซต์ (API)'), ['api_keys.manage', 'webhooks.manage']],
-  ['/team', tk('พนักงานและสิทธิ์'), ['users.view']],
-  ['/logs', tk('บันทึก (log)'), ['audit.view', 'api_logs.view']],
+  ['', tk('ภาพรวม'), ['overview.view'], 'dashboard', 'main'],
+  ['/transactions', tk('เงินเข้า'), ['transactions.view'], 'received', 'main'],
+  ['/payments', tk('คำขอชำระเงิน'), ['payments.view'], 'receipt', 'main'],
+  ['/reports', tk('รายงาน'), ['reports.view'], 'chart', 'reports'],
+  ['/accounts', tk('บัญชี ABA และ Telegram'), ['accounts.view'], 'bank', 'settings'],
+  ['/developers', tk('เชื่อมต่อเว็บไซต์ (API)'), ['api_keys.manage', 'webhooks.manage'], 'code', 'settings'],
+  ['/team', tk('พนักงานและสิทธิ์'), ['users.view'], 'team', 'settings'],
+  ['/logs', tk('บันทึก (log)'), ['audit.view', 'api_logs.view'], 'log', 'settings'],
 ];
 const PLATFORM_NAV = [
-  ['/', tk('ภาพรวมทั้งระบบ'), 'platform.overview.view'],
-  ['/report', tk('รายงานรวมทุกร้าน'), 'platform.reports.view'],
-  ['/merchants', tk('ร้านค้า'), 'platform.merchants.view'],
-  ['/users', tk('ผู้ใช้ทั้งหมด'), 'platform.users.view'],
-  ['/unrouted', tk('เงินเข้าที่ยังไม่ระบุร้าน'), 'platform.unrouted.view'],
-  ['/logs', tk('บันทึก (log)'), 'platform.logs.view'],
-  ['/system', tk('สถานะระบบ'), 'platform.system.view'],
+  ['/', tk('ภาพรวมทั้งระบบ'), 'platform.overview.view', 'dashboard', 'main'],
+  ['/report', tk('รายงานรวมทุกร้าน'), 'platform.reports.view', 'chart', 'main'],
+  ['/merchants', tk('ร้านค้า'), 'platform.merchants.view', 'store', 'people'],
+  ['/users', tk('ผู้ใช้ทั้งหมด'), 'platform.users.view', 'users', 'people'],
+  ['/unrouted', tk('เงินเข้าที่ยังไม่ระบุร้าน'), 'platform.unrouted.view', 'inbox', 'money'],
+  ['/logs', tk('บันทึก (log)'), 'platform.logs.view', 'log', 'system'],
+  ['/system', tk('สถานะระบบ'), 'platform.system.view', 'activity', 'system'],
 ];
+const NAV_SECTIONS = {
+  main: tk('หลัก'), reports: tk('รายงาน'), settings: tk('ตั้งค่า'), people: tk('ร้านค้าและผู้ใช้'), money: tk('การเงิน'), system: tk('ระบบ'),
+};
+
+// Line icons (24×24, drawn with currentColor) for the menu and a few buttons
+const ICONS = {
+  dashboard: [['rect', { x: 3, y: 3, width: 7, height: 9, rx: 1.5 }], ['rect', { x: 14, y: 3, width: 7, height: 5, rx: 1.5 }],
+    ['rect', { x: 14, y: 12, width: 7, height: 9, rx: 1.5 }], ['rect', { x: 3, y: 16, width: 7, height: 5, rx: 1.5 }]],
+  received: [['rect', { x: 2, y: 6, width: 20, height: 12, rx: 2 }], ['circle', { cx: 12, cy: 12, r: 2.5 }], ['path', { d: 'M6 12h.01M18 12h.01' }]],
+  receipt: [['path', { d: 'M5 2v20l2.3-1.5L9.7 22l2.3-1.5 2.3 1.5 2.4-1.5L19 22V2l-2.3 1.5L14.3 2 12 3.5 9.7 2 7.3 3.5z' }], ['path', { d: 'M9 8h6M9 12h6M9 16h3' }]],
+  chart: [['path', { d: 'M3 3v18h18' }], ['path', { d: 'M8 17v-4M13 17V8M18 17v-7' }]],
+  bank: [['path', { d: 'M3 21h18M5 18V10M9.5 18V10M14.5 18V10M19 18V10' }], ['path', { d: 'M12 3 21 8H3z' }]],
+  code: [['path', { d: 'm16 18 6-6-6-6M8 6l-6 6 6 6' }]],
+  team: [['circle', { cx: 9, cy: 8, r: 4 }], ['path', { d: 'M2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1' }], ['path', { d: 'm16 11 2 2 4-4' }]],
+  log: [['path', { d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' }], ['path', { d: 'M14 2v6h6M8 13h8M8 17h8M8 9h2' }]],
+  store: [['path', { d: 'M3 9 4.5 4h15L21 9' }], ['path', { d: 'M3 9h18v1.5a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0z' }], ['path', { d: 'M5 13v8h14v-8M10 21v-5h4v5' }]],
+  users: [['circle', { cx: 9, cy: 8, r: 4 }], ['path', { d: 'M2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1' }], ['path', { d: 'M16 3.5a4 4 0 0 1 0 8M22 21v-1a6 6 0 0 0-4-5.6' }]],
+  inbox: [['path', { d: 'M22 12h-6l-2 3h-4l-2-3H2' }], ['path', { d: 'M5.5 5 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-7a2 2 0 0 0-1.8-1H7.3a2 2 0 0 0-1.8 1z' }]],
+  activity: [['path', { d: 'M22 12h-4l-3 9L9 3l-3 9H2' }]],
+  search: [['circle', { cx: 11, cy: 11, r: 7 }], ['path', { d: 'm20 20-3.6-3.6' }]],
+  back: [['path', { d: 'm12 19-7-7 7-7M19 12H5' }]],
+};
+function icon(name) {
+  return s('svg', { class: 'icon', viewBox: '0 0 24 24', width: 18, height: 18, fill: 'none', stroke: 'currentColor', 'stroke-width': 2,
+    'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', focusable: 'false' },
+  (ICONS[name] ?? []).map(([tag, attrs]) => s(tag, attrs)));
+}
 /** Platform staff may open shops when they have rights inside shops or over shop users. */
 const canOpenShops = () => isSuper() || ['platform.shops.view', 'platform.shops.edit', 'platform.users.view', 'platform.users.edit'].some(can);
 /** Owner-level actions in a shop (same rule as the server). */
@@ -512,30 +543,77 @@ function home() {
   return first ? first[0] : '/account';
 }
 
-function navLinks(ctx) {
-  const link = (path, label, extra = null) => h('a', { href: `#${path}`, 'aria-current': ctx.path === path ? 'page' : null }, label, extra);
-  const groups = [];
-  if (isPlatformSide()) {
-    const unrouted = S.platform?.unrouted_month ?? 0;
-    groups.push(h('nav', { class: 'nav', 'aria-label': t('ทั้งระบบ') },
-      h('div', { class: 'nav-title', text: t('ทั้งระบบ') }),
-      PLATFORM_NAV.filter(([, , perm]) => can(perm))
-        .map(([p, label]) => link(p, t(label), p === '/unrouted' && unrouted ? h('span', { class: 'count', text: int(unrouted) }) : null))));
-    if (canOpenShops() && S.merchants?.length) {
-      const sel = h('select', { class: 'inp', 'aria-label': t('เปิดร้านค้า'), on: { change: (e) => e.target.value && go(`/m/${e.target.value}`) } },
-        h('option', { value: '', text: t('เปิดร้านค้า…') }),
-        S.merchants.map((m) => h('option', { value: m.id, text: m.name, selected: ctx.merchant?.id === m.id })));
-      groups.push(h('div', { class: 'switcher' }, sel));
+/** Menu entries grouped under their section titles, in the order the sections first appear. */
+function navSections(entries, base, ctx, extraFor = () => null) {
+  const order = [];
+  const bySection = new Map();
+  for (const e of entries) {
+    if (!bySection.has(e[4])) {
+      bySection.set(e[4], []);
+      order.push(e[4]);
     }
+    bySection.get(e[4]).push(e);
   }
+  return order.map((key) => h('nav', { class: 'nav', 'aria-label': t(NAV_SECTIONS[key]) },
+    h('div', { class: 'nav-title', text: t(NAV_SECTIONS[key]) }),
+    bySection.get(key).map(([p, label, , ic]) => h('a', {
+      href: `#${base}${p}`, 'aria-current': ctx.path === `${base}${p}` ? 'page' : null, 'data-label': t(label),
+    }, icon(ic), h('span', { class: 'nav-label', text: t(label) }), extraFor(p)))));
+}
+
+function navLinks(ctx) {
   const merchant = ctx.merchant ?? (isPlatformSide() ? null : S.me.merchant);
   if (merchant) {
-    const base = `/m/${merchant.id}`;
-    groups.push(h('nav', { class: 'nav', 'aria-label': merchant.name },
-      isPlatformSide() ? h('div', { class: 'nav-title', text: merchant.name }) : null,
-      MERCHANT_NAV.filter(([, , perms]) => perms.some(can)).map(([p, label]) => link(base + p, t(label)))));
+    // inside a shop: its own menu; the platform side gets the way back
+    return [
+      isPlatformSide() ? h('a', { class: 'side-back', href: '#/' }, icon('back'), t('ทั้งระบบ')) : null,
+      isPlatformSide() ? h('div', { class: 'side-shop' }, h('strong', { text: merchant.name }), h('span', { class: 'mono small muted', text: merchant.code })) : null,
+      navSections(MERCHANT_NAV.filter(([, , perms]) => perms.some(can)), `/m/${merchant.id}`, ctx),
+    ];
   }
-  return groups;
+  const unrouted = S.platform?.unrouted_month ?? 0;
+  return navSections(PLATFORM_NAV.filter(([, , perm]) => can(perm)), '', ctx,
+    (p) => (p === '/unrouted' && unrouted ? h('span', { class: 'count', text: int(unrouted) }) : null));
+}
+
+/** Search box over the menu; on the platform side it also finds shops by name or code (Enter opens the first hit). */
+function menuSearch() {
+  const box = h('input', { class: 'inp side-search', type: 'search', placeholder: t('ค้นหาเมนู…'), 'aria-label': t('ค้นหาเมนู'), autocomplete: 'off' });
+  const results = h('div', { class: 'menu-results', hidden: true });
+  const wrap = h('div', { class: 'side-search-wrap' }, h('span', { class: 'side-search-icon' }, icon('search')), box, results);
+  const update = () => {
+    const root = wrap.parentElement;
+    const q = box.value.trim().toLowerCase();
+    for (const nav of root?.querySelectorAll('.nav') ?? []) {
+      let shown = 0;
+      for (const a of nav.querySelectorAll('a')) {
+        a.hidden = Boolean(q) && !String(a.dataset.label ?? '').toLowerCase().includes(q);
+        if (!a.hidden) shown++;
+      }
+      nav.hidden = shown === 0;
+    }
+    const shops = q && isPlatformSide() && canOpenShops()
+      ? (S.merchants ?? []).filter((m) => m.name.toLowerCase().includes(q) || String(m.code).toLowerCase().includes(q)).slice(0, 8)
+      : [];
+    results.hidden = !shops.length;
+    results.replaceChildren(...(shops.length ? [h('div', { class: 'nav-title', text: t('ร้านค้า') })] : []),
+      ...shops.map((m) => h('a', { href: `#/m/${m.id}` }, icon('store'), h('span', { class: 'nav-label', text: m.name }), h('span', { class: 'mono small muted', text: m.code }))));
+  };
+  box.addEventListener('input', update);
+  box.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      box.value = '';
+      update();
+      return;
+    }
+    if (e.key !== 'Enter') return;
+    const first = [...(wrap.parentElement?.querySelectorAll('.nav a:not([hidden]), .menu-results a') ?? [])][0];
+    if (!first) return;
+    e.preventDefault();
+    first.closest('dialog')?.close();
+    location.hash = first.getAttribute('href');
+  });
+  return wrap;
 }
 
 function sideContent(ctx) {
@@ -545,6 +623,7 @@ function sideContent(ctx) {
     h('div', { class: 'brand' }, h('span', { class: 'mark', 'aria-hidden': 'true' }),
       h('span', { class: 'brand-text' }, h('span', { class: 'brand-name', text: brandName }),
         h('span', { class: 'brand-sub', text: isSuper() ? 'Superadmin' : roleLabel(u.role) }))),
+    menuSearch(),
     navLinks(ctx),
   ];
 }
@@ -714,9 +793,11 @@ const go = (path) => {
 };
 
 function parseHash() {
-  const raw = decodeURI(location.hash.replace(/^#/, '')) || '/';
-  const [path, qs] = raw.split('?');
-  return { path: path.replace(/\/+$/, '') || '/', query: new URLSearchParams(qs ?? '') };
+  const raw = location.hash.replace(/^#/, '') || '/';
+  const cut = raw.indexOf('?');
+  const path = decodeURI(cut < 0 ? raw : raw.slice(0, cut));
+  // the query is decoded once, by URLSearchParams (a search for "%41" stays "%41")
+  return { path: path.replace(/\/+$/, '') || '/', query: new URLSearchParams(cut < 0 ? '' : raw.slice(cut + 1)) };
 }
 
 function matchRoute(pattern, path) {
@@ -849,14 +930,6 @@ const FLAGS = { merchant_mismatch: tk('ชื่อร้านไม่ตร�
 const badge = ([text, cls], title = null) => h('span', { class: `badge ${cls}`, text, title });
 /** UUID order refs are long: 01a23051…6044 in badges (full value on hover and in the payments list). */
 const shortRef = (ref) => (ref && ref.length > 18 ? `${ref.slice(0, 8)}…${ref.slice(-4)}` : ref);
-
-function moneyLedger(summary) {
-  if (!summary.money.length) return empty(t('ยังไม่มีเงินเข้าใน 30 วันที่ผ่านมา'), t('เมื่อลูกค้าจ่ายผ่าน KHQR รายการจะขึ้นที่นี่ภายในไม่กี่วินาที'));
-  const cell = (p, cur) => h('td', null, h('span', { class: 'amt', text: money(p.total ?? 0, cur) }), h('span', { class: 'cnt', text: t('{int} รายการ', { int: int(p.count) }) }));
-  return h('table', { class: 'ledger' },
-    h('thead', null, h('tr', null, h('th', { text: t('สกุลเงิน') }), h('th', { text: t('วันนี้') }), h('th', { text: t('7 วัน') }), h('th', { text: t('30 วัน') }))),
-    h('tbody', null, summary.money.map((m) => h('tr', null, h('td', { text: m.currency }), cell(m.today, m.currency), cell(m.week, m.currency), cell(m.month, m.currency)))));
-}
 
 function attention(items) {
   const shown = items.filter((i) => i.n > 0);
@@ -1074,36 +1147,52 @@ function niceScale(max) {
   return { step, top: step * Math.ceil(max / step - 1e-9) };
 }
 
-/** One currency, one series (no dual axis): money received per day (per month for long ranges). */
-function dailyChart({ rows, from, to, currency }) {
+/** The chart's default single series: all money received. */
+const ALL_MONEY = [{ key: 'all', cls: '', label: null, total: (r) => r.total, count: (r) => r.count }];
+
+/**
+ * One currency (no dual axis): money received per day (per month for long ranges). With several series the bars
+ * stack bottom-up in series order with a 2px gap and a legend; the tooltip and the table list every series.
+ */
+function dailyChart({ rows, from, to, currency, series = ALL_MONEY }) {
+  const multi = series.length > 1;
+  const zero = () => series.map(() => ({ total: 0, count: 0 }));
   const byDay = new Map();
   for (const r of rows) {
     if (r.currency !== currency) continue;
-    const d = byDay.get(r.day) ?? { total: 0, count: 0 };
-    d.total += Number(r.total);
-    d.count += Number(r.count);
-    byDay.set(r.day, d);
+    const parts = byDay.get(r.day) ?? zero();
+    series.forEach((sr, k) => {
+      parts[k].total += Number(sr.total(r) ?? 0);
+      parts[k].count += Number(sr.count(r) ?? 0);
+    });
+    byDay.set(r.day, parts);
   }
   const days = [];
   for (let d = from; d <= to && days.length < 400; d = addDays(d, 1)) days.push(d);
+  const monthly = days.length > 92;
   let buckets;
-  if (days.length > 92) {
+  if (monthly) {
     const months = new Map();
     for (const d of days) {
       const key = d.slice(0, 7);
-      const b = months.get(key) ?? { key, label: F.month.format(new Date(`${key}-15T12:00:00Z`)), long: F.month.format(new Date(`${key}-15T12:00:00Z`)), total: 0, count: 0 };
-      const v = byDay.get(d);
-      if (v) {
-        b.total += v.total;
-        b.count += v.count;
-      }
+      const name = F.month.format(new Date(`${key}-15T12:00:00Z`));
+      const b = months.get(key) ?? { key, label: name, long: name, parts: zero() };
+      byDay.get(d)?.forEach((p, k) => {
+        b.parts[k].total += p.total;
+        b.parts[k].count += p.count;
+      });
       months.set(key, b);
     }
     buckets = [...months.values()];
   } else {
-    buckets = days.map((d) => ({ key: d, label: dayLabel(d), long: F.dayLong.format(new Date(`${d}T12:00:00Z`)), total: byDay.get(d)?.total ?? 0, count: byDay.get(d)?.count ?? 0 }));
+    buckets = days.map((d) => ({ key: d, label: dayLabel(d), long: F.dayLong.format(new Date(`${d}T12:00:00Z`)), parts: byDay.get(d) ?? zero() }));
   }
-  const sum = buckets.reduce((a, b) => a + b.total, 0);
+  for (const b of buckets) {
+    b.total = b.parts.reduce((a, p) => a + p.total, 0);
+    b.count = b.parts.reduce((a, p) => a + p.count, 0);
+  }
+  const seriesSum = series.map((_, k) => buckets.reduce((a, b) => a + b.parts[k].total, 0));
+  const sum = seriesSum.reduce((a, v) => a + v, 0);
   const max = Math.max(0, ...buckets.map((b) => b.total));
   const peak = buckets.find((b) => b.total === max);
 
@@ -1119,21 +1208,27 @@ function dailyChart({ rows, from, to, currency }) {
     toggle.setAttribute('aria-pressed', String(showTable));
     toggle.textContent = showTable ? t('ดูเป็นกราฟ') : t('ดูเป็นตาราง');
   });
+  const swatch = (k) => h('i', { class: `key ${series[k].cls}` });
   wrap.append(
     h('div', { class: 'chart-head' },
-      h('h3', days.length > 92 ? t('เงินเข้ารายเดือน · {currency}', { currency }) : t('เงินเข้ารายวัน · {currency}', { currency })),
+      h('h3', monthly ? t('เงินเข้ารายเดือน · {currency}', { currency }) : t('เงินเข้ารายวัน · {currency}', { currency })),
       h('span', { class: 'muted small', text: t('รวม {money}', { money: money(sum, currency) }) }), toggle),
+    multi ? h('div', { class: 'legend' }, series.map((sr, k) => h('span', { class: 'legend-item' },
+      swatch(k), h('span', { text: t(sr.label) }), h('b', { text: money(seriesSum[k], currency) })))) : null,
     plotBox, tableBox, tip);
+  const cell = (p) => h('td', { class: 'money' }, money(p.total, currency), h('small', { class: 'cnt', text: t('{int} รายการ', { int: int(p.count) }) }));
   tableBox.append(h('table', { class: 'table' },
-    h('thead', null, h('tr', null, h('th', { text: days.length > 92 ? t('เดือน') : t('วันที่') }), h('th', { class: 'r', text: t('รายการ') }), h('th', { class: 'r', text: t('ยอดรวม') }))),
-    h('tbody', null, [...buckets].reverse().map((b) => h('tr', null, h('td', { text: b.long }), h('td', { class: 'r num', text: int(b.count) }), h('td', { class: 'money', text: money(b.total, currency) }))))));
+    h('thead', null, h('tr', null, h('th', { text: monthly ? t('เดือน') : t('วันที่') }),
+      multi ? series.map((sr) => h('th', { class: 'r', text: t(sr.label) })) : h('th', { class: 'r', text: t('รายการ') }),
+      h('th', { class: 'r', text: t('ยอดรวม') }))),
+    h('tbody', null, [...buckets].reverse().map((b) => h('tr', null, h('td', { text: b.long }),
+      multi ? [...b.parts.map(cell), cell(b)] : [h('td', { class: 'r num', text: int(b.count) }), h('td', { class: 'money', text: money(b.total, currency) })])))));
 
   const { top, step } = niceScale(max);
   const ticks = [];
   for (let v = 0; v <= top + step / 2; v += step) ticks.push(v);
   const fmtTick = (v) => (v >= 10_000 ? compact(v) : v.toLocaleString('en-US', { maximumFractionDigits: step < 1 ? 2 : 0 }));
   let focusIndex = -1;
-  let geometry = null;
 
   const draw = (width) => {
     tip.hidden = true;
@@ -1145,7 +1240,6 @@ function dailyChart({ rows, from, to, currency }) {
     const barW = Math.max(1, Math.min(24, band - 2));
     const y = (v) => M.t + plotH * (1 - v / top);
     const every = Math.max(1, Math.ceil(46 / band));
-    geometry = { M, band, barW, y, width };
     const svg = s('svg', {
       viewBox: `0 0 ${width} ${H}`, width, height: H, tabindex: 0, role: 'img',
       'aria-label': peak && max > 0
@@ -1159,16 +1253,20 @@ function dailyChart({ rows, from, to, currency }) {
     }
     buckets.forEach((b, i) => {
       const x = M.l + i * band + (band - barW) / 2;
-      if (b.total > 0) {
-        const yTop = y(b.total);
-        const hgt = Math.max(1, M.t + plotH - yTop);
-        const r = Math.min(4, barW / 2, hgt);
-        const base = M.t + plotH;
+      const last = b.parts.reduce((topK, p, k) => (p.total > 0 ? k : topK), -1);
+      let cum = 0;
+      b.parts.forEach((p, k) => {
+        if (!(p.total > 0)) return;
+        const bottom = y(cum) - (cum > 0 ? 2 : 0); // 2px of surface between stacked segments
+        cum += p.total;
+        const hgt = Math.max(1, bottom - y(cum));
+        const r = k === last ? Math.min(4, barW / 2, hgt) : 0; // only the top of the stack is rounded
+        const topY = bottom - hgt;
         svg.append(s('path', {
-          class: 'bar', 'data-i': i,
-          d: `M${x},${base}V${base - hgt + r}Q${x},${base - hgt} ${x + r},${base - hgt}H${x + barW - r}Q${x + barW},${base - hgt} ${x + barW},${base - hgt + r}V${base}Z`,
+          class: `bar ${series[k].cls}`.trim(), 'data-i': i,
+          d: `M${x},${bottom}V${topY + r}Q${x},${topY} ${x + r},${topY}H${x + barW - r}Q${x + barW},${topY} ${x + barW},${topY + r}V${bottom}Z`,
         }));
-      }
+      });
       if (i % every === 0 && (buckets.length - i > every / 2 || i === 0)) {
         svg.append(s('text', { class: 'tick', x: M.l + i * band + band / 2, y: H - 8, 'text-anchor': 'middle' }, b.label));
       }
@@ -1185,7 +1283,9 @@ function dailyChart({ rows, from, to, currency }) {
       if (!b) return;
       focusIndex = i;
       for (const bar of svg.querySelectorAll('.bar')) bar.classList.toggle('dim', Number(bar.dataset.i) !== i);
-      tip.replaceChildren(h('b', { text: money(b.total, currency) }), h('span', { text: t('{long} · {int} รายการ', { long: b.long, int: int(b.count) }) }));
+      tip.replaceChildren(h('b', { text: money(b.total, currency) }), h('span', { text: t('{long} · {int} รายการ', { long: b.long, int: int(b.count) }) }),
+        multi ? b.parts.map((p, k) => h('span', { class: 'tip-row' }, swatch(k),
+          `${t(series[k].label)}: ${money(p.total, currency)} · ${t('{int} รายการ', { int: int(p.count) })}`)) : null);
       tip.hidden = false;
       const cx = M.l + i * band + band / 2;
       const tw = tip.offsetWidth;
@@ -1244,40 +1344,185 @@ function totalsByCurrency(rows) {
   return [...sums.entries()].sort((a, b) => (a[0] < b[0] ? 1 : -1));
 }
 
+// ---------- dashboard ----------
+
+const MATCH_SERIES = [
+  { key: 'matched', cls: 's-matched', label: tk('จับคู่สำเร็จ'), total: (r) => r.matched_total, count: (r) => r.matched_count },
+  { key: 'unmatched', cls: 's-unmatched', label: tk('ยังไม่จับคู่'), total: (r) => r.unmatched_total, count: (r) => r.unmatched_count },
+];
+const OUTCOMES = [
+  { key: 'paid', cls: 's-paid', label: tk('ชำระแล้ว') },
+  { key: 'pending', cls: 's-pending', label: tk('รอจ่าย') },
+  { key: 'expired', cls: 's-expired', label: tk('หมดอายุ') },
+  { key: 'cancelled', cls: 's-cancelled', label: tk('ยกเลิก@@status') },
+];
+
+/** Share in whole percent; a tiny non-zero share is "<1%" and an almost-whole one ">99%", never a misleading 0 or 100. */
+function pct(n, of) {
+  if (!(of > 0)) return '–';
+  const v = Math.round((n / of) * 100);
+  if (n > 0 && v === 0) return '<1%';
+  if (n < of && v === 100) return '>99%';
+  return `${v}%`;
+}
+
+/** A part-to-whole bar: segments sized by value (a sliver stays visible), 2px apart. */
+function segBar(parts, label) {
+  return h('div', { class: 'segbar', role: 'img', 'aria-label': label },
+    parts.filter((p) => p.n > 0).map((p) => h('i', { class: p.cls, ref: (el) => { el.style.flexGrow = String(p.n); } })));
+}
+
+function kpiTiles(m) {
+  const cur = m.currency;
+  const n = m.received.count;
+  const tile = (key, label, part, sub, cls = null, tone = '') => h('div', { class: 'kpi', 'data-kpi': key },
+    h('span', { class: 'kpi-label' }, cls ? h('i', { class: `key ${cls}` }) : null, h('span', { text: label })),
+    h('b', { class: 'kpi-value', text: money(part.total, cur) }),
+    h('span', { class: `kpi-sub ${tone}`.trim(), text: sub }));
+  const share = (part) => t('{int} รายการ · {pct} ของทั้งหมด', { int: int(part.count), pct: pct(part.count, n) });
+  return h('div', { class: 'kpis' },
+    tile('received', t('เงินเข้า'), m.received, n ? t('{int} รายการ · เฉลี่ย {money}', { int: int(n), money: money(Number(m.received.total) / n, cur) }) : t('{int} รายการ', { int: 0 })),
+    tile('matched', t('จับคู่สำเร็จ'), m.matched, share(m.matched), 's-matched'),
+    tile('unmatched', t('ยังไม่จับคู่'), m.unmatched, share(m.unmatched), 's-unmatched'),
+    tile('review', t('ต้องตรวจ'), m.review, m.review.count ? t('{int} รายการ ชื่อร้านไม่ตรงกับบัญชี', { int: int(m.review.count) }) : t('ไม่มีรายการที่ต้องตรวจ'),
+      null, m.review.count ? 'err' : ''));
+}
+
+/** Matched against not matched, by number of payments and by money. */
+function matchShare(m) {
+  const cur = m.currency;
+  const row = (label, a, b) => h('div', { class: 'share-row' },
+    h('span', { class: 'share-label', text: label }),
+    h('b', { class: 'num', text: pct(a, a + b) }),
+    segBar([{ n: a, cls: 's-matched' }, { n: b, cls: 's-unmatched' }],
+      `${label}: ${t('จับคู่สำเร็จ')} ${pct(a, a + b)}, ${t('ยังไม่จับคู่')} ${pct(b, a + b)}`),
+    h('b', { class: 'num', text: pct(b, a + b) }));
+  return h('div', { class: 'share', 'data-chart': 'share' },
+    row(t('จำนวนรายการ'), m.matched.count, m.unmatched.count),
+    row(t('ยอดเงิน'), Number(m.matched.total), Number(m.unmatched.total)),
+    h('div', { class: 'legend' }, MATCH_SERIES.map((sr) => h('span', { class: 'legend-item' },
+      h('i', { class: `key ${sr.cls}` }), h('span', { text: t(sr.label) }),
+      h('b', { text: t('{int} รายการ', { int: int(m[sr.key].count) }) }), h('span', { text: money(m[sr.key].total, cur) })))));
+}
+
+/** What happened to the payment requests created in the range. */
+function outcomeBar(req) {
+  if (!req.created) return empty(t('ยังไม่มีคำขอชำระเงินในช่วงนี้'), t('เว็บไซต์ของร้านสร้างคำขอผ่าน API'));
+  const parts = OUTCOMES.map((o) => ({ ...o, n: req[o.key] ?? 0 }));
+  return h('div', { class: 'outcomes', 'data-chart': 'outcomes' },
+    h('p', { class: 'outcome-head' }, h('b', { class: 'num', text: pct(req.paid, req.created) }),
+      h('span', { text: t('ชำระแล้วจาก {int} คำขอ', { int: int(req.created) }) })),
+    segBar(parts, parts.map((p) => `${t(p.label)} ${int(p.n)}`).join(', ')),
+    h('ul', { class: 'legend legend-list' }, parts.map((p) => h('li', { class: 'legend-item' },
+      h('i', { class: `key ${p.cls}` }), h('span', { text: t(p.label) }), h('b', { class: 'num', text: int(p.n) }), h('span', { class: 'muted', text: pct(p.n, req.created) })))));
+}
+
+/** Shops ranked by money received in one currency (platform only). */
+function topShops(list, currency) {
+  const rows = list.filter((x) => x.currency === currency);
+  if (!rows.length) return empty(t('ยังไม่มีเงินเข้าในช่วงนี้'));
+  const max = Math.max(...rows.map((x) => Number(x.total)));
+  return h('ol', { class: 'ranks' }, rows.map((x) => h('li', null,
+    h('div', { class: 'rank-head' },
+      canOpenShops() ? h('a', { class: 'rank-name', href: `#/m/${x.merchant_id}`, text: x.name }) : h('span', { class: 'rank-name', text: x.name }),
+      h('span', { class: 'muted small num', text: t('{int} รายการ', { int: int(x.count) }) }),
+      h('b', { class: 'num', text: money(x.total, currency) })),
+    h('div', { class: 'rank-bar' }, h('i', { ref: (el) => { el.style.width = `${max > 0 ? Math.max(0.5, (Number(x.total) / max) * 100) : 0}%`; } })))));
+}
+
+function currencySwitch(currencies, selected, pick) {
+  if (currencies.length < 2) return null;
+  return h('div', { class: 'seg', role: 'group', 'aria-label': t('สกุลเงิน') }, currencies.map((c) => h('button', {
+    type: 'button', 'data-currency': c, 'aria-pressed': String(c === selected), on: { click: () => pick(c) },
+  }, c)));
+}
+
+/**
+ * The numbers part of an overview page for the chosen range, one currency at a time (money is never added
+ * across currencies). Redrawn only when the numbers change, so a refresh leaves the chart under the pointer alone.
+ * withRange false: the last 30 days, as the server gives people without report rights.
+ */
+function dashboardView({ url, withRange = true, topSlot = null }) {
+  const switchSlot = h('div', { class: 'dash-switch' });
+  const tools = h('div', { class: 'dash-tools' },
+    withRange ? rangePicker(() => load()) : h('span', { class: 'muted small', text: t('30 วันล่าสุด') }), switchSlot);
+  const body = h('div', { class: 'dash' }, skeleton(2));
+  let data = null;
+  let seen = '';
+  let seq = 0;
+  const draw = () => {
+    const currencies = data.money.map((m) => m.currency); // USD before KHR (server order)
+    if (!currencies.includes(S.dashCurrency)) S.dashCurrency = currencies[0] ?? null;
+    const cur = S.dashCurrency;
+    const m = data.money.find((x) => x.currency === cur);
+    switchSlot.replaceChildren(currencySwitch(currencies, cur, (c) => {
+      S.dashCurrency = c;
+      draw();
+    }) ?? '');
+    const r = data.range;
+    body.replaceChildren(
+      m ? kpiTiles(m) : section({}, empty(t('ยังไม่มีเงินเข้าในช่วงนี้'), t('เมื่อลูกค้าจ่ายผ่าน KHQR รายการจะขึ้นที่นี่ภายในไม่กี่วินาที'))),
+      m && data.daily ? section({}, h('div', { 'data-chart': 'match' },
+        dailyChart({ rows: data.daily, from: r.from, to: r.to, currency: cur, series: MATCH_SERIES }))) : null,
+      h('div', { class: 'grid2' },
+        m ? section({ title: t('สัดส่วนการจับคู่'), en: 'Match rate' }, matchShare(m)) : null,
+        section({ title: t('คำขอชำระเงิน'), en: 'Requests', aside: t('สร้างในช่วงนี้') }, outcomeBar(data.requests))));
+    topSlot?.replaceChildren(data.top_shops
+      ? section({ title: t('ร้านค้าที่รับเงินมากที่สุด'), en: 'Top shops', aside: can('platform.reports.view') ? h('a', { href: '#/report' }, t('รายงานเต็ม')) : null },
+        h('div', { 'data-chart': 'top-shops' }, cur ? topShops(data.top_shops, cur) : empty(t('ยังไม่มีเงินเข้าในช่วงนี้'))))
+      : '');
+  };
+  const load = async (again = false) => {
+    const mine = ++seq;
+    if (!again && data) body.classList.add('loading');
+    try {
+      const r = currentRange();
+      const d = await api(withRange ? `${url}?from=${r.from}&to=${r.to}` : url);
+      if (mine !== seq) return; // another range was picked meanwhile
+      const json = JSON.stringify(d);
+      if (json === seen) return;
+      seen = json;
+      data = d;
+      draw();
+    } catch (err) {
+      if (mine === seq && !again && !err.handled) body.replaceChildren(errorBox(err, () => load()));
+    } finally {
+      if (mine === seq) body.classList.remove('loading');
+    }
+  };
+  load();
+  return { tools, body, refresh: () => load(true) };
+}
+
 // ---------- platform pages ----------
 
 async function platformOverview(ctx) {
-  const ledger = h('div');
   const attn = h('div');
-  const shops = h('div');
-  const chartSlot = h('div');
+  const top = h('div');
   const live = h('span', { class: 'live on' }, h('i'), h('span', { text: t('อัปเดตอัตโนมัติ') }));
+  const dash = dashboardView({ url: '/global/dashboard', topSlot: top });
+  const needs = section({ title: t('ต้องดูแล'), en: 'Needs attention' }, attn);
   renderShell(ctx, pageFrame({ title: t('ภาพรวมทั้งระบบ'), en: 'Platform', actions: live },
-    h('div', { class: 'split' },
-      section({ title: t('เงินเข้า'), en: 'Received', aside: t('ทุกร้านค้า') }, ledger),
-      section({ title: t('ต้องดูแล'), en: 'Needs attention' }, attn)),
-    can('platform.reports.view')
-      ? section({ title: t('ร้านค้า 30 วันล่าสุด'), en: 'Merchants', flush: true, aside: h('a', { href: '#/report' }, t('รายงานเต็ม')) }, shops)
-      : null,
-    section({ title: t('แนวโน้ม 30 วัน'), en: 'Trend' }, chartSlot)));
+    dash.tools,
+    dash.body,
+    can('platform.reports.view') ? h('div', { class: 'split' }, top, needs) : needs));
   loadMerchants().catch(() => {});
   const refresh = (again = false) => {
-    fill(ledger, () => api('/global/summary'), ({ data }) => {
+    fill(attn, () => api('/global/summary'), ({ data }) => {
       S.platform = data;
-      attn.replaceChildren(attention([
+      return attention([
         { n: data.unrouted_month, tone: 'err', text: t('เงินเข้าในกลุ่มที่ยังไม่ผูกกับบัญชี'), hint: t('30 วันล่าสุด ต้องผูกกลุ่มให้ถูกร้าน'), href: can('platform.unrouted.view') ? '/unrouted' : null },
         { n: data.flagged_today, tone: 'err', text: t('รายการที่ชื่อร้านไม่ตรงกับบัญชี (วันนี้)'), hint: t('ไม่ถูกจับคู่อัตโนมัติ ตรวจในหน้าเงินเข้าของร้าน') },
         { n: data.requests.pending, tone: 'warn', text: t('คำขอชำระเงินที่รอจ่ายตอนนี้') },
         { n: data.unlinked_today, text: t('เงินเข้าวันนี้ที่ไม่ได้มาจากคำขอชำระเงิน'), hint: t('เช่น ลูกค้าสแกน QR ร้านโดยตรง') },
-      ]));
-      return moneyLedger(data);
+      ]);
     }, { refresh: again });
   };
   refresh();
-  if (can('platform.reports.view')) fill(shops, () => api('/global/report'), ({ rows }) => merchantTotalsTable(rows, { compactView: true }));
-  const range = rangeOf('30d');
-  fill(chartSlot, () => api(`/global/daily?from=${range.from}&to=${range.to}`), ({ rows }) => charts(rows, range));
-  ctx.every(15_000, () => refresh(true));
+  ctx.every(15_000, () => {
+    refresh(true);
+    dash.refresh();
+  });
 }
 
 function merchantTotalsTable(rows, { compactView = false } = {}) {
@@ -1318,11 +1563,21 @@ function platformReport(ctx) {
   load(currentRange());
 }
 
+const SHOP_FILTERS = [['', tk('ทั้งหมด')], ['active', tk('ใช้งาน')], ['suspended', tk('ระงับ@@status')]];
+
 function merchantsPage(ctx) {
   const list = h('div');
-  const render = (rows) => {
-    if (!rows.length) return empty(t('ยังไม่มีร้านค้า'), t('กด "เพิ่มร้านค้า" เพื่อเริ่ม'));
-    return h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
+  const { state, save } = listQuery(ctx, { status: '' }, { status: SHOP_FILTERS.map(([k]) => k) });
+  let all = null;
+  const redraw = () => {
+    if (all) list.replaceChildren(render(all));
+  };
+  const render = (shops) => {
+    if (!shops.length) return empty(t('ยังไม่มีร้านค้า'), t('กด "เพิ่มร้านค้า" เพื่อเริ่ม'));
+    const found = shops.filter((m) => (!state.status || m.status === state.status) && matches(state.q, m.name, m.code));
+    if (!found.length) return state.q ? noMatch(state.q) : empty(t('ไม่มีร้านค้าในสถานะนี้'));
+    const { rows, pager: nav } = localPage(found, { state, save, redraw });
+    return h('div', null, h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
       h('thead', null, h('tr', null, [t('ร้านค้า'), t('รหัส'), t('สถานะ'), t('บัญชี ABA'), t('ผู้ใช้'), t('สร้างเมื่อ'), ''].map((label, i) => h('th', { class: i >= 3 && i <= 4 ? 'r' : null, text: label })))),
       h('tbody', null, rows.map((m) => h('tr', null,
         h('td', null, canOpenShops() ? h('a', { href: `#/m/${m.id}`, text: m.name }) : m.name),
@@ -1343,9 +1598,13 @@ function merchantsPage(ctx) {
           can('platform.merchants.edit') ? h('button', {
             class: `btn sm ${m.status === 'active' ? 'danger' : ''}`, type: 'button',
             on: { click: () => toggleMerchant(m) },
-          }, m.status === 'active' ? t('ระงับ') : t('เปิดใช้งาน')) : null)))))));
+          }, m.status === 'active' ? t('ระงับ') : t('เปิดใช้งาน')) : null))))))), nav);
   };
-  const reload = () => fill(list, () => loadMerchants(true), render, { refresh: true });
+  const keep = (shops) => {
+    all = shops;
+    return render(shops);
+  };
+  const reload = () => fill(list, () => loadMerchants(true), keep, { refresh: true });
   const toggleMerchant = async (m) => {
     const suspend = m.status === 'active';
     const ok = await confirmDialog(suspend
@@ -1362,8 +1621,12 @@ function merchantsPage(ctx) {
     }
   };
   const addBtn = can('platform.merchants.edit') ? h('button', { class: 'btn primary', type: 'button', on: { click: () => createMerchantDialog(reload) } }, t('เพิ่มร้านค้า')) : null;
-  renderShell(ctx, pageFrame({ title: t('ร้านค้า'), en: 'Merchants', actions: addBtn }, section({ flush: true }, list)));
-  fill(list, () => loadMerchants(true), render);
+  renderShell(ctx, pageFrame({ title: t('ร้านค้า'), en: 'Merchants', actions: addBtn },
+    h('div', { class: 'toolbar' },
+      searchBox({ value: state.q, placeholder: t('ค้นหาชื่อร้านหรือรหัสร้าน'), onSearch: (q) => { state.q = q; state.page = 1; save(); redraw(); } }),
+      filterChips(SHOP_FILTERS.map(([k, label]) => [k, t(label)]), state.status, (k) => { state.status = k; state.page = 1; save(); redraw(); })),
+    section({ flush: true }, list)));
+  fill(list, () => loadMerchants(true), keep);
 }
 
 /** An owner for a shop that has none (whoever may add shops may add their owners). */
@@ -1428,13 +1691,23 @@ function staffRoleText(u) {
   return menus.length ? `${roleLabel(u.role)}: ${menus.join(', ')}` : roleLabel(u.role);
 }
 
+const USER_FILTERS = [['', tk('ทั้งหมด')], ['active', tk('ใช้งาน')], ['disabled', tk('ปิดใช้งาน@@status')]];
+
 async function usersPage(ctx) {
   const list = h('div');
-  const reload = () => usersPage(ctx);
+  const { state, save } = listQuery(ctx, { status: '' }, { status: USER_FILTERS.map(([k]) => k) });
+  const reload = () => route(); // redrawn from the address, so the search and filter stay
+  let data = null;
+  const redraw = () => {
+    if (data) list.replaceChildren(draw(data));
+  };
   const editShopUsers = can('platform.users.edit');
   const addBtn = editShopUsers || isSuper() ? h('button', { class: 'btn primary', type: 'button', on: { click: () => addUserDialog(reload).catch(fail) } }, t('เพิ่มผู้ใช้')) : null;
   renderShell(ctx, pageFrame({ title: t('ผู้ใช้ทั้งหมด'), en: 'Users', actions: addBtn },
     h('p', { class: 'note', text: t('ทีมงานแพลตฟอร์มเห็นเฉพาะเมนูที่ได้รับสิทธิ์และต้องใช้ 2FA ทุกการกระทำถูกบันทึกใน log') }),
+    h('div', { class: 'toolbar' },
+      searchBox({ value: state.q, placeholder: t('ค้นหาชื่อ อีเมล หรือร้านค้า'), onSearch: (q) => { state.q = q; state.page = 1; save(); redraw(); } }),
+      filterChips(USER_FILTERS.map(([k, label]) => [k, t(label)]), state.status, (k) => { state.status = k; state.page = 1; save(); redraw(); })),
     list));
   const confirmThen = async (message, opts, fn) => {
     if (!(await confirmDialog(message, opts))) return;
@@ -1498,28 +1771,37 @@ async function usersPage(ctx) {
   };
   const table = (head, rows) => h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
     h('thead', null, h('tr', null, head.map((label) => h('th', { text: label })))), h('tbody', null, rows)));
-  fill(list, async () => {
-    const [users, merchants] = await Promise.all([api('/users'), loadMerchants()]);
-    return { users: users.data, names: new Map(merchants.map((m) => [m.id, m.name])) };
-  }, ({ users, names }) => {
-    const staff = users.filter((u) => u.kind !== 'shop');
-    const shop = users.filter((u) => u.kind === 'shop');
+  const draw = ({ users, names }) => {
+    const keep = (u) => (!state.status || u.status === state.status) && matches(state.q, u.name, u.email, u.kind === 'shop' ? names.get(u.merchant_id) : null);
+    const staff = users.filter((u) => u.kind !== 'shop' && keep(u));
+    const shop = users.filter((u) => u.kind === 'shop' && keep(u));
+    const filtered = Boolean(state.q || state.status);
+    const none = () => (state.q ? noMatch(state.q) : empty(t('ไม่มีผู้ใช้ในสถานะนี้')));
+    // shop staff can run long: they get pages; the platform team is a handful of people
+    const shopPage = localPage(shop, { state, save, redraw });
     return h('div', { class: 'stack' },
-      section({ title: t('ทีมงานแพลตฟอร์ม'), flush: true }, table([t('ชื่อ'), t('บทบาท'), '2FA', t('สถานะ'), t('เข้าระบบล่าสุด'), ''], staff.map((u) => h('tr', null,
+      section({ title: t('ทีมงานแพลตฟอร์ม'), flush: true }, !staff.length ? none() : table([t('ชื่อ'), t('บทบาท'), '2FA', t('สถานะ'), t('เข้าระบบล่าสุด'), ''], staff.map((u) => h('tr', null,
         h('td', null, h('div', { text: u.name }), h('div', { class: 'muted small', text: u.email })),
         h('td', { text: staffRoleText(u) }),
         h('td', null, badge(u.totp_enabled ? [t('เปิด'), 'b-ok'] : [t('ยังไม่ตั้ง'), 'b-wait'])),
         h('td', null, statusBadge(u)),
         h('td', { class: 'nowrap', text: whenFull(u.last_login_at) }),
         h('td', null, staffActions(u)))))),
-      section({ title: t('พนักงานร้าน'), flush: true }, shop.length ? table([t('ชื่อ'), t('ร้านค้า'), t('บทบาท'), '2FA', t('สถานะ'), t('เข้าระบบล่าสุด'), ''], shop.map((u) => h('tr', null,
+      section({ title: t('พนักงานร้าน'), flush: true }, shop.length ? [table([t('ชื่อ'), t('ร้านค้า'), t('บทบาท'), '2FA', t('สถานะ'), t('เข้าระบบล่าสุด'), ''], shopPage.rows.map((u) => h('tr', null,
         h('td', null, h('div', { text: u.name }), h('div', { class: 'muted small', text: u.email })),
         h('td', { text: names.get(u.merchant_id) ?? `#${u.merchant_id}` }),
         h('td', { text: roleLabel(u.role) }),
         h('td', null, badge(u.totp_enabled ? [t('เปิด'), 'b-ok'] : [t('ปิด'), ''])),
         h('td', null, statusBadge(u)),
         h('td', { class: 'nowrap', text: whenFull(u.last_login_at) }),
-        h('td', null, shopActions(u))))) : empty(t('ยังไม่มีพนักงานร้าน'))));
+        h('td', null, shopActions(u))))), shopPage.pager] : filtered ? none() : empty(t('ยังไม่มีพนักงานร้าน'))));
+  };
+  fill(list, async () => {
+    const [users, merchants] = await Promise.all([api('/users'), loadMerchants()]);
+    return { users: users.data, names: new Map(merchants.map((m) => [m.id, m.name])) };
+  }, (loaded) => {
+    data = loaded;
+    return draw(loaded);
   });
 }
 
@@ -1655,15 +1937,11 @@ function platformUserDialog(u, onDone) {
 }
 
 function unroutedPage(ctx) {
-  const list = h('div');
-  renderShell(ctx, pageFrame({ title: t('เงินเข้าที่ยังไม่ระบุร้าน'), en: 'Unrouted' },
-    h('div', { class: 'callout' },
-      h('strong', { text: t('แจ้งเตือนจาก ABA ในกลุ่ม Telegram ที่ยังไม่ได้ผูกกับบัญชีใด') }),
-      h('span', { text: t('ระบบเก็บไว้ครบแต่ยังไม่นับให้ร้านไหน เมื่อร้านผูกกลุ่มนั้นกับบัญชี ABA (ด้วยรหัสจับคู่) รายการทั้งหมดของกลุ่มจะย้ายไปที่บัญชีนั้นโดยอัตโนมัติ') })),
-    section({ flush: true }, list)));
-  fill(list, () => api('/unrouted'), ({ data }) => {
-    if (!data.length) return empty(t('ไม่มีรายการค้าง'), t('ทุกกลุ่มที่มีเงินเข้าถูกผูกกับบัญชีแล้ว'));
-    return h('ul', { class: 'rows' }, data.map((tx) => h('li', { class: 'rowi' },
+  const slot = h('div');
+  const query = listQuery(ctx);
+  const list = serverList(ctx, {
+    slot, url: '/unrouted', query,
+    renderItem: (tx) => h('li', { class: 'rowi' },
       h('div', { class: 'amt' }, money(tx.amount, tx.currency), h('small', { text: when(tx.received_at) })),
       h('div', { class: 'main-col' },
         h('div', { class: 'who', text: tx.payer_name || t('ไม่ทราบชื่อผู้จ่าย') }),
@@ -1672,8 +1950,16 @@ function unroutedPage(ctx) {
           h('span', null, tn('กลุ่ม {chat}', { chat: h('span', { class: 'mono', text: tx.tg_chat_id ?? '-' }) })),
           h('span', null, 'Trx ', h('span', { class: 'mono', text: tx.trx_id })))),
       h('div', { class: 'state' }, badge([t('ยังไม่ระบุร้าน'), 'b-err']),
-        can('platform.unrouted.edit') ? h('button', { class: 'btn sm', type: 'button', on: { click: () => moveTxDialog(tx).catch(fail) } }, t('ย้ายไปร้าน')) : null))));
+        can('platform.unrouted.edit') ? h('button', { class: 'btn sm', type: 'button', on: { click: () => moveTxDialog(tx).catch(fail) } }, t('ย้ายไปร้าน')) : null)),
+    emptyView: () => empty(t('ไม่มีรายการค้าง'), t('ทุกกลุ่มที่มีเงินเข้าถูกผูกกับบัญชีแล้ว')),
   });
+  renderShell(ctx, pageFrame({ title: t('เงินเข้าที่ยังไม่ระบุร้าน'), en: 'Unrouted' },
+    h('div', { class: 'callout' },
+      h('strong', { text: t('แจ้งเตือนจาก ABA ในกลุ่ม Telegram ที่ยังไม่ได้ผูกกับบัญชีใด') }),
+      h('span', { text: t('ระบบเก็บไว้ครบแต่ยังไม่นับให้ร้านไหน เมื่อร้านผูกกลุ่มนั้นกับบัญชี ABA (ด้วยรหัสจับคู่) รายการทั้งหมดของกลุ่มจะย้ายไปที่บัญชีนั้นโดยอัตโนมัติ') })),
+    h('div', { class: 'toolbar' }, searchBox({ value: query.state.q, placeholder: t('ค้นหา Trx ID, ชื่อผู้จ่าย หรือยอดเงิน'), onSearch: (q) => list.search(q) })),
+    section({ flush: true }, slot)));
+  list.load();
 }
 
 const ACTIONS = {
@@ -2056,11 +2342,9 @@ const crumbFor = (ctx) => (isPlatformSide()
   : null);
 
 function merchantOverview(ctx) {
-  const ledger = h('div');
   const attn = h('div');
   const setup = h('div');
   const latest = h('div');
-  const chartSlot = h('div');
   const soundBtn = h('button', { class: 'btn sm quiet', type: 'button', 'aria-pressed': String(S.sound) }, S.sound ? t('เสียงแจ้งเตือน: เปิด') : t('เสียงแจ้งเตือน: ปิด'));
   soundBtn.addEventListener('click', () => {
     S.sound = !S.sound;
@@ -2071,31 +2355,32 @@ function merchantOverview(ctx) {
   });
   const live = h('span', { class: 'live on' }, h('i'), h('span', { text: t('อัปเดตอัตโนมัติ') }));
   const renameBtn = can('merchant.manage') ? h('button', { class: 'btn sm', type: 'button', on: { click: () => renameMerchant(ctx.merchant) } }, t('แก้ชื่อร้าน')) : null;
+  const dash = dashboardView({ url: `${ctx.base}/dashboard`, withRange: can('reports.view') });
+  const today = section({ title: t('สถานะวันนี้'), en: 'Today' }, attn);
   renderShell(ctx, pageFrame({ title: ctx.merchant.name, sub: t('ภาพรวม · {code}', { code: ctx.merchant.code }), crumb: crumbFor(ctx), actions: [live, can('transactions.view') ? soundBtn : null, renameBtn] },
     setup,
-    h('div', { class: 'split' },
-      section({ title: t('เงินเข้า'), en: 'Received' }, ledger),
-      section({ title: t('สถานะวันนี้'), en: 'Today' }, attn)),
-    can('transactions.view') ? section({ title: t('เงินเข้าล่าสุด'), en: 'Latest', flush: true, aside: h('a', { href: `#${ctx.base}/transactions` }, t('ดูทั้งหมด')) }, latest) : null,
-    can('reports.view') ? section({ title: t('แนวโน้ม 30 วัน'), en: 'Trend' }, chartSlot) : null));
+    dash.tools,
+    dash.body,
+    can('transactions.view')
+      ? h('div', { class: 'split' }, section({ title: t('เงินเข้าล่าสุด'), en: 'Latest', flush: true, aside: h('a', { href: `#${ctx.base}/transactions` }, t('ดูทั้งหมด')) }, latest), today)
+      : today));
 
   setupChecklist(ctx, setup);
   let lastTopId = null;
   const refresh = (again = false) => {
-    fill(ledger, () => api(`${ctx.base}/summary`), ({ data }) => {
-      attn.replaceChildren(attention([
+    fill(attn, () => api(`${ctx.base}/summary`), ({ data }) => {
+      if (!data.requests.pending && !data.requests.paid_today && !data.flagged_today && !data.unlinked_today) {
+        return h('p', { class: 'callout', text: t('วันนี้ยังไม่มีความเคลื่อนไหว') });
+      }
+      return attention([
         { n: data.requests.pending, tone: 'warn', text: t('คำขอชำระเงินที่รอลูกค้าจ่าย'), href: can('payments.view') ? `${ctx.base}/payments` : null },
         { n: data.requests.paid_today, text: t('order ที่ชำระแล้ววันนี้') },
         { n: data.flagged_today, tone: 'err', text: t('รายการที่ต้องตรวจ (ชื่อร้านไม่ตรงกับบัญชี)'), hint: t('ไม่ถูกจับคู่อัตโนมัติ ตรวจแล้วกด "ตรวจแล้ว" หรือ "ผูกกับ order" ในหน้าเงินเข้า') },
         { n: data.unlinked_today, text: t('เงินเข้าวันนี้ที่ไม่ได้มาจากคำขอชำระเงิน'), hint: t('เช่น ลูกค้าสแกน QR ร้านโดยตรง') },
-      ]));
-      if (!data.requests.pending && !data.requests.paid_today && !data.flagged_today && !data.unlinked_today) {
-        attn.replaceChildren(h('p', { class: 'callout', text: t('วันนี้ยังไม่มีความเคลื่อนไหว') }));
-      }
-      return moneyLedger(data);
+      ]);
     }, { refresh: again });
     if (can('transactions.view')) {
-      fill(latest, () => api(`${ctx.base}/transactions?limit=10`), ({ data }) => {
+      fill(latest, () => api(`${ctx.base}/transactions?page_size=10`), ({ data }) => {
         if (!data.length) return empty(t('ยังไม่มีเงินเข้า'), t('เมื่อลูกค้าจ่ายผ่าน KHQR รายการจะขึ้นที่นี่ภายในไม่กี่วินาที'));
         const fresh = lastTopId == null ? new Set() : new Set(data.filter((row) => row.id > lastTopId).map((row) => row.id));
         if (fresh.size) chime();
@@ -2105,11 +2390,10 @@ function merchantOverview(ctx) {
     }
   };
   refresh();
-  if (can('reports.view')) {
-    const range = rangeOf('30d');
-    fill(chartSlot, () => api(`${ctx.base}/daily?from=${range.from}&to=${range.to}`), ({ rows }) => charts(rows, range));
-  }
-  ctx.every(10_000, () => refresh(true));
+  ctx.every(10_000, () => {
+    refresh(true);
+    dash.refresh();
+  });
 }
 
 /** First-run guide: shown until the merchant can take payments through its website. */
@@ -2139,121 +2423,290 @@ async function setupChecklist(ctx, slot) {
   }
 }
 
-function listPager({ slot, load, renderItem, emptyView, wrapClass = 'rows' }) {
-  let before = null;
-  const list = h('ul', { class: wrapClass });
-  const more = h('button', { class: 'btn sm', type: 'button' }, t('โหลดเพิ่ม'));
-  const moreBox = h('div', { class: 'more', hidden: true }, more);
-  const page = async (first) => {
-    busy(more, true);
+// ---------- long lists: search, filters and pages ----------
+
+/**
+ * A list page's filters, search and page live in the address (#/path?status=…&q=…&page=2), so a redraw after an
+ * action, a reload or a copied link shows the same rows. Saved with replaceState: typing never redraws the page.
+ * allowed: the values a filter may take (anything else in the address falls back to the default).
+ */
+function listQuery(ctx, defaults = {}, allowed = {}) {
+  const state = { ...defaults, q: '', page: 1 };
+  for (const key of Object.keys(state)) {
+    const v = ctx.query.get(key);
+    if (v == null) continue;
+    if (key === 'page') state.page = Math.max(1, Number.parseInt(v, 10) || 1);
+    else if (!allowed[key] || allowed[key].includes(v)) state[key] = v.trim().slice(0, 100);
+  }
+  const save = () => {
+    if (!ctx.alive()) return;
+    const qs = new URLSearchParams();
+    for (const [key, v] of Object.entries(state)) {
+      if (v !== '' && v !== (key === 'page' ? 1 : defaults[key])) qs.set(key, String(v));
+    }
+    const tail = qs.toString();
+    history.replaceState(history.state, '', `#${ctx.path}${tail ? `?${tail}` : ''}`);
+  };
+  return { state, save };
+}
+
+function setPageSize(n) {
+  S.pageSize = n;
+  localStorage.setItem('console.pageSize', String(n));
+}
+
+/** Brings the top of a list back into view after a page change (below the sticky top bar). */
+function scrollToList(el) {
+  const top = el.getBoundingClientRect().top;
+  if (top < 72) window.scrollTo({ top: Math.max(0, top + window.scrollY - 84) });
+}
+
+/** "26–50 of 63", page numbers (first, last and around the current one), and the page size. */
+function pager({ page, pageSize, total, onPage, onSize }) {
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  const from = total ? (page - 1) * pageSize + 1 : 0;
+  const to = Math.min(total, page * pageSize);
+  const shown = [...new Set([1, page - 1, page, page + 1, pages])].filter((p) => p >= 1 && p <= pages).sort((a, b) => a - b);
+  const nums = [];
+  shown.forEach((p, i) => {
+    if (i && p - shown[i - 1] > 1) nums.push(h('span', { class: 'pg-gap', 'aria-hidden': 'true', text: '…' }));
+    nums.push(h('button', {
+      class: 'pg', type: 'button', 'aria-current': p === page ? 'page' : null, 'aria-label': t('หน้า {n}', { n: p }), on: { click: () => onPage(p) },
+    }, String(p)));
+  });
+  const step = (p, label, aria) => h('button', { class: 'pg', type: 'button', disabled: p < 1 || p > pages, 'aria-label': aria, on: { click: () => onPage(p) } }, label);
+  const size = h('select', { class: 'inp', 'aria-label': t('จำนวนต่อหน้า'), on: { change: (e) => onSize(Number(e.target.value)) } },
+    PAGE_SIZES.map((n) => h('option', { value: n, text: String(n), selected: n === pageSize })));
+  return h('nav', { class: 'pager', 'aria-label': t('เปลี่ยนหน้า') },
+    h('span', { class: 'pager-info', text: t('{from}–{to} จาก {total}', { from: int(from), to: int(to), total: int(total) }) }),
+    pages > 1 ? h('div', { class: 'pager-pages' }, step(page - 1, '‹', t('หน้าก่อน')), nums, step(page + 1, '›', t('หน้าถัดไป'))) : null,
+    total > PAGE_SIZES[0] ? h('label', { class: 'pager-size' }, h('span', { text: t('ต่อหน้า') }), size) : null);
+}
+
+/** Search box: searches 300 ms after typing stops; Enter searches at once, Esc clears. */
+function searchBox({ value = '', placeholder, onSearch }) {
+  const inp = h('input', { class: 'inp', type: 'search', value, placeholder, maxlength: 100, autocomplete: 'off', spellcheck: 'false', 'aria-label': placeholder });
+  let timer = null;
+  let last = value.trim();
+  const run = () => {
+    clearTimeout(timer);
+    const v = inp.value.trim();
+    if (v === last) return;
+    last = v;
+    onSearch(v);
+  };
+  inp.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(run, 300);
+  });
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      run();
+    } else if (e.key === 'Escape' && inp.value) {
+      e.preventDefault();
+      inp.value = '';
+      run();
+    }
+  });
+  return h('div', { class: 'search' }, icon('search'), inp);
+}
+
+/** Status chips; the pressed one follows the pick. */
+function filterChips(options, value, onPick) {
+  const group = h('div', { class: 'chips', role: 'group', 'aria-label': t('สถานะ') });
+  for (const [key, label] of options) {
+    group.append(h('button', {
+      class: 'chip', type: 'button', 'aria-pressed': String(value === key), 'data-k': key,
+      on: {
+        click: () => {
+          for (const c of group.children) c.setAttribute('aria-pressed', String(c.dataset.k === key));
+          onPick(key);
+        },
+      },
+    }, label));
+  }
+  return group;
+}
+
+const noMatch = (q) => empty(t('ไม่พบรายการที่ตรงกับ "{q}"', { q }), t('ลองคำค้นอื่น หรือเปลี่ยนตัวกรอง'));
+
+/**
+ * A list paged and searched on the server ({ data, total, page, page_size }), drawn into slot with its pager.
+ * A page past the end (the list shrank since, or an old link) falls back to the last page.
+ */
+function serverList(ctx, { slot, url, query, params = () => new URLSearchParams(), renderItem, emptyView, wrapClass = 'rows' }) {
+  const { state, save } = query;
+  let seq = 0;
+  const load = async () => {
+    const mine = ++seq;
+    if (slot.firstChild && !slot.querySelector('.skel')) slot.classList.add('loading');
+    else slot.replaceChildren(skeleton());
     try {
-      const rows = await load(first ? null : before);
-      if (first) {
-        list.replaceChildren();
-        slot.replaceChildren(rows.length ? h('div', null, list, moreBox) : emptyView());
+      const qs = params();
+      qs.set('page', String(state.page));
+      qs.set('page_size', String(S.pageSize));
+      if (state.q) qs.set('q', state.q);
+      const r = await api(`${url}?${qs}`);
+      if (mine !== seq || !ctx.alive()) return;
+      const pages = Math.max(1, Math.ceil(r.total / S.pageSize));
+      if (state.page > pages) {
+        state.page = pages;
+        save();
+        if (r.total > 0) return load();
       }
-      for (const r of rows) list.append(renderItem(r));
-      before = rows.length ? rows[rows.length - 1].row_id ?? rows[rows.length - 1].id : before;
-      moreBox.hidden = rows.length < 50;
+      slot.replaceChildren(!r.data.length ? (state.q ? noMatch(state.q) : emptyView())
+        : h('div', null, h('ul', { class: wrapClass }, r.data.map(renderItem)), pager({
+          page: state.page, pageSize: S.pageSize, total: r.total,
+          onPage: (p) => {
+            state.page = p;
+            save();
+            load().then(() => scrollToList(slot));
+          },
+          onSize: (n) => {
+            setPageSize(n);
+            state.page = 1;
+            save();
+            load();
+          },
+        })));
     } catch (err) {
-      if (!err.handled) (first ? slot.replaceChildren(errorBox(err, () => page(true))) : fail(err));
+      if (mine === seq && !err.handled) slot.replaceChildren(errorBox(err, () => load()));
     } finally {
-      busy(more, false);
+      if (mine === seq) slot.classList.remove('loading');
     }
   };
-  more.addEventListener('click', () => page(false));
-  return { reload: () => {
-    slot.replaceChildren(skeleton());
-    return page(true);
-  } };
+  return {
+    /** Draws the page in the address (first draw). */
+    load,
+    /** Filters changed: back to page 1. */
+    reload: () => {
+      state.page = 1;
+      save();
+      return load();
+    },
+    search: (q) => {
+      if (!ctx.alive()) return null;
+      state.q = q;
+      state.page = 1;
+      save();
+      return load();
+    },
+  };
 }
+
+/** Pages for a list already in the browser (shops, users): the rows to draw and the pager under them. */
+function localPage(rows, { state, save, redraw }) {
+  const pages = Math.max(1, Math.ceil(rows.length / S.pageSize));
+  if (state.page > pages) {
+    state.page = pages;
+    save();
+  }
+  const start = (state.page - 1) * S.pageSize;
+  return {
+    rows: rows.slice(start, start + S.pageSize),
+    pager: rows.length ? pager({
+      page: state.page, pageSize: S.pageSize, total: rows.length,
+      onPage: (p) => {
+        state.page = p;
+        save();
+        redraw();
+      },
+      onSize: (n) => {
+        setPageSize(n);
+        state.page = 1;
+        save();
+        redraw();
+      },
+    }) : null,
+  };
+}
+/** Case-insensitive "contains" over a few fields; an empty search matches everything. */
+const matches = (q, ...fields) => !q || fields.some((f) => String(f ?? '').toLocaleLowerCase().includes(q.toLocaleLowerCase()));
 
 async function accountOptions(ctx) {
   if (!can('accounts.view')) return [];
   return (await api(`${ctx.base}/accounts`)).data;
 }
 
+const TX_FILTERS = [['all', tk('ทั้งหมด')], ['linked', tk('ผูก order แล้ว')], ['unlinked', tk('ยังไม่ผูก order')], ['flagged', tk('ต้องตรวจ')], ['reviewed', tk('ตรวจแล้ว@@status')]];
+const REQUEST_FILTERS = [['', tk('ทั้งหมด')], ['pending', tk('รอจ่าย')], ['paid', tk('ชำระแล้ว')], ['expired', tk('หมดอายุ')], ['cancelled', tk('ยกเลิก@@status')]];
+
+/** The account filter (only when the shop has more than one account). */
+function accountSelect(accounts, value, onPick) {
+  if (accounts.length < 2) return null;
+  return h('select', { class: 'inp', 'aria-label': t('บัญชี'), on: { change: (e) => onPick(e.target.value) } },
+    h('option', { value: '', text: t('ทุกบัญชี') }), accounts.map((a) => h('option', { value: a.id, text: a.label, selected: String(a.id) === value })));
+}
+
 async function transactionsPage(ctx) {
   const slot = h('div');
-  const filters = { status: 'all', account: '' };
-  const qs = () => {
+  const query = listQuery(ctx, { status: 'all', account: '' }, { status: TX_FILTERS.map(([k]) => k) });
+  const { state } = query;
+  const params = () => {
     const r = currentRange();
-    const q = new URLSearchParams({ status: filters.status, from: r.from, to: r.to });
-    if (filters.account) q.set('account_id', filters.account);
+    const q = new URLSearchParams({ status: state.status, from: r.from, to: r.to });
+    if (/^\d+$/.test(state.account)) q.set('account_id', state.account);
     return q;
   };
-  const pager = listPager({
-    slot,
-    load: async (before) => {
-      const q = qs();
-      if (before) q.set('before_id', before);
-      return (await api(`${ctx.base}/transactions?${q}`)).data;
-    },
+  const list = serverList(ctx, {
+    slot, url: `${ctx.base}/transactions`, query, params,
     renderItem: (row) => txRow(row, { mid: ctx.mid }),
     emptyView: () => empty(t('ไม่มีรายการในช่วงนี้'), t('ลองเปลี่ยนช่วงวันที่หรือตัวกรอง')),
   });
+  // the export takes what the screen finds: range, filters and search, every page
   const csv = can('transactions.export') ? h('a', { class: 'btn', href: '#', download: '' }, t('ส่งออก CSV')) : null;
-  const reload = () => {
-    if (csv) csv.href = `/admin/api${ctx.base}/transactions.csv?${qs()}`;
-    pager.reload();
+  const syncCsv = () => {
+    if (!csv) return;
+    const q = params();
+    if (state.q) q.set('q', state.q);
+    csv.href = `/admin/api${ctx.base}/transactions.csv?${q}`;
   };
-  const statusChips = [['all', t('ทั้งหมด')], ['linked', t('ผูก order แล้ว')], ['unlinked', t('ยังไม่ผูก order')], ['flagged', t('ต้องตรวจ')], ['reviewed', t('ตรวจแล้ว@@status')]].map(([key, label]) =>
-    h('button', {
-      class: 'chip', type: 'button', 'aria-pressed': String(filters.status === key), 'data-k': key,
-      on: {
-        click: (e) => {
-          filters.status = key;
-          for (const c of e.currentTarget.parentElement.children) c.setAttribute('aria-pressed', String(c.dataset.k === key));
-          reload();
-        },
-      },
-    }, label));
+  const reload = () => {
+    syncCsv();
+    list.reload();
+  };
   const accounts = await accountOptions(ctx).catch(() => []);
   if (!ctx.alive()) return;
-  const accountSel = accounts.length > 1 ? h('select', { class: 'inp', 'aria-label': t('บัญชี'), on: { change: (e) => { filters.account = e.target.value; reload(); } } },
-    h('option', { value: '', text: t('ทุกบัญชี') }), accounts.map((a) => h('option', { value: a.id, text: a.label }))) : null;
   renderShell(ctx, pageFrame({ title: t('เงินเข้า'), en: 'Transactions', crumb: crumbFor(ctx), actions: csv },
     rangePicker(reload),
-    h('div', { class: 'toolbar' }, h('div', { class: 'chips', role: 'group', 'aria-label': t('สถานะ') }, statusChips), h('span', { class: 'spacer' }), accountSel),
+    h('div', { class: 'toolbar' },
+      searchBox({ value: state.q, placeholder: t('ค้นหา Trx ID, ชื่อผู้จ่าย, order หรือยอดเงิน'), onSearch: (q) => { list.search(q); syncCsv(); } }),
+      filterChips(TX_FILTERS.map(([k, label]) => [k, t(label)]), state.status, (k) => { state.status = k; reload(); }),
+      h('span', { class: 'spacer' }),
+      accountSelect(accounts, state.account, (v) => { state.account = v; reload(); })),
     section({ flush: true }, slot)));
-  reload();
+  syncCsv();
+  list.load();
 }
 
 async function paymentsPage(ctx) {
   const slot = h('div');
-  const filters = { status: '', account: '' };
-  const pager = listPager({
-    slot,
-    load: async (before) => {
+  const query = listQuery(ctx, { status: '', account: '' }, { status: REQUEST_FILTERS.map(([k]) => k) });
+  const { state } = query;
+  const list = serverList(ctx, {
+    slot, url: `${ctx.base}/payments`, query,
+    params: () => {
       const q = new URLSearchParams();
-      if (filters.status) q.set('status', filters.status);
-      if (filters.account) q.set('account_id', filters.account);
-      if (before) q.set('before_id', before);
-      return (await api(`${ctx.base}/payments?${q}`)).data;
+      if (state.status) q.set('status', state.status);
+      if (/^\d+$/.test(state.account)) q.set('account_id', state.account);
+      return q;
     },
     renderItem: (p) => paymentRow(p, ctx.mid),
-    emptyView: () => empty(t('ยังไม่มีคำขอชำระเงิน'), t('คำขอถูกสร้างจากเว็บไซต์ของร้านผ่าน API เท่านั้น ดูวิธีเชื่อมต่อในหน้า "เชื่อมต่อเว็บไซต์"')),
+    emptyView: () => (state.status || state.account ? empty(t('ไม่มีคำขอในสถานะนี้'), t('ลองเปลี่ยนตัวกรอง'))
+      : empty(t('ยังไม่มีคำขอชำระเงิน'), t('คำขอถูกสร้างจากเว็บไซต์ของร้านผ่าน API เท่านั้น ดูวิธีเชื่อมต่อในหน้า "เชื่อมต่อเว็บไซต์"'))),
   });
-  const chips = [['', t('ทั้งหมด')], ['pending', t('รอจ่าย')], ['paid', t('ชำระแล้ว')], ['expired', t('หมดอายุ')], ['cancelled', t('ยกเลิก@@status')]].map(([key, label]) =>
-    h('button', {
-      class: 'chip', type: 'button', 'aria-pressed': String(filters.status === key), 'data-k': key,
-      on: {
-        click: (e) => {
-          filters.status = key;
-          for (const c of e.currentTarget.parentElement.children) c.setAttribute('aria-pressed', String(c.dataset.k === key));
-          pager.reload();
-        },
-      },
-    }, label));
   const accounts = await accountOptions(ctx).catch(() => []);
   if (!ctx.alive()) return;
-  const accountSel = accounts.length > 1 ? h('select', { class: 'inp', 'aria-label': t('บัญชี'), on: { change: (e) => { filters.account = e.target.value; pager.reload(); } } },
-    h('option', { value: '', text: t('ทุกบัญชี') }), accounts.map((a) => h('option', { value: a.id, text: a.label }))) : null;
   renderShell(ctx, pageFrame({ title: t('คำขอชำระเงิน'), en: 'Payment requests', crumb: crumbFor(ctx) },
     h('p', { class: 'note', text: t('แต่ละคำขอมียอดที่ไม่ซ้ำกับคำขออื่นที่รอจ่ายในบัญชีเดียวกัน (ปรับไม่กี่เซ็นต์) ระบบจึงรู้ว่าเงินที่เข้ามาเป็นของ order ไหนโดยไม่ต้องใช้สลิป') }),
-    h('div', { class: 'toolbar' }, h('div', { class: 'chips', role: 'group', 'aria-label': t('สถานะ') }, chips), h('span', { class: 'spacer' }), accountSel),
+    h('div', { class: 'toolbar' },
+      searchBox({ value: state.q, placeholder: t('ค้นหาเลข order, รหัสคำขอ, รหัสลูกค้า หรือยอดเงิน'), onSearch: (q) => list.search(q) }),
+      filterChips(REQUEST_FILTERS.map(([k, label]) => [k, t(label)]), state.status, (k) => { state.status = k; list.reload(); }),
+      h('span', { class: 'spacer' }),
+      accountSelect(accounts, state.account, (v) => { state.account = v; list.reload(); })),
     section({ flush: true }, slot)));
-  pager.reload();
+  list.load();
 }
 
 function merchantReports(ctx) {

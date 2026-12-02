@@ -399,7 +399,7 @@ test('reviewing a flagged payment takes it off the review list', async (t) => {
   const owner = await ownerOf(A);
   const flaggedBefore = (await P.reports.summary(A.m.id)).flagged_today;
   const { trx } = await P.notify(A.acct.chatId, { amount: '6.66', shop: 'OTHER NAME' });
-  const list = async (status) => (await owner.get(`/m/${A.m.id}/transactions?status=${status}&limit=200`)).json().data;
+  const list = async (status) => (await owner.get(`/m/${A.m.id}/transactions?status=${status}&page_size=100`)).json().data;
   assert.ok((await list('flagged')).some((x) => x.trx_id === trx));
   assert.equal((await P.reports.summary(A.m.id)).flagged_today, flaggedBefore + 1);
   const url = `/m/${A.m.id}/transactions/${trx}/review`;
@@ -422,7 +422,7 @@ test('only the superadmin moves a payment, never a linked one', async (t) => {
   assert.equal((await owner.send('POST', `/transactions/${trx}/move`, body)).statusCode, 403);
   const moved = await root.send('POST', `/transactions/${trx}/move`, body);
   assert.equal(moved.statusCode, 200, moved.body);
-  const txs = (await owner.get(`/m/${A.m.id}/transactions?limit=200`)).json().data;
+  const txs = (await owner.get(`/m/${A.m.id}/transactions?page_size=100`)).json().data;
   assert.ok(txs.some((x) => x.trx_id === trx));
   const [row] = await P.audit.list({ action: 'transaction.moved' });
   assert.deepEqual(row.changes.merchant_id, [null, A.m.id]);
