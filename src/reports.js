@@ -7,6 +7,20 @@ import { searchSql } from './search.js';
  */
 const needsReview = (alias = '') => `${alias}review_flag IS NOT NULL AND ${alias}reviewed_at IS NULL AND ${alias}intent_id IS NULL`;
 
+/** Received money in one SELECT: all, matched to an order, not matched. */
+const RECEIVED_SQL = `COUNT(*) AS received_count, SUM(amount) AS received_total,
+  SUM(intent_id IS NOT NULL) AS matched_count, SUM(IF(intent_id IS NOT NULL, amount, 0)) AS matched_total,
+  SUM(intent_id IS NULL) AS unmatched_count, SUM(IF(intent_id IS NULL, amount, 0)) AS unmatched_total`;
+const sumOf = (v) => (v == null ? '0.00' : String(v));
+const receivedOf = (row) => ({
+  received: { count: Number(row?.received_count ?? 0), total: sumOf(row?.received_total) },
+  matched: { count: Number(row?.matched_count ?? 0), total: sumOf(row?.matched_total) },
+  unmatched: { count: Number(row?.unmatched_count ?? 0), total: sumOf(row?.unmatched_total) },
+});
+const requestsOf = (row) => ({ created: Number(row?.created ?? 0), paid: Number(row?.paid ?? 0) });
+/** Amount ranges of the Amounts report, per currency (the last range is open). */
+const AMOUNT_EDGES = { USD: [0, 5, 10, 20, 50, 100, 500, 1000], KHR: [0, 10_000, 20_000, 50_000, 100_000, 500_000, 1_000_000] };
+
 export { DayRangeError as ReportError };
 
 /** Read models for the console: overviews, daily reports, transaction lists and CSV export. merchantId null = all. */
@@ -185,6 +199,193 @@ export class Reports {
       [r.fromTs, r.toTs, ...s.params],
     );
     return { range: { from: r.from, to: r.to }, rows: rows.map((x) => ({ ...x, count: Number(x.count), linked_count: Number(x.linked_count) })) };
+  }
+
+  // ---------- report pages (daily, monthly, statement, amounts) ----------
+
+  /** The range of the same length just before r (for "vs the previous period"). */
+  #previous(r) {
+    const days = (Date.parse(`${r.to}T00:00:00Z`) - Date.parse(`${r.from}T00:00:00Z`)) / 86_400_000 + 1;
+    const dayAt = (ms) => new Date(ms).toISOString().slice(0, 10);
+    const start = Date.parse(`${r.from}T00:00:00Z`);
+    return dayRange(dayAt(start - days * 86_400_000), dayAt(start - 86_400_000));
+  }
+
+  /** Currencies with received payments or requests in the range (for the currency switch), USD before KHR. */
+  async #currencies(merchantId, r) {
+    const s = this.#scope(merchantId);
+    const rows = await this.pool.query(
+      `SELECT currency FROM ${this.t.tx} WHERE received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL${s.sql}
+       UNION SELECT currency FROM ${this.t.intents} WHERE created_at >= ? AND created_at < ?${s.sql}`,
+      [r.fromTs, r.toTs, ...s.params, r.fromTs, r.toTs, ...s.params],
+    );
+    return rows.map((x) => x.currency).sort().reverse();
+  }
+
+  /** Received payments by group (or in all when group is null), currency only, shops' payments only. */
+  #received(r, { merchantId, currency, group = null }) {
+    const s = this.#scope(merchantId);
+    return this.pool.query(
+      `SELECT ${group ? `${group} AS gid, ` : ''}${RECEIVED_SQL} FROM ${this.t.tx}
+        WHERE received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL AND currency = ?${s.sql}${group ? ` GROUP BY ${group}` : ''}`,
+      [r.fromTs, r.toTs, currency, ...s.params],
+    );
+  }
+
+  /** Requests created in the range by group (or in all), currency only. */
+  #requested(r, { merchantId, currency, group = null }) {
+    const s = this.#scope(merchantId);
+    return this.pool.query(
+      `SELECT ${group ? `${group} AS gid, ` : ''}COUNT(*) AS created, SUM(status = 'paid') AS paid FROM ${this.t.intents}
+        WHERE created_at >= ? AND created_at < ? AND currency = ?${s.sql}${group ? ` GROUP BY ${group}` : ''}`,
+      [r.fromTs, r.toTs, currency, ...s.params],
+    );
+  }
+
+  /**
+   * Daily report: the range's received money (matched / not matched) and requests, one row per ABA account of the
+   * shop, or per shop with activity on the platform, against the same-length period before.
+   */
+  async reportDaily({ merchantId = null, from, to, currency = null }) {
+    const r = this.range(from, to);
+    const prev = this.#previous(r);
+    const currencies = await this.#currencies(merchantId, r);
+    const cur = currency ?? currencies[0] ?? 'USD';
+    const group = merchantId == null ? 'merchant_id' : 'account_id';
+    const q = { merchantId, currency: cur };
+    const [now, before, reqs, [tNow], [tPrev], [tReq]] = await Promise.all([
+      this.#received(r, { ...q, group }), this.#received(prev, { ...q, group }), this.#requested(r, { ...q, group }),
+      this.#received(r, q), this.#received(prev, q), this.#requested(r, q),
+    ]);
+    let groups;
+    if (merchantId == null) {
+      const ids = [...new Set([...now, ...before, ...reqs].map((x) => x.gid).filter((x) => x != null))];
+      groups = ids.length ? await this.pool.query(`SELECT id, name, code FROM ${this.t.merchants} WHERE id IN (${ids.map(() => '?').join(', ')})`, ids) : [];
+    } else {
+      groups = await this.pool.query(`SELECT id, label AS name FROM ${this.t.accounts} WHERE merchant_id = ? ORDER BY id`, [merchantId]);
+    }
+    const of = (list, id) => list.find((x) => x.gid === id);
+    const rows = groups.map((g) => ({
+      id: g.id, name: g.name, ...(g.code ? { code: g.code } : {}),
+      ...receivedOf(of(now, g.id)), requests: requestsOf(of(reqs, g.id)), prev_received_total: sumOf(of(before, g.id)?.received_total),
+    })).sort((a, b) => Number(b.received.total) - Number(a.received.total) || a.name.localeCompare(b.name));
+    return {
+      range: { from: r.from, to: r.to }, previous: { from: prev.from, to: prev.to }, currency: cur, currencies, rows,
+      totals: { ...receivedOf(tNow), requests: requestsOf(tReq), prev_received_total: sumOf(tPrev?.received_total) },
+    };
+  }
+
+  /** Monthly report: every day of the month (YYYY-MM, default this month), and the days elapsed for averages. */
+  async reportMonthly({ merchantId = null, month = null, currency = null }) {
+    const today = new Date(Date.now() + this.tz * 60_000).toISOString().slice(0, 10);
+    const m = month ?? today.slice(0, 7);
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(m)) throw new DayRangeError('เดือนต้องเป็นรูปแบบ YYYY-MM');
+    const [y, mo] = m.split('-').map(Number);
+    const last = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+    const r = dayRange(`${m}-01`, `${m}-${String(last).padStart(2, '0')}`);
+    const currencies = await this.#currencies(merchantId, r);
+    const cur = currency ?? currencies[0] ?? 'USD';
+    const q = { merchantId, currency: cur };
+    const [recv, reqs, [tRecv], [tReq]] = await Promise.all([
+      this.#received(r, { ...q, group: "DATE_FORMAT(received_at, '%Y-%m-%d')" }),
+      this.#requested(r, { ...q, group: "DATE_FORMAT(created_at, '%Y-%m-%d')" }),
+      this.#received(r, q), this.#requested(r, q),
+    ]);
+    const days = [];
+    for (let d = 1; d <= last; d++) {
+      const day = `${m}-${String(d).padStart(2, '0')}`;
+      days.push({ day, ...receivedOf(recv.find((x) => x.gid === day)), requests: requestsOf(reqs.find((x) => x.gid === day)) });
+    }
+    const daysElapsed = m < today.slice(0, 7) ? last : m === today.slice(0, 7) ? Number(today.slice(8, 10)) : 0;
+    return { month: m, range: { from: r.from, to: r.to }, currency: cur, currencies, days, days_elapsed: daysElapsed, totals: { ...receivedOf(tRecv), requests: requestsOf(tReq) } };
+  }
+
+  /**
+   * Statement: received payments with the running total of the period (before and after each one), newest first
+   * on screen (oldestFirst for the CSV). shopId: the platform's shop filter.
+   */
+  async reportStatement({ merchantId = null, shopId = null, accountId = null, from, to, currency = null, page = 1, pageSize = 50, oldestFirst = false, limit = null }) {
+    const r = this.range(from, to);
+    const scopeId = merchantId ?? shopId;
+    const currencies = await this.#currencies(scopeId, r);
+    const cur = currency ?? currencies[0] ?? 'USD';
+    const where = ['x.received_at >= ?', 'x.received_at < ?', 'x.merchant_id IS NOT NULL', 'x.currency = ?'];
+    const params = [r.fromTs, r.toTs, cur];
+    if (scopeId != null) {
+      where.push('x.merchant_id = ?');
+      params.push(scopeId);
+    }
+    if (accountId) {
+      where.push('x.account_id = ?');
+      params.push(accountId);
+    }
+    const w = where.join(' AND ');
+    const [{ n, total }] = await this.pool.query(`SELECT COUNT(*) AS n, SUM(x.amount) AS total FROM ${this.t.tx} x WHERE ${w}`, params);
+    const dir = oldestFirst ? 'ASC' : 'DESC';
+    const rows = await this.pool.query(
+      `SELECT s.*, s.running - s.amount AS balance_before, s.running AS balance_after FROM (
+         SELECT x.id, x.trx_id, x.amount, x.currency, x.received_at, x.intent_id, x.review_flag, x.reviewed_at,
+                x.claimed_ref, x.merchant_id, m.name AS merchant_name, a.label AS account_label, i.customer_ref, i.public_id AS order_id,
+                SUM(x.amount) OVER (ORDER BY x.received_at, x.id) AS running
+           FROM ${this.t.tx} x
+           LEFT JOIN ${this.t.merchants} m ON m.id = x.merchant_id
+           LEFT JOIN ${this.t.accounts} a ON a.id = x.account_id
+           LEFT JOIN ${this.t.intents} i ON i.id = x.intent_id
+          WHERE ${w}) s
+        ORDER BY s.received_at ${dir}, s.id ${dir} LIMIT ? OFFSET ?`,
+      [...params, limit ?? pageSize, limit ? 0 : (page - 1) * pageSize],
+    );
+    return {
+      range: { from: r.from, to: r.to }, currency: cur, currencies, total: Number(n), sum: sumOf(total),
+      rows: rows.map(({ running: _r, ...x }) => ({
+        ...x, balance_before: sumOf(x.balance_before), balance_after: sumOf(x.balance_after),
+        received_at: dbTimeToIso(x.received_at, this.tz), reviewed_at: dbTimeToIso(x.reviewed_at, this.tz),
+      })),
+    };
+  }
+
+  /**
+   * Amounts: requests (kind 'requests', by price and outcome) or received payments (kind 'received', by amount and
+   * match) grouped by amount: totals, ranges (per currency) and the 20 most frequent amounts.
+   */
+  async reportAmounts({ merchantId = null, shopId = null, from, to, currency = null, kind = 'requests' }) {
+    const r = this.range(from, to);
+    const scopeId = merchantId ?? shopId;
+    const currencies = await this.#currencies(scopeId, r);
+    const cur = currency ?? currencies[0] ?? 'USD';
+    const s = this.#scope(scopeId);
+    const keys = kind === 'received' ? ['matched', 'unmatched', 'review'] : ['paid', 'cancelled', 'expired', 'pending'];
+    const groups = kind === 'received'
+      ? await this.pool.query(
+        `SELECT amount, COUNT(*) AS total, SUM(intent_id IS NOT NULL) AS matched,
+                SUM(intent_id IS NULL AND NOT (${needsReview()})) AS unmatched, SUM(${needsReview()}) AS review
+           FROM ${this.t.tx} WHERE received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL AND currency = ?${s.sql}
+          GROUP BY amount`,
+        [r.fromTs, r.toTs, cur, ...s.params],
+      )
+      : await this.pool.query(
+        `SELECT amount, COUNT(*) AS total, SUM(status = 'paid') AS paid, SUM(status = 'cancelled') AS cancelled,
+                SUM(status = 'expired' OR (status = 'pending' AND expires_at <= NOW(3))) AS expired,
+                SUM(status = 'pending' AND expires_at > NOW(3)) AS pending
+           FROM ${this.t.intents} WHERE created_at >= ? AND created_at < ? AND currency = ?${s.sql}
+          GROUP BY amount`,
+        [r.fromTs, r.toTs, cur, ...s.params],
+      );
+    const counts = (g) => Object.fromEntries(['total', ...keys].map((k) => [k, Number(g?.[k] ?? 0)]));
+    const edges = AMOUNT_EDGES[cur] ?? AMOUNT_EDGES.USD;
+    const buckets = edges.map((lo, i) => ({ from: lo, to: edges[i + 1] ?? null, ...counts(null) }));
+    const totals = counts(null);
+    for (const g of groups) {
+      const c = counts(g);
+      const b = buckets.findLast((x) => Number(g.amount) >= x.from);
+      for (const k of Object.keys(c)) {
+        b[k] += c[k];
+        totals[k] += c[k];
+      }
+    }
+    const top = groups.map((g) => ({ amount: sumOf(g.amount), ...counts(g) }))
+      .sort((a, b) => b.total - a.total || Number(a.amount) - Number(b.amount)).slice(0, 20);
+    return { kind, range: { from: r.from, to: r.to }, currency: cur, currencies, totals, buckets, top };
   }
 
   /** Filters shared by the received-payments list, its pages and its CSV export. */
