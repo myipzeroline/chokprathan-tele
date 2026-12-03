@@ -263,3 +263,22 @@ test('a flagged payment linked to its order by hand no longer needs review anywh
   assert.equal((await root.get('/global/summary')).json().data.flagged_today, 0, 'the platform overview');
   assert.equal(usd((await owner.get(`/m/${A.m.id}/dashboard`)).json()).review.count, 0, 'the dashboard tile');
 });
+
+test('received payments carry their order: QR amount, price, creation time and customer', async (t) => {
+  if (!dbOk) return t.skip();
+  const rows = (await page(owner, `/m/${A.m.id}/transactions?page_size=100`)).data;
+  const paid = rows.find((x) => x.intent_id && x.amount !== '7.77');
+  await P.pool.query(`UPDATE ${P.tables.intents} SET customer_ref = 'cust-7' WHERE id = ?`, [paid.intent_id]);
+  const row = (await page(owner, `/m/${A.m.id}/transactions?q=${paid.trx_id}`)).data[0];
+  assert.match(row.order_id, /^[\w-]{8,}$/);
+  assert.equal(row.order_pay_amount, row.amount, 'a matched payment paid its QR amount');
+  assert.match(row.order_amount, /^\d+\.\d{2}$/);
+  assert.equal(row.customer_ref, 'cust-7');
+  assert.ok(Date.parse(row.order_created_at) <= Date.parse(row.received_at), 'the QR came before the money');
+  const forced = rows.find((x) => x.amount === '7.77');
+  // the 7.00 order's QR asked for a unique amount a few cents off its price; the payment brought 7.77
+  assert.deepEqual([forced.order_amount, forced.amount], ['7.00', '7.77'], 'a forced link keeps both amounts');
+  assert.notEqual(forced.order_pay_amount, forced.amount);
+  const loose = rows.find((x) => !x.intent_id);
+  assert.deepEqual([loose.order_id, loose.order_amount, loose.order_pay_amount, loose.order_created_at, loose.customer_ref], [null, null, null, null, null]);
+});

@@ -53,6 +53,7 @@ function buildFormats() {
     dayUtc: new Intl.DateTimeFormat(loc, { timeZone: 'UTC', day: 'numeric', month: 'short' }),
     dayLong: new Intl.DateTimeFormat(loc, { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }),
     month: new Intl.DateTimeFormat(loc, { timeZone: 'UTC', month: 'short', year: 'numeric' }),
+    stamp: dtf({ day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' }),
   });
 }
 buildFormats();
@@ -508,6 +509,8 @@ const NAV_SECTIONS = {
 
 // Line icons (24×24, drawn with currentColor) for the menu and a few buttons
 const ICONS = {
+  eye: [['path', { d: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z' }], ['circle', { cx: 12, cy: 12, r: 3 }]],
+  copy: [['rect', { x: 9, y: 9, width: 12, height: 12, rx: 2 }], ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }]],
   dashboard: [['rect', { x: 3, y: 3, width: 7, height: 9, rx: 1.5 }], ['rect', { x: 14, y: 3, width: 7, height: 5, rx: 1.5 }],
     ['rect', { x: 14, y: 12, width: 7, height: 9, rx: 1.5 }], ['rect', { x: 3, y: 16, width: 7, height: 5, rx: 1.5 }]],
   received: [['rect', { x: 2, y: 6, width: 20, height: 12, rx: 2 }], ['circle', { cx: 12, cy: 12, r: 2.5 }], ['path', { d: 'M6 12h.01M18 12h.01' }]],
@@ -2483,7 +2486,14 @@ function pager({ page, pageSize, total, onPage, onSize }) {
   return h('nav', { class: 'pager', 'aria-label': t('เปลี่ยนหน้า') },
     h('span', { class: 'pager-info', text: t('{from}–{to} จาก {total}', { from: int(from), to: int(to), total: int(total) }) }),
     pages > 1 ? h('div', { class: 'pager-pages' }, step(page - 1, '‹', t('หน้าก่อน')), nums, step(page + 1, '›', t('หน้าถัดไป'))) : null,
-    total > PAGE_SIZES[0] ? h('label', { class: 'pager-size' }, h('span', { text: t('ต่อหน้า') }), size) : null);
+    onSize && total > PAGE_SIZES[0] ? h('label', { class: 'pager-size' }, h('span', { text: t('ต่อหน้า') }), size) : null);
+}
+
+/** The page-size select on its own (for a list that keeps it in its top toolbar). */
+function pageSizeSelect(onSize) {
+  return h('label', { class: 'pager-size' }, h('span', { text: t('ต่อหน้า') }),
+    h('select', { class: 'inp', 'aria-label': t('จำนวนต่อหน้า'), on: { change: (e) => onSize(Number(e.target.value)) } },
+      PAGE_SIZES.map((n) => h('option', { value: n, text: String(n), selected: n === S.pageSize }))));
 }
 
 /** Search box: searches 300 ms after typing stops; Enter searches at once, Esc clears. */
@@ -2538,7 +2548,7 @@ const noMatch = (q) => empty(t('ไม่พบรายการที่ตร
  * A list paged and searched on the server ({ data, total, page, page_size }), drawn into slot with its pager.
  * A page past the end (the list shrank since, or an old link) falls back to the last page.
  */
-function serverList(ctx, { slot, url, query, params = () => new URLSearchParams(), renderItem, emptyView, wrapClass = 'rows' }) {
+function serverList(ctx, { slot, url, query, params = () => new URLSearchParams(), renderItem, renderRows = null, emptyView, wrapClass = 'rows', sizeInPager = true }) {
   const { state, save } = query;
   let seq = 0;
   const load = async () => {
@@ -2559,19 +2569,14 @@ function serverList(ctx, { slot, url, query, params = () => new URLSearchParams(
         if (r.total > 0) return load();
       }
       slot.replaceChildren(!r.data.length ? (state.q ? noMatch(state.q) : emptyView())
-        : h('div', null, h('ul', { class: wrapClass }, r.data.map(renderItem)), pager({
+        : h('div', null, renderRows ? renderRows(r.data) : h('ul', { class: wrapClass }, r.data.map(renderItem)), pager({
           page: state.page, pageSize: S.pageSize, total: r.total,
           onPage: (p) => {
             state.page = p;
             save();
             load().then(() => scrollToList(slot));
           },
-          onSize: (n) => {
-            setPageSize(n);
-            state.page = 1;
-            save();
-            load();
-          },
+          onSize: sizeInPager ? (n) => setSize(n) : null,
         })));
     } catch (err) {
       if (mine === seq && !err.handled) slot.replaceChildren(errorBox(err, () => load()));
@@ -2579,9 +2584,17 @@ function serverList(ctx, { slot, url, query, params = () => new URLSearchParams(
       if (mine === seq) slot.classList.remove('loading');
     }
   };
+  const setSize = (n) => {
+    setPageSize(n);
+    state.page = 1;
+    save();
+    return load();
+  };
   return {
     /** Draws the page in the address (first draw). */
     load,
+    /** Another page size: back to page 1. */
+    setSize,
     /** Filters changed: back to page 1. */
     reload: () => {
       state.page = 1;
@@ -2627,6 +2640,126 @@ function localPage(rows, { state, save, redraw }) {
 /** Case-insensitive "contains" over a few fields; an empty search matches everything. */
 const matches = (q, ...fields) => !q || fields.some((f) => String(f ?? '').toLocaleLowerCase().includes(q.toLocaleLowerCase()));
 
+/** "2 นาที 54 วินาที": how long from one time to another, in the chosen language. */
+function duration(fromIso, toIso) {
+  const sec = Math.round((Date.parse(toIso) - Date.parse(fromIso)) / 1000);
+  if (!Number.isFinite(sec) || sec < 0) return null;
+  if (sec < 60) return t('{s} วินาที', { s: sec });
+  if (sec < 3600) return t('{m} นาที {s} วินาที', { m: Math.floor(sec / 60), s: sec % 60 });
+  if (sec < 86_400) return t('{h} ชม. {m} นาที', { h: Math.floor(sec / 3600), m: Math.floor((sec % 3600) / 60) });
+  return t('{d} วัน {h} ชม.', { d: Math.floor(sec / 86_400), h: Math.floor((sec % 86_400) / 3600) });
+}
+const stamp = (iso) => (iso ? F.stamp.format(new Date(iso)) : '—');
+/** A small button that copies the full value (the cell may show it shortened). */
+const copyBtn = (value, label) => h('button', {
+  class: 'copy', type: 'button', title: t('คัดลอก'), 'aria-label': t('คัดลอก {v}', { v: label }),
+  on: { click: (e) => { e.stopPropagation(); copy(value); } },
+}, icon('copy'));
+/** [text, class, title] of a received payment's state; short: "needs review" without its reason (kept as the title). */
+function txState(tx, { short = false } = {}) {
+  if (tx.intent_id) return [t('จับคู่สำเร็จ'), 'b-ok'];
+  if (tx.review_flag && !tx.reviewed_at) {
+    const full = t('ต้องตรวจ: {v}', { v: labelOf(FLAGS, tx.review_flag) });
+    return short ? [t('ต้องตรวจ'), 'b-err', full] : [full, 'b-err'];
+  }
+  if (tx.reviewed_at) return [t('ตรวจแล้ว@@status'), '', tx.review_note ?? ''];
+  return [t('ยังไม่ผูก order'), ''];
+}
+/** The money received is neither the QR amount nor the order's price (paying the price is accepted). */
+const amountDiffers = (tx) => tx.order_pay_amount != null
+  && Number(tx.amount) !== Number(tx.order_pay_amount) && Number(tx.amount) !== Number(tx.order_amount);
+
+/** Received payments as a table (cards on phones): order, status, Trx, payer, account, amounts, times. */
+function txTable(ctx, rows) {
+  const head = {
+    order: t('เลข order'), status: t('สถานะ'), trx: 'Trx ID', payer: t('ผู้จ่าย'), acct: t('เข้าบัญชี'), amt: t('ยอดเงิน'), time: t('เวลา'),
+  };
+  const pair = (cls, k, v, extra = null) => h('div', { class: cls }, h('span', { class: 'k', text: k }), v, extra);
+  const row = (tx) => {
+    const [stateText, stateCls, stateTitle] = txState(tx, { short: true });
+    const took = tx.intent_id && tx.order_created_at ? duration(tx.order_created_at, tx.received_at) : null;
+    return h('tr', null,
+      h('td', { class: 'c-view' }, h('button', {
+        class: 'btn sm icon-btn', type: 'button', 'aria-label': t('ดูรายละเอียด'), title: t('ดูรายละเอียด'), on: { click: () => txDetails(ctx, tx) },
+      }, icon('eye'))),
+      h('td', { class: 'c-order', 'data-label': head.order },
+        tx.intent_id
+          ? h('div', { class: 'line' },
+            can('payments.view') ? h('a', { href: `#${ctx.base}/payments?q=${encodeURIComponent(tx.order_id ?? tx.claimed_ref)}`, title: tx.claimed_ref, text: shortRef(tx.claimed_ref) })
+              : h('span', { class: 'mono', title: tx.claimed_ref, text: shortRef(tx.claimed_ref) }),
+            copyBtn(tx.claimed_ref, `order ${tx.claimed_ref}`))
+          : h('span', { class: 'muted', text: t('ยังไม่ผูก order') }),
+        tx.customer_ref ? h('span', { class: 'cust', title: tx.customer_ref, text: t('ลูกค้า {v}', { v: tx.customer_ref }) }) : null),
+      h('td', { class: 'c-status', 'data-label': head.status },
+        badge([stateText, stateCls], stateTitle || null),
+        took ? h('span', { class: 'sub', title: t('ตั้งแต่สร้าง QR จนเงินเข้า'), text: took }) : null),
+      h('td', { class: 'c-trx', 'data-label': head.trx },
+        h('div', { class: 'line' }, h('span', { class: 'mono', text: tx.trx_id }), copyBtn(tx.trx_id, `Trx ${tx.trx_id}`)),
+        tx.method ? h('span', { class: 'sub', text: tx.method }) : null),
+      h('td', { class: 'c-payer', 'data-label': head.payer },
+        h('div', { class: 'strong', title: tx.payer_name || null, text: tx.payer_name || t('ไม่ทราบชื่อผู้จ่าย') }),
+        tx.payer_account ? h('span', { class: 'sub mono', text: tx.payer_account }) : null),
+      h('td', { class: 'c-acct', 'data-label': head.acct },
+        h('div', { title: tx.account_label ?? null, text: tx.account_label ?? '—' }),
+        h('span', { class: 'sub' }, tx.notice_name ?? '', tx.review_flag ? h('span', { class: 'warn-chip', text: `⚠ ${labelOf(FLAGS, tx.review_flag)}` }) : null)),
+      h('td', { class: 'c-amt', 'data-label': head.amt },
+        pair('amt-line', t('ขอ'), h('b', { text: tx.order_pay_amount != null ? money(tx.order_pay_amount, tx.currency) : '—' })),
+        pair('amt-line', t('โอน'), h('b', { class: amountDiffers(tx) ? 'amt-diff' : null, title: amountDiffers(tx) ? t('ยอดที่โอนไม่ตรงกับยอดใน QR') : null, text: money(tx.amount, tx.currency) }))),
+      h('td', { class: 'c-time', 'data-label': head.time },
+        pair('time-line', t('สร้าง'), h('span', { text: stamp(tx.order_created_at) })),
+        pair('time-line', t('รับ'), h('span', { text: stamp(tx.received_at) }))));
+  };
+  return h('div', { class: 'table-wrap tx-wrap' }, h('table', { class: 'table txt' },
+    h('thead', null, h('tr', null, h('th', { class: 'c-view' }, h('span', { class: 'sr', text: t('ดูรายละเอียด') })),
+      ['order', 'status', 'trx', 'payer', 'acct', 'amt', 'time'].map((k) => h('th', { class: `c-${k}${k === 'amt' ? ' r' : ''}`, text: head[k] })))),
+    h('tbody', null, rows.map(row))));
+}
+
+/** Every field of one received payment, with the actions the user may take on it. */
+function txDetails(ctx, tx) {
+  const kv = (pairs) => h('dl', { class: 'kv' }, pairs.filter(Boolean).flatMap(([k, v]) => [h('dt', { text: k }), h('dd', null, v)]));
+  const withCopy = (value, label) => h('span', { class: 'line' }, h('span', { class: 'mono', text: value }), copyBtn(value, label));
+  const manage = can('payments.manage');
+  const flagged = tx.review_flag && !tx.reviewed_at;
+  let m = null;
+  const then = (fn) => () => {
+    m.close();
+    fn();
+  };
+  const actions = !manage ? [] : tx.intent_id
+    ? [h('button', { class: 'btn danger', type: 'button', on: { click: then(() => unlinkTx(ctx.mid, tx)) } }, t('ยกเลิกการผูก'))]
+    : [flagged ? h('button', { class: 'btn', type: 'button', on: { click: then(() => reviewTx(ctx.mid, tx)) } }, t('ตรวจแล้ว')) : null,
+      h('button', { class: 'btn primary', type: 'button', on: { click: then(() => manualLinkDialog(ctx.mid, { trxId: tx.trx_id })) } }, t('ผูกกับ order'))].filter(Boolean);
+  const [stateText, stateCls] = txState(tx);
+  m = modal({
+    title: t('เงินเข้า {money}', { money: money(tx.amount, tx.currency) }),
+    content: h('div', { class: 'stack' },
+      kv([
+        [t('สถานะ'), badge([stateText, stateCls])],
+        ['Trx ID', withCopy(tx.trx_id, `Trx ${tx.trx_id}`)],
+        tx.apv ? ['APV', h('span', { class: 'mono', text: tx.apv })] : null,
+        [t('ผู้จ่าย'), tx.payer_name || t('ไม่ทราบชื่อผู้จ่าย')],
+        tx.payer_account ? [t('บัญชีผู้จ่าย'), h('span', { class: 'mono', text: tx.payer_account })] : null,
+        tx.method ? [t('ช่องทาง'), tx.method] : null,
+        [t('เข้าบัญชี'), tx.account_label ?? '—'],
+        [t('ชื่อร้านในแจ้งเตือน'), h('span', null, tx.notice_name ?? '—', tx.review_flag ? h('span', { class: 'warn-chip', text: `⚠ ${labelOf(FLAGS, tx.review_flag)}` }) : null)],
+        [t('เวลาในแจ้งเตือน'), whenFull(tx.paid_at)],
+        [t('ระบบได้รับเมื่อ'), stamp(tx.received_at)],
+        tx.reviewed_at ? [t('ตรวจแล้วเมื่อ'), stamp(tx.reviewed_at)] : null,
+        tx.review_note ? [t('หมายเหตุการตรวจ'), tx.review_note] : null,
+      ]),
+      tx.intent_id ? section({ title: t('order ที่ผูกอยู่') }, kv([
+        [t('เลข order'), withCopy(tx.claimed_ref, `order ${tx.claimed_ref}`)],
+        tx.customer_ref ? [t('ลูกค้า'), tx.customer_ref] : null,
+        [t('ยอด QR'), h('b', { class: amountDiffers(tx) ? 'amt-diff' : null, text: money(tx.order_pay_amount, tx.currency) })],
+        tx.order_amount != null && tx.order_amount !== tx.order_pay_amount ? [t('ราคา'), money(tx.order_amount, tx.currency)] : null,
+        [t('สร้าง QR เมื่อ'), stamp(tx.order_created_at)],
+        tx.order_created_at ? [t('ใช้เวลาจ่าย'), duration(tx.order_created_at, tx.received_at) ?? '—'] : null,
+      ])) : null),
+    actions,
+  });
+}
+
 async function accountOptions(ctx) {
   if (!can('accounts.view')) return [];
   return (await api(`${ctx.base}/accounts`)).data;
@@ -2653,8 +2786,8 @@ async function transactionsPage(ctx) {
     return q;
   };
   const list = serverList(ctx, {
-    slot, url: `${ctx.base}/transactions`, query, params,
-    renderItem: (row) => txRow(row, { mid: ctx.mid }),
+    slot, url: `${ctx.base}/transactions`, query, params, sizeInPager: false,
+    renderRows: (rows) => txTable(ctx, rows),
     emptyView: () => empty(t('ไม่มีรายการในช่วงนี้'), t('ลองเปลี่ยนช่วงวันที่หรือตัวกรอง')),
   });
   // the export takes what the screen finds: range, filters and search, every page
@@ -2677,7 +2810,8 @@ async function transactionsPage(ctx) {
       searchBox({ value: state.q, placeholder: t('ค้นหา Trx ID, ชื่อผู้จ่าย, order หรือยอดเงิน'), onSearch: (q) => { list.search(q); syncCsv(); } }),
       filterChips(TX_FILTERS.map(([k, label]) => [k, t(label)]), state.status, (k) => { state.status = k; reload(); }),
       h('span', { class: 'spacer' }),
-      accountSelect(accounts, state.account, (v) => { state.account = v; reload(); })),
+      accountSelect(accounts, state.account, (v) => { state.account = v; reload(); }),
+      pageSizeSelect((n) => list.setSize(n))),
     section({ flush: true }, slot)));
   syncCsv();
   list.load();

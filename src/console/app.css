@@ -193,6 +193,8 @@ details>summary{cursor:pointer;color:var(--info);width:max-content}
 .pg-gap{min-width:18px;text-align:center;color:var(--ink-2)}
 .pager-size{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--ink-2)}
 .pager-size select.inp{width:auto;min-height:34px;padding:0 26px 0 10px}
+.toolbar .pager-size select.inp{min-width:0}
+
 .dates input{min-height:34px;width:auto;padding:0 8px}
 
 /* ---------- status ---------- */
@@ -434,3 +436,48 @@ textarea.inp[name="reason"]{font-family:inherit;font-size:14px}
 .verb.post{background:var(--ok-bg);color:var(--ok)}
 .ep-label{font-size:13px;font-weight:600;color:var(--ink-2)}
 .ep-pad{padding:14px 18px;display:grid;gap:8px;border-top:1px solid var(--line)}
+
+/* ---------- received payments table ----------
+   Sized by its own box (container queries), not the window: below 1280px the account column goes, below 1100px
+   the Trx ID column (both stay in the details dialog), below 860px every row becomes a card. The steps leave room
+   for English labels and 15-digit Trx IDs. */
+.tx-wrap{container:txt / inline-size}
+.txt td,.txt th{vertical-align:middle;padding:10px 9px}
+.txt .line{display:flex;align-items:center;gap:4px;min-width:0}
+.txt .sub{display:block;margin-top:2px;font-size:12.5px;color:var(--ink-2)}
+.txt .strong{font-weight:600}
+.txt .c-view{width:56px}
+.txt .c-order a,.txt .c-order .mono{font-family:var(--mono);font-size:13px;white-space:nowrap}
+.txt .c-trx .mono{font-size:13px;white-space:nowrap;overflow-wrap:normal}
+.txt .c-payer .strong,.txt .c-acct>div,.txt .cust{display:block;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cust{width:max-content;margin-top:4px;padding:1px 8px;border-radius:999px;background:var(--surface-3);font-size:12px;font-weight:600;color:var(--ink-2)}
+.copy{flex:none;display:inline-grid;place-items:center;width:26px;height:26px;padding:0;border:0;border-radius:6px;background:none;color:var(--ink-2);cursor:pointer}
+.copy:hover{background:var(--surface-2);color:var(--ink)}
+.copy .icon{width:15px;height:15px;color:inherit}
+.icon-btn{width:36px;padding:0}
+.warn-chip{display:inline-flex;margin-left:6px;padding:0 8px;border-radius:999px;background:var(--wait-bg);color:var(--wait);font-size:12px;font-weight:600;white-space:nowrap}
+.txt .amt-line,.txt .time-line{display:grid;grid-template-columns:auto auto;column-gap:10px;align-items:baseline;white-space:nowrap}
+.txt .amt-line{justify-content:end}
+.txt .time-line{justify-content:start;grid-template-columns:4.4em auto}
+.txt .k{font-size:11.5px;font-weight:600;color:var(--ink-2)}
+.txt .c-amt b{font-variant-numeric:tabular-nums}
+.amt-diff{color:var(--err)}
+.txt .c-time{font-size:13px;font-variant-numeric:tabular-nums}
+@container txt (max-width:1279px){.txt .c-acct{display:none}}
+@container txt (max-width:1099px){.txt .c-trx{display:none}}
+@container txt (max-width:859px){
+  .txt thead{display:none}
+  .txt,.txt tbody{display:block}
+  .txt tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 14px;position:relative;padding:14px 56px 14px 14px;border-top:1px solid var(--line)}
+  .txt tbody tr:first-child{border-top:0}
+  .txt td,.txt td.c-acct,.txt td.c-trx,.section.flush .txt td:first-child,.section.flush .txt td:last-child{display:block;min-width:0;padding:0;border:0}
+  .txt td::before{content:attr(data-label);display:block;margin-bottom:2px;font-size:11.5px;font-weight:600;color:var(--ink-2)}
+  .txt td.c-view{position:absolute;top:10px;right:10px;width:auto}
+  .txt td.c-view::before{content:none}
+  /* long values wrap inside a card instead of running into the next field */
+  .txt .line{flex-wrap:wrap}
+  .txt .c-order a,.txt .c-order .mono,.txt .c-trx .mono,.txt .c-payer .strong,.txt .c-acct>div,.txt .cust,.txt .warn-chip,.txt .badge{
+    max-width:100%;overflow:visible;text-overflow:clip;white-space:normal;overflow-wrap:anywhere}
+  .txt .cust{width:auto}
+  .txt .amt-line,.txt .time-line{display:flex;flex-wrap:wrap;justify-content:flex-start;column-gap:8px;white-space:normal}
+}

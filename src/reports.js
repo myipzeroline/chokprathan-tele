@@ -224,10 +224,13 @@ export class Reports {
     const rows = await this.pool.query(
       `SELECT x.id, x.trx_id, x.apv, x.amount, x.currency, x.payer_name, x.payer_account, x.method, x.merchant AS notice_name,
               x.received_at, x.paid_at, x.merchant_id, m.name AS merchant_name, x.account_id, a.label AS account_label,
-              x.claimed_ref, x.intent_id, x.review_flag, x.reviewed_at, x.review_note, x.tg_chat_id
+              x.claimed_ref, x.intent_id, x.review_flag, x.reviewed_at, x.review_note, x.tg_chat_id,
+              i.public_id AS order_id, i.amount AS order_amount, i.pay_amount AS order_pay_amount,
+              i.created_at AS order_created_at, i.customer_ref
          FROM ${this.t.tx} x
          LEFT JOIN ${this.t.merchants} m ON m.id = x.merchant_id
          LEFT JOIN ${this.t.accounts} a ON a.id = x.account_id
+         LEFT JOIN ${this.t.intents} i ON i.id = x.intent_id
         ${w.sql}
         ORDER BY x.received_at DESC, x.id DESC LIMIT ? OFFSET ?`,
       [...w.params, limit, offset],
@@ -238,6 +241,7 @@ export class Reports {
       received_at: dbTimeToIso(x.received_at, this.tz),
       paid_at: dbTimeToIso(x.paid_at, this.tz),
       reviewed_at: dbTimeToIso(x.reviewed_at, this.tz),
+      order_created_at: dbTimeToIso(x.order_created_at, this.tz),
     }));
   }
 
