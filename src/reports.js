@@ -105,16 +105,12 @@ export class Reports {
     return { range: { from: r.from, to: r.to }, rows: rows.map((x) => ({ ...x, count: Number(x.count), linked_count: Number(x.linked_count) })) };
   }
 
-  /** Per day x account x currency. */
   /**
    * Dashboard for a date range (default 30 days): per currency the payments received, matched to an order,
    * not matched and still to review; the outcome of the payment requests created in the range; a daily
    * matched / not-matched series; on the platform (merchantId null) the top 5 shops per currency.
-   * Only payments that belong to a shop; currencies are never added together.
-   */
-  /**
-   * Matched / not-matched money per currency, request outcomes, the daily series and (platform) the top shops.
-   * daily and topShops are left out for people without report rights (the console route decides).
+   * Only payments that belong to a shop; currencies are never added together. daily and topShops are left out
+   * for people without report rights (the console route decides).
    */
   async dashboard({ merchantId = null, from, to, daily: withDaily = true, topShops = merchantId == null }) {
     const r = this.range(from, to);
@@ -122,7 +118,7 @@ export class Reports {
     const inRange = `received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL${s.sql}`;
     const args = [r.fromTs, r.toTs, ...s.params];
     const open = needsReview();
-    const money = await this.pool.query(
+    const [money, [req], daily] = await Promise.all([this.pool.query(
       `SELECT currency, COUNT(*) AS received_count, SUM(amount) AS received_total,
               SUM(intent_id IS NOT NULL) AS matched_count, SUM(IF(intent_id IS NOT NULL, amount, 0)) AS matched_total,
               SUM(intent_id IS NULL) AS unmatched_count, SUM(IF(intent_id IS NULL, amount, 0)) AS unmatched_total,
@@ -130,23 +126,21 @@ export class Reports {
          FROM ${this.t.tx} WHERE ${inRange}
         GROUP BY currency ORDER BY currency DESC`,
       args,
-    );
-    const [req] = await this.pool.query(
+    ), this.pool.query(
       `SELECT COUNT(*) AS created, SUM(status = 'paid') AS paid,
               SUM(status = 'pending' AND expires_at > NOW(3)) AS pending,
               SUM(status = 'expired' OR (status = 'pending' AND expires_at <= NOW(3))) AS expired,
               SUM(status = 'cancelled') AS cancelled
          FROM ${this.t.intents} WHERE created_at >= ? AND created_at < ?${s.sql}`,
       args,
-    );
-    const daily = !withDaily ? null : await this.pool.query(
+    ), !withDaily ? null : this.pool.query(
       `SELECT DATE_FORMAT(received_at, '%Y-%m-%d') AS day, currency,
               SUM(intent_id IS NOT NULL) AS matched_count, SUM(IF(intent_id IS NOT NULL, amount, 0)) AS matched_total,
               SUM(intent_id IS NULL) AS unmatched_count, SUM(IF(intent_id IS NULL, amount, 0)) AS unmatched_total
          FROM ${this.t.tx} WHERE ${inRange}
         GROUP BY day, currency ORDER BY day, currency DESC`,
       args,
-    );
+    )]);
     const n = (v) => Number(v ?? 0);
     const sum = (v) => (v == null ? '0.00' : String(v));
     const out = {
@@ -183,6 +177,7 @@ export class Reports {
     return out;
   }
 
+  /** Per day x account x currency. */
   async daily({ merchantId = null, from, to }) {
     const r = this.range(from, to);
     const s = this.#scope(merchantId, 'x.merchant_id');
@@ -302,9 +297,12 @@ export class Reports {
 
   /**
    * Statement: received payments with the running total of the period (before and after each one), newest first
-   * on screen (oldestFirst for the CSV). shopId: the platform's shop filter.
+   * on screen (oldestFirst for the CSV). shopId: the platform's shop filter. withOrders: each linked payment's
+   * customer ref and request id, which are payment-request data.
    */
-  async reportStatement({ merchantId = null, shopId = null, accountId = null, from, to, currency = null, page = 1, pageSize = 50, oldestFirst = false, limit = null }) {
+  async reportStatement({
+    merchantId = null, shopId = null, accountId = null, from, to, currency = null, page = 1, pageSize = 50, oldestFirst = false, limit = null, withOrders = false,
+  }) {
     const r = this.range(from, to);
     const scopeId = merchantId ?? shopId;
     const currencies = await this.#currencies(scopeId, r);
@@ -322,26 +320,49 @@ export class Reports {
     const w = where.join(' AND ');
     const [{ n, total }] = await this.pool.query(`SELECT COUNT(*) AS n, SUM(x.amount) AS total FROM ${this.t.tx} x WHERE ${w}`, params);
     const dir = oldestFirst ? 'ASC' : 'DESC';
+    // the running total over the filtered payments (the window runs before the LIMIT), names joined to the page only
     const rows = await this.pool.query(
-      `SELECT s.*, s.running - s.amount AS balance_before, s.running AS balance_after FROM (
-         SELECT x.id, x.trx_id, x.amount, x.currency, x.received_at, x.intent_id, x.review_flag, x.reviewed_at,
-                x.claimed_ref, x.merchant_id, m.name AS merchant_name, a.label AS account_label, i.customer_ref, i.public_id AS order_id,
-                SUM(x.amount) OVER (ORDER BY x.received_at, x.id) AS running
+      `SELECT s.id, s.trx_id, s.amount, s.currency, s.received_at, s.intent_id, s.review_flag, s.reviewed_at, s.review_note,
+              s.claimed_ref, s.merchant_id, m.name AS merchant_name, a.label AS account_label,${withOrders ? ' i.customer_ref, i.public_id AS order_id,' : ''}
+              s.running - s.amount AS balance_before, s.running AS balance_after FROM (
+         SELECT x.id, x.trx_id, x.amount, x.currency, x.received_at, x.intent_id, x.review_flag, x.reviewed_at, x.review_note,
+                x.claimed_ref, x.merchant_id, x.account_id, SUM(x.amount) OVER (ORDER BY x.received_at, x.id) AS running
            FROM ${this.t.tx} x
-           LEFT JOIN ${this.t.merchants} m ON m.id = x.merchant_id
-           LEFT JOIN ${this.t.accounts} a ON a.id = x.account_id
-           LEFT JOIN ${this.t.intents} i ON i.id = x.intent_id
-          WHERE ${w}) s
-        ORDER BY s.received_at ${dir}, s.id ${dir} LIMIT ? OFFSET ?`,
+          WHERE ${w}
+          ORDER BY x.received_at ${dir}, x.id ${dir} LIMIT ? OFFSET ?) s
+         LEFT JOIN ${this.t.merchants} m ON m.id = s.merchant_id
+         LEFT JOIN ${this.t.accounts} a ON a.id = s.account_id${withOrders ? `
+         LEFT JOIN ${this.t.intents} i ON i.id = s.intent_id` : ''}
+        ORDER BY s.received_at ${dir}, s.id ${dir}`,
       [...params, limit ?? pageSize, limit ? 0 : (page - 1) * pageSize],
     );
     return {
       range: { from: r.from, to: r.to }, currency: cur, currencies, total: Number(n), sum: sumOf(total),
-      rows: rows.map(({ running: _r, ...x }) => ({
+      rows: rows.map((x) => ({
         ...x, balance_before: sumOf(x.balance_before), balance_after: sumOf(x.balance_after),
         received_at: dbTimeToIso(x.received_at, this.tz), reviewed_at: dbTimeToIso(x.reviewed_at, this.tz),
       })),
     };
+  }
+
+  /**
+   * The statement as CSV, oldest first, with the running totals: at most max rows, and a last line saying so when
+   * the period has more. withShop: a shop column (platform); withOrders: the customer column (payment-request data).
+   */
+  async statementCsv({ max = 10_000, withShop = false, withOrders = false, page: _p, pageSize: _s, ...filters }) {
+    const d = await this.reportStatement({ ...filters, withOrders, oldestFirst: true, limit: max });
+    const kind = (x) => (x.intent_id ? 'order payment' : 'direct');
+    const state = (x) => (x.intent_id ? 'matched' : x.review_flag && !x.reviewed_at ? 'needs review' : x.reviewed_at ? 'reviewed' : 'not matched');
+    const columns = [
+      ['received_at', 'received at'], ...(withShop ? [['merchant_name', 'shop']] : []), ['account_label', 'ABA account'], ['trx_id', 'Trx ID'],
+      ['claimed_ref', 'order'], ...(withOrders ? [['customer_ref', 'customer']] : []), ['kind', 'type'], ['state', 'status'], ['currency', 'currency'], ['amount', 'amount'],
+      ['balance_before', 'running total before'], ['balance_after', 'running total after'],
+    ];
+    const rows = d.rows.map((x) => ({ ...x, kind: kind(x), state: state(x) }));
+    if (d.total > rows.length) {
+      rows.push({ [columns[0][0]]: `cut at the export limit: the first ${rows.length} of ${d.total} payments; choose a shorter period for the rest` });
+    }
+    return Reports.csv(rows, columns);
   }
 
   /**
@@ -357,8 +378,9 @@ export class Reports {
     const keys = kind === 'received' ? ['matched', 'unmatched', 'review'] : ['paid', 'cancelled', 'expired', 'pending'];
     const groups = kind === 'received'
       ? await this.pool.query(
+        // unmatched counts every payment without an order (as Daily and Monthly do); review is a part of it
         `SELECT amount, COUNT(*) AS total, SUM(intent_id IS NOT NULL) AS matched,
-                SUM(intent_id IS NULL AND NOT (${needsReview()})) AS unmatched, SUM(${needsReview()}) AS review
+                SUM(intent_id IS NULL) AS unmatched, SUM(${needsReview()}) AS review
            FROM ${this.t.tx} WHERE received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL AND currency = ?${s.sql}
           GROUP BY amount`,
         [r.fromTs, r.toTs, cur, ...s.params],
@@ -419,19 +441,22 @@ export class Reports {
     return { sql: where.length ? `WHERE ${where.join(' AND ')}` : '', params };
   }
 
-  /** Received payments, newest first (filters as in #txWhere). */
-  async transactions({ limit = 50, offset = 0, ...filters } = {}) {
+  /**
+   * Received payments, newest first (filters as in #txWhere). withOrders: each row's order (public id, QR amount,
+   * price, creation time, customer), which is payment-request data.
+   */
+  async transactions({ limit = 50, offset = 0, withOrders = false, ...filters } = {}) {
     const w = this.#txWhere(filters);
     const rows = await this.pool.query(
       `SELECT x.id, x.trx_id, x.apv, x.amount, x.currency, x.payer_name, x.payer_account, x.method, x.merchant AS notice_name,
               x.received_at, x.paid_at, x.merchant_id, m.name AS merchant_name, x.account_id, a.label AS account_label,
-              x.claimed_ref, x.intent_id, x.review_flag, x.reviewed_at, x.review_note, x.tg_chat_id,
+              x.claimed_ref, x.intent_id, x.review_flag, x.reviewed_at, x.review_note, x.tg_chat_id${withOrders ? `,
               i.public_id AS order_id, i.currency AS order_currency, i.amount AS order_amount, i.pay_amount AS order_pay_amount,
-              i.created_at AS order_created_at, i.customer_ref
+              i.created_at AS order_created_at, i.customer_ref` : ''}
          FROM ${this.t.tx} x
          LEFT JOIN ${this.t.merchants} m ON m.id = x.merchant_id
-         LEFT JOIN ${this.t.accounts} a ON a.id = x.account_id
-         LEFT JOIN ${this.t.intents} i ON i.id = x.intent_id
+         LEFT JOIN ${this.t.accounts} a ON a.id = x.account_id${withOrders ? `
+         LEFT JOIN ${this.t.intents} i ON i.id = x.intent_id` : ''}
         ${w.sql}
         ORDER BY x.received_at DESC, x.id DESC LIMIT ? OFFSET ?`,
       [...w.params, limit, offset],
@@ -442,16 +467,18 @@ export class Reports {
       received_at: dbTimeToIso(x.received_at, this.tz),
       paid_at: dbTimeToIso(x.paid_at, this.tz),
       reviewed_at: dbTimeToIso(x.reviewed_at, this.tz),
-      order_created_at: dbTimeToIso(x.order_created_at, this.tz),
+      ...(withOrders ? { order_created_at: dbTimeToIso(x.order_created_at, this.tz) } : {}),
     }));
   }
 
-  /** One page (1-based) of received payments and how many there are in all with these filters. */
-  async transactionPage({ page = 1, pageSize = 50, ...filters } = {}) {
+  /** One page (1-based) of received payments and how many there are in all with these filters (null when count is false). */
+  async transactionPage({ page = 1, pageSize = 50, count = true, withOrders = false, ...filters } = {}) {
     const w = this.#txWhere(filters);
-    const [{ n }] = await this.pool.query(`SELECT COUNT(*) AS n FROM ${this.t.tx} x ${w.sql}`, w.params);
-    const rows = await this.transactions({ ...filters, limit: pageSize, offset: (page - 1) * pageSize });
-    return { rows, total: Number(n) };
+    const [rows, n] = await Promise.all([
+      this.transactions({ ...filters, withOrders, limit: pageSize, offset: (page - 1) * pageSize }),
+      count ? this.pool.query(`SELECT COUNT(*) AS n FROM ${this.t.tx} x ${w.sql}`, w.params).then(([x]) => Number(x.n)) : null,
+    ]);
+    return { rows, total: n };
   }
 
   /** RFC 4180 CSV; cells that a spreadsheet would run as a formula are neutralised. */

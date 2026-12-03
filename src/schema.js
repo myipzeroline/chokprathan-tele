@@ -253,7 +253,8 @@ export function schemaStatements(t) {
       KEY idx_status_expires (status, expires_at),
       KEY idx_customer (customer_ref, status),
       KEY idx_webhook (webhook_status, webhook_next_at),
-      KEY idx_merchant_created (merchant_id, created_at)
+      KEY idx_merchant_created (merchant_id, created_at),
+      KEY idx_created (created_at)
     ) ${TABLE_OPTIONS}`,
   ];
 }
@@ -300,6 +301,8 @@ export function upgradeStatements(t) {
        ADD COLUMN IF NOT EXISTS review_note VARCHAR(500) NULL AFTER reviewed_by`,
     `ALTER TABLE ${t.intents} ADD COLUMN IF NOT EXISTS webhook_event VARCHAR(40) CHARACTER SET ascii NULL AFTER webhook_status`,
     `ALTER TABLE ${t.intents} ADD COLUMN IF NOT EXISTS webhook_seq INT UNSIGNED NOT NULL DEFAULT 0 AFTER webhook_event`,
+    // all-shops request counts by creation time (idx_merchant_created starts with the shop)
+    `ALTER TABLE ${t.intents} ADD KEY IF NOT EXISTS idx_created (created_at)`,
   ];
 }
 

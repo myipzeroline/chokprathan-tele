@@ -186,7 +186,7 @@ test('support staff manage inside shops and move payments', async (t) => {
   assert.equal((await supS.get('/users')).statusCode, 200);
   assert.equal((await supS.get('/global/report')).statusCode, 403);
   assert.equal((await supS.get('/global/summary')).statusCode, 200, 'the support home page');
-  assert.equal((await supS.get('/global/daily')).statusCode, 200);
+  assert.equal((await supS.get('/global/daily')).statusCode, 403, 'per-shop daily rows belong to the all-shops report');
 });
 
 test('users.edit alone cannot hand out owner', async (t) => {

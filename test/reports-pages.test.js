@@ -168,11 +168,12 @@ test('statement: newest first, running totals that continue across pages and mat
   assert.equal(all.total, 8, 'USD only: 4 today + yesterday + 3 last month');
   const p1 = await get(owner, `${url}&page_size=3&page=1`);
   const p2 = await get(owner, `${url}&page_size=3&page=2`);
-  assert.equal(p2.rows[0].balance_after, p1.rows[2].balance_before, 'page 2 continues page 1');
-  const oldest = all.rows[all.rows.length - 1];
+  assert.equal(p2.data[0].balance_after, p1.data[2].balance_before, 'page 2 continues page 1');
+  assert.equal('rows' in all, false, 'the rows come once, as data');
+  const oldest = all.data[all.data.length - 1];
   assert.deepEqual([Number(oldest.balance_before), oldest.amount], [0, '30.00'], 'the oldest row starts the period at zero');
-  assert.equal(all.rows[0].balance_after, all.sum, 'the newest row ends at the period total');
-  assert.ok(all.rows.every((r) => r.currency === 'USD'));
+  assert.equal(all.data[0].balance_after, all.sum, 'the newest row ends at the period total');
+  assert.ok(all.data.every((r) => r.currency === 'USD'));
   const csv = await owner.get(`/m/${A.m.id}/reports/statement.csv?from=${from}&to=${TODAY}&currency=USD`);
   assert.equal(csv.statusCode, 200, csv.body);
   const lines = csv.body.trim().split('\r\n');
@@ -190,7 +191,7 @@ test('statement on the platform: every shop, or one', async (t) => {
   if (!dbOk) return t.skip();
   const all = await get(root, `/global/reports/statement?from=${TODAY}&to=${TODAY}&currency=USD`);
   assert.equal(all.total, 5);
-  assert.ok(all.rows.some((r) => r.merchant_name === 'Shop B'));
+  assert.ok(all.data.some((r) => r.merchant_name === 'Shop B'));
   const one = await get(root, `/global/reports/statement?from=${TODAY}&to=${TODAY}&currency=USD&merchant_id=${B.m.id}`);
   assert.deepEqual([one.total, Number(one.sum)], [1, 4.44]);
 });
@@ -215,7 +216,7 @@ test('amounts: requests by amount and by range, with their outcomes', async (t) 
   assert.deepEqual([range(0).total, range(10).total, range(50).total, range(5).total], [3, 2, 1, 0]);
   assert.equal(d.buckets.at(-1).to, null, 'the last range is open');
   const rx = await get(owner, `/m/${A.m.id}/reports/amounts?from=${TODAY}&to=${TODAY}&currency=USD&kind=received`);
-  assert.deepEqual(rx.totals, { total: 4, matched: 1, unmatched: 2, review: 1 });
+  assert.deepEqual(rx.totals, { total: 4, matched: 1, unmatched: 3, review: 1 }, 'not matched includes the one that needs review');
 });
 
 // ---------- rights ----------
@@ -266,6 +267,91 @@ test('the statement lists single payments: it needs transactions.view too and ca
   assert.equal((await rep.get(`/m/${A.m.id}/reports/statement.csv`)).statusCode, 403);
   assert.equal((await rep.get(`/m/${A.m.id}/reports/daily`)).statusCode, 200, 'totals stay open to reports.view');
   const d = await get(owner, `/m/${A.m.id}/reports/statement?from=${TODAY}&to=${TODAY}&currency=USD`);
-  assert.ok(d.rows.length > 0);
-  assert.equal(d.rows.some((r) => 'payer_name' in r || 'payer_account' in r), false, 'no payer data');
+  assert.ok(d.data.length > 0);
+  assert.equal(d.data.some((r) => 'payer_name' in r || 'payer_account' in r), false, 'no payer data');
 });
+
+test('a statement CSV cut short says so in its last row', async (t) => {
+  if (!dbOk) return t.skip();
+  const csv = await P.reports.statementCsv({ merchantId: A.m.id, from: `${PREV_MONTH}-01`, to: TODAY, currency: 'USD', max: 3 });
+  const lines = csv.trim().split('\r\n');
+  assert.equal(lines.length, 1 + 3 + 1);
+  assert.match(lines.at(-1), /3 of 8/);
+});
+
+test('the month must be 01–12', async (t) => {
+  if (!dbOk) return t.skip();
+  const r = await owner.get(`/m/${A.m.id}/reports/monthly?month=2026-13`);
+  assert.equal(r.statusCode, 400);
+  assert.doesNotMatch(r.body, /[\u0E00-\u0E7F]/, 'refused by the schema, before any Thai message');
+});
+
+test('KHR has its own running total', async (t) => {
+  if (!dbOk) return t.skip();
+  const d = await get(owner, `/m/${A.m.id}/reports/statement?from=${TODAY}&to=${TODAY}&currency=KHR`);
+  assert.equal(d.total, 1);
+  assert.deepEqual([Number(d.data[0].balance_before), Number(d.data[0].balance_after)], [0, 25000]);
+});
+
+test("a statement for another shop's account is empty", async (t) => {
+  if (!dbOk) return t.skip();
+  const d = await get(owner, `/m/${A.m.id}/reports/statement?from=${TODAY}&to=${TODAY}&currency=USD&account_id=${B.main.id}`);
+  assert.deepEqual([d.total, d.data.length], [0, 0]);
+});
+
+test('platform CSV exports work and are recorded', async (t) => {
+  if (!dbOk) return t.skip();
+  for (const page of ['daily', 'monthly', 'statement']) {
+    const r = await root.get(`/global/reports/${page}.csv?currency=USD`);
+    assert.equal(r.statusCode, 200, `${page}: ${r.body}`);
+    assert.match(r.headers['content-type'], /text\/csv/);
+  }
+  const logged = await P.audit.list({ action: 'report.export_global', limit: 50 });
+  for (const page of ['daily', 'monthly', 'statement']) assert.ok(logged.some((x) => x.details?.report === page), `${page} export recorded`);
+});
+
+test('platform finance staff read the reports', async (t) => {
+  if (!dbOk) return t.skip();
+  const made = await root.send('POST', '/platform-users', { email: 'finance@platform.test', name: 'Finance', role: 'platform_finance' });
+  assert.equal(made.statusCode, 201, made.body);
+  const s = await P.session('finance@platform.test', made.json().temporary_password, { newPassword: 'Staff-password-123' });
+  const sec = (await s.send('POST', '/me/totp/setup')).json().secret;
+  await s.send('POST', '/me/totp/enable', { code: await codeFor(sec) });
+  for (const page of ['daily', 'monthly', 'statement', 'amounts']) assert.equal((await s.get(`/global/reports/${page}`)).statusCode, 200, page);
+});
+
+test('a reviewed payment keeps its note in the statement', async (t) => {
+  if (!dbOk) return t.skip();
+  const [flagged] = (await get(owner, `/m/${A.m.id}/transactions?status=flagged&page_size=10`)).data;
+  assert.equal((await owner.send('POST', `/m/${A.m.id}/transactions/${flagged.trx_id}/review`, { reason: 'checked with the branch' })).statusCode, 200);
+  const d = await get(owner, `/m/${A.m.id}/reports/statement?from=${TODAY}&to=${TODAY}&currency=USD&page_size=100`);
+  assert.equal(d.data.find((x) => x.trx_id === flagged.trx_id)?.review_note, 'checked with the branch');
+});
+
+test('the statement leaves order details to the payment-requests right', async (t) => {
+  if (!dbOk) return t.skip();
+  const range = `from=${PREV_MONTH}-01&to=${TODAY}&currency=USD&page_size=100`;
+  const hidden = (rows) => rows.some((x) => 'customer_ref' in x || 'order_id' in x);
+  // a shop role with the statement but not the payment requests
+  const made = await owner.send('POST', `/m/${A.m.id}/users`, { email: 'ledger@shop-a.test', name: 'Ledger', role: 'custom', permissions: ['reports.view', 'reports.export', 'transactions.view'] });
+  assert.equal(made.statusCode, 201, made.body);
+  const s = await P.session('ledger@shop-a.test', made.json().temporary_password, { newPassword: 'Helper-password-123' });
+  const d = await get(s, `/m/${A.m.id}/reports/statement?${range}`);
+  assert.ok(d.data.some((x) => x.intent_id), 'linked payments are listed');
+  assert.equal(hidden(d.data), false, 'no customer ref or request id');
+  const csv = await s.get(`/m/${A.m.id}/reports/statement.csv?${range}`);
+  assert.equal(csv.statusCode, 200, csv.body);
+  assert.doesNotMatch(csv.body.split('\r\n')[0], /customer/, 'no customer column');
+  assert.ok((await get(owner, `/m/${A.m.id}/reports/statement?${range}`)).data.some((x) => x.order_id), 'the owner still sees them');
+  // platform staff with the reports right only
+  const staff = await root.send('POST', '/platform-users', { email: 'reports@platform.test', name: 'Reports', role: 'platform_custom', permissions: ['platform.reports.view'] });
+  assert.equal(staff.statusCode, 201, staff.body);
+  const ps = await P.session('reports@platform.test', staff.json().temporary_password, { newPassword: 'Staff-password-123' });
+  const sec = (await ps.send('POST', '/me/totp/setup')).json().secret;
+  assert.equal((await ps.send('POST', '/me/totp/enable', { code: await codeFor(sec) })).statusCode, 200);
+  const g = await get(ps, `/global/reports/statement?${range}`);
+  assert.ok(g.data.some((x) => x.intent_id));
+  assert.equal(hidden(g.data), false, 'platform: no customer ref or request id without the shops right');
+  assert.ok((await get(root, `/global/reports/statement?${range}`)).data.some((x) => x.order_id), 'the superadmin still sees them');
+});
+

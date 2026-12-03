@@ -149,7 +149,11 @@ test('per-shop totals and the daily series need report rights', async (t) => {
   const dev = await P.session('dev@shop-a.test', made.json().temporary_password, { newPassword: 'Helper-password-123' });
   const dd = (await dev.get(`/m/${A.m.id}/dashboard?from=2020-01-01&to=2020-01-31`)).json();
   assert.equal(dd.daily, undefined, 'the daily series is a report');
-  assert.deepEqual(dd.range, (await owner.get(`/m/${A.m.id}/dashboard`)).json().range, 'without reports the range stays the last 30 days');
+  const own = (await owner.get(`/m/${A.m.id}/dashboard`)).json().range;
+  assert.deepEqual(dd.range, own, 'a range outside the last 30 days falls back to them');
+  const one = (await dev.get(`/m/${A.m.id}/dashboard?from=${own.to}&to=${own.to}`)).json();
+  assert.deepEqual(one.range, { from: own.to, to: own.to }, 'any range inside the last 30 days');
+  assert.equal(one.daily, undefined, 'still no daily series');
   assert.equal(usd(dd).received.count, 5);
 });
 
@@ -266,8 +270,13 @@ test('a flagged payment linked to its order by hand no longer needs review anywh
 
 test('received payments carry their order: QR amount, price, creation time and customer', async (t) => {
   if (!dbOk) return t.skip();
+  // its own forced link: a 9.50 order paid with 9.75 (no earlier test needed)
+  const own = (await P.call(A.key, 'POST', '/v1/payments', { amount: '9.50', currency: 'USD' }, { headers: idem() })).json().data;
+  const { trx: ownTrx } = await P.notify(A.acct.chatId, { amount: '9.75' });
+  const linked = await owner.send('POST', `/m/${A.m.id}/payments/match`, { order_ref: own.order_ref, trx_id: ownTrx, force: true, reason: 'paid a little more' });
+  assert.equal(linked.statusCode, 200, linked.body);
   const rows = (await page(owner, `/m/${A.m.id}/transactions?page_size=100`)).data;
-  const paid = rows.find((x) => x.intent_id && x.amount !== '7.77');
+  const paid = rows.find((x) => x.intent_id && !['7.77', '9.75'].includes(x.amount)); // matched by the system, not forced
   await P.pool.query(`UPDATE ${P.tables.intents} SET customer_ref = 'cust-7' WHERE id = ?`, [paid.intent_id]);
   const row = (await page(owner, `/m/${A.m.id}/transactions?q=${paid.trx_id}`)).data[0];
   assert.match(row.order_id, /^[\w-]{8,}$/);
@@ -275,9 +284,10 @@ test('received payments carry their order: QR amount, price, creation time and c
   assert.match(row.order_amount, /^\d+\.\d{2}$/);
   assert.equal(row.customer_ref, 'cust-7');
   assert.ok(Date.parse(row.order_created_at) <= Date.parse(row.received_at), 'the QR came before the money');
-  const forced = rows.find((x) => x.amount === '7.77');
-  // the 7.00 order's QR asked for a unique amount a few cents off its price; the payment brought 7.77
-  assert.deepEqual([forced.order_amount, forced.amount], ['7.00', '7.77'], 'a forced link keeps both amounts');
+  const forced = rows.find((x) => x.trx_id === ownTrx);
+  assert.equal(forced.order_id, own.id, "the request's own public id");
+  // the order's QR asked for a unique amount a few cents off its price; the payment brought 9.75
+  assert.deepEqual([forced.order_amount, forced.amount], ['9.50', '9.75'], 'a forced link keeps both amounts');
   assert.notEqual(forced.order_pay_amount, forced.amount);
   const loose = rows.find((x) => !x.intent_id);
   assert.deepEqual([loose.order_id, loose.order_amount, loose.order_pay_amount, loose.order_created_at, loose.customer_ref], [null, null, null, null, null]);
@@ -337,3 +347,49 @@ test('the console shows a request QR through its own route: signed in, own shop,
   const anon = await P.app.inject({ method: 'GET', url: `/admin/api/m/${A.m.id}/payments/${req.id}/qr.png` });
   assert.equal(anon.statusCode, 401, 'signed in only');
 });
+
+test('order details on received payments need the payment-requests right', async (t) => {
+  if (!dbOk) return t.skip();
+  const made = await owner.send('POST', `/m/${A.m.id}/users`, { email: 'txonly@shop-a.test', name: 'Tx Only', role: 'custom', permissions: ['transactions.view'] });
+  assert.equal(made.statusCode, 201, made.body);
+  const s = await P.session('txonly@shop-a.test', made.json().temporary_password, { newPassword: 'Helper-password-123' });
+  const rows = (await page(s, `/m/${A.m.id}/transactions?page_size=100`)).data;
+  assert.ok(rows.some((x) => x.intent_id), 'linked payments are listed');
+  for (const k of ['order_id', 'order_amount', 'order_pay_amount', 'order_created_at', 'order_currency', 'customer_ref']) {
+    assert.equal(rows.some((x) => k in x), false, `${k} needs payments.view`);
+  }
+  assert.ok((await page(owner, `/m/${A.m.id}/transactions?page_size=100`)).data.some((x) => x.order_id), 'the owner still sees them');
+});
+
+test("the overview's latest list skips the count", async (t) => {
+  if (!dbOk) return t.skip();
+  const d = await page(owner, `/m/${A.m.id}/transactions?page_size=10&count=0`);
+  assert.equal(d.total, null);
+  assert.ok(d.data.length > 0 && d.data.length <= 10);
+});
+
+test('payment requests are indexed by creation time', async (t) => {
+  if (!dbOk) return t.skip();
+  const [{ n }] = await P.pool.query(
+    `SELECT COUNT(*) AS n FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND column_name = 'created_at' AND seq_in_index = 1`,
+    [P.tables.intents]);
+  assert.ok(Number(n) >= 1, 'an index that starts with created_at');
+});
+
+test('payments without a shop stay out of the dashboards', async (t) => {
+  if (!dbOk) return t.skip();
+  const before = usd((await root.get('/global/dashboard')).json()).received;
+  await P.notify(-1009111222444, { amount: '99.99' });
+  assert.deepEqual(usd((await root.get('/global/dashboard')).json()).received, before);
+});
+
+test('the platform dashboard is refused to staff without the overview right', async (t) => {
+  if (!dbOk) return t.skip();
+  const made = await root.send('POST', '/platform-users', { email: 'logs@platform.test', name: 'Logs', role: 'platform_custom', permissions: ['platform.logs.view'] });
+  assert.equal(made.statusCode, 201, made.body);
+  const s = await P.session('logs@platform.test', made.json().temporary_password, { newPassword: 'Staff-password-123' });
+  const secret = (await s.send('POST', '/me/totp/setup')).json().secret;
+  assert.equal((await s.send('POST', '/me/totp/enable', { code: await codeFor(secret) })).statusCode, 200);
+  assert.equal((await s.get('/global/dashboard')).statusCode, 403);
+});
+

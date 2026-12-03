@@ -88,7 +88,7 @@ const PAGE_SIZES = [25, 50, 100];
 const storedPageSize = Number(localStorage.getItem('console.pageSize'));
 const S = {
   me: null, csrf: null, meta: null, features: {}, merchants: null, merchantCache: new Map(), platform: null,
-  range: { preset: '30d', from: null, to: null }, dashCurrency: null,
+  range: { preset: '30d', from: null, to: null }, recentRange: { preset: '30d' }, dashCurrency: null,
   pageSize: PAGE_SIZES.includes(storedPageSize) ? storedPageSize : 50,
   // each report page keeps its own range; the currency choice is shared by them
   reportRanges: { daily: { preset: 'today' }, statement: { preset: '7d' }, amounts: { preset: '30d' } }, reportCurrency: null, reportMonth: null,
@@ -532,7 +532,6 @@ const ICONS = {
     ['rect', { x: 14, y: 12, width: 7, height: 9, rx: 1.5 }], ['rect', { x: 3, y: 16, width: 7, height: 5, rx: 1.5 }]],
   received: [['rect', { x: 2, y: 6, width: 20, height: 12, rx: 2 }], ['circle', { cx: 12, cy: 12, r: 2.5 }], ['path', { d: 'M6 12h.01M18 12h.01' }]],
   receipt: [['path', { d: 'M5 2v20l2.3-1.5L9.7 22l2.3-1.5 2.3 1.5 2.4-1.5L19 22V2l-2.3 1.5L14.3 2 12 3.5 9.7 2 7.3 3.5z' }], ['path', { d: 'M9 8h6M9 12h6M9 16h3' }]],
-  chart: [['path', { d: 'M3 3v18h18' }], ['path', { d: 'M8 17v-4M13 17V8M18 17v-7' }]],
   bank: [['path', { d: 'M3 21h18M5 18V10M9.5 18V10M14.5 18V10M19 18V10' }], ['path', { d: 'M12 3 21 8H3z' }]],
   code: [['path', { d: 'm16 18 6-6-6-6M8 6l-6 6 6 6' }]],
   team: [['circle', { cx: 9, cy: 8, r: 4 }], ['path', { d: 'M2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1' }], ['path', { d: 'm16 11 2 2 4-4' }]],
@@ -577,7 +576,7 @@ function navSections(entries, base, ctx, extraFor = () => null) {
     }
     bySection.get(e[4]).push(e);
   }
-  return order.map((key) => h('nav', { class: 'nav', 'aria-label': t(NAV_SECTIONS[key]) },
+  return order.map((key) => h('nav', { class: 'nav', 'aria-label': t(NAV_SECTIONS[key]), 'data-section': key },
     h('div', { class: 'nav-title', text: t(NAV_SECTIONS[key]) }),
     bySection.get(key).map(([p, label, , ic]) => h('a', {
       href: `#${base}${p}`, 'aria-current': ctx.path === `${base}${p}` ? 'page' : null, 'data-label': t(label),
@@ -599,7 +598,10 @@ function navLinks(ctx) {
     (p) => (p === '/unrouted' && unrouted ? h('span', { class: 'count', text: int(unrouted) }) : null));
 }
 
-/** Search box over the menu; on the platform side it also finds shops by name or code (Enter opens the first hit). */
+/**
+ * Search box over the menu: an item's name, or its section's title (or English key, e.g. "report") for all its items.
+ * On the platform side it also finds shops by name or code (Enter opens the first hit).
+ */
 function menuSearch() {
   const box = h('input', { class: 'inp side-search', type: 'search', placeholder: t('ค้นหาเมนู…'), 'aria-label': t('ค้นหาเมนู'), autocomplete: 'off' });
   const results = h('div', { class: 'menu-results', hidden: true });
@@ -609,8 +611,10 @@ function menuSearch() {
     const q = box.value.trim().toLowerCase();
     for (const nav of root?.querySelectorAll('.nav') ?? []) {
       let shown = 0;
+      const section = `${nav.getAttribute('aria-label') ?? ''} ${nav.dataset.section ?? ''}`.toLowerCase();
+      const whole = Boolean(q) && section.includes(q);
       for (const a of nav.querySelectorAll('a')) {
-        a.hidden = Boolean(q) && !String(a.dataset.label ?? '').toLowerCase().includes(q);
+        a.hidden = Boolean(q) && !whole && !String(a.dataset.label ?? '').toLowerCase().includes(q);
         if (!a.hidden) shown++;
       }
       nav.hidden = shown === 0;
@@ -972,16 +976,12 @@ function attention(items) {
     i.href ? h('a', { class: 'btn sm', href: `#${i.href}` }, t('ดู')) : null)));
 }
 
-function txRow(tx, { mid = null, fresh = false } = {}) {
+/** One received payment as a read-only row (the overview's latest list). */
+function txRow(tx, { fresh = false } = {}) {
   const flagged = tx.review_flag && !tx.reviewed_at;
   const state = tx.intent_id ? badge([`order ${shortRef(tx.claimed_ref)}`, 'b-ok'], tx.claimed_ref)
     : flagged ? badge([t('ต้องตรวจ: {v}', { v: labelOf(FLAGS, tx.review_flag) }), 'b-err'])
       : tx.reviewed_at ? badge([t('ตรวจแล้ว@@status'), ''], tx.review_note ?? '') : badge([t('ยังไม่ผูก order'), '']);
-  const fix = mid && can('payments.manage');
-  const linkBtn = !fix ? null
-    : tx.intent_id ? h('button', { class: 'btn sm', type: 'button', on: { click: () => unlinkTx(mid, tx) } }, t('ยกเลิกการผูก'))
-      : [h('button', { class: 'btn sm', type: 'button', on: { click: () => manualLinkDialog(mid, { trxId: tx.trx_id }) } }, t('ผูกกับ order')),
-        flagged ? h('button', { class: 'btn sm', type: 'button', on: { click: () => reviewTx(mid, tx) } }, t('ตรวจแล้ว')) : null];
   return h('li', { class: `rowi${fresh ? ' is-new' : ''}` },
     h('div', { class: 'amt' }, money(tx.amount, tx.currency), h('small', { text: when(tx.received_at) })),
     h('div', { class: 'main-col' },
@@ -991,7 +991,7 @@ function txRow(tx, { mid = null, fresh = false } = {}) {
         tx.account_label ? h('span', { text: t('เข้าบัญชี {account_label}', { account_label: tx.account_label }) }) : null,
         h('span', null, 'Trx ', h('span', { class: 'mono', text: tx.trx_id })),
         tx.method ? h('span', { text: tx.method }) : null)),
-    h('div', { class: 'state' }, state, linkBtn));
+    h('div', { class: 'state' }, state));
 }
 
 function manualLinkDialog(mid, { orderRef = '', trxId = '' }) {
@@ -1117,8 +1117,11 @@ function currentRange(state = S.range) {
   return state.preset === 'custom' && state.from && state.to ? { from: state.from, to: state.to } : rangeOf(state.preset);
 }
 
-function rangePicker(onChange, state = S.range) {
-  const presets = [['today', t('วันนี้')], ['7d', t('7 วัน')], ['30d', t('30 วัน')], ['month', t('เดือนนี้')], ['custom', t('กำหนดเอง')]];
+/** Date presets and a custom range; only: the preset keys offered (the rest are left out). */
+function rangePicker(onChange, state = S.range, { only = null } = {}) {
+  const presets = [['today', t('วันนี้')], ['7d', t('7 วัน')], ['30d', t('30 วัน')], ['month', t('เดือนนี้')], ['custom', t('กำหนดเอง')]]
+    .filter(([key]) => !only || only.includes(key));
+  if (only && !only.includes(state.preset)) state.preset = only.at(-1);
   const r = currentRange(state);
   const from = input({ type: 'date', value: r.from, max: todayKey(), 'aria-label': t('ตั้งแต่วันที่') });
   const to = input({ type: 'date', value: r.to, max: todayKey(), 'aria-label': t('ถึงวันที่') });
@@ -1347,7 +1350,7 @@ const OUTCOMES = [
 
 /** Share in whole percent; a tiny non-zero share is "<1%" and an almost-whole one ">99%", never a misleading 0 or 100. */
 function pct(n, of) {
-  if (!(of > 0)) return '–';
+  if (!(of > 0)) return '—';
   const v = Math.round((n / of) * 100);
   if (n > 0 && v === 0) return '<1%';
   if (n < of && v === 100) return '>99%';
@@ -1428,12 +1431,14 @@ function currencySwitch(currencies, selected, pick) {
 /**
  * The numbers part of an overview page for the chosen range, one currency at a time (money is never added
  * across currencies). Redrawn only when the numbers change, so a refresh leaves the chart under the pointer alone.
- * withRange false: the last 30 days, as the server gives people without report rights.
+ * recentOnly: the presets inside the last 30 days, no custom range (the server limits people without report rights
+ * the same way).
  */
-function dashboardView({ url, withRange = true, topSlot = null }) {
+function dashboardView({ url, recentOnly = false, topSlot = null }) {
   const switchSlot = h('div', { class: 'dash-switch' });
+  const state = recentOnly ? S.recentRange : S.range;
   const tools = h('div', { class: 'dash-tools' },
-    withRange ? rangePicker(() => load()) : h('span', { class: 'muted small', text: t('30 วันล่าสุด') }), switchSlot);
+    rangePicker(() => load(), state, recentOnly ? { only: ['today', '7d', '30d'] } : {}), switchSlot);
   const body = h('div', { class: 'dash' }, skeleton(2));
   let data = null;
   let seen = '';
@@ -1456,7 +1461,10 @@ function dashboardView({ url, withRange = true, topSlot = null }) {
         m ? section({ title: t('สัดส่วนการจับคู่'), en: 'Match rate' }, matchShare(m)) : null,
         section({ title: t('คำขอชำระเงิน'), en: 'Requests', aside: t('สร้างในช่วงนี้') }, outcomeBar(data.requests)))));
     topSlot?.replaceChildren(data.top_shops
-      ? section({ title: t('ร้านค้าที่รับเงินมากที่สุด'), en: 'Top shops', aside: can('platform.reports.view') ? h('a', { href: '#/reports/daily' }, t('รายงานเต็ม')) : null },
+      ? section({
+        title: t('ร้านค้าที่รับเงินมากที่สุด'), en: 'Top shops',
+        aside: can('platform.reports.view') ? h('a', { href: `#/reports/daily?from=${r.from}&to=${r.to}` }, t('รายงานเต็ม')) : null,
+      },
         h('div', { 'data-chart': 'top-shops' }, cur ? topShops(data.top_shops, cur) : empty(t('ยังไม่มีเงินเข้าในช่วงนี้'))))
       : '');
   };
@@ -1464,8 +1472,8 @@ function dashboardView({ url, withRange = true, topSlot = null }) {
     const mine = ++seq;
     if (!again && data) body.classList.add('loading');
     try {
-      const r = currentRange();
-      const d = await api(withRange ? `${url}?from=${r.from}&to=${r.to}` : url);
+      const r = currentRange(state);
+      const d = await api(`${url}?from=${r.from}&to=${r.to}`);
       if (mine !== seq) return; // another range was picked meanwhile
       const json = JSON.stringify(d);
       if (json === seen) return;
@@ -1473,7 +1481,10 @@ function dashboardView({ url, withRange = true, topSlot = null }) {
       data = d;
       draw();
     } catch (err) {
-      if (mine === seq && !again && !err.handled) body.replaceChildren(errorBox(err, () => load()));
+      if (mine === seq && !again && !err.handled) {
+        seen = ''; // the next answer is drawn even when it equals the last one shown
+        body.replaceChildren(errorBox(err, () => load()));
+      }
     } finally {
       if (mine === seq) body.classList.remove('loading');
     }
@@ -1489,11 +1500,21 @@ const reportApi = (ctx, page) => (ctx.mid ? `${ctx.base}/reports/${page}` : `/gl
 /** A console link to a report page of the same side. */
 const reportHref = (ctx, page, query = '') => `#${ctx.mid ? `${ctx.base}/reports` : '/reports'}/${page}${query}`;
 const canExportReports = (ctx) => (ctx.mid ? can('reports.export') : can('platform.reports.view'));
-/** A day range passed in the address (?from=&to=, e.g. from a monthly row), or null. */
+/**
+ * A day range passed in the address (?from=&to=, e.g. from a monthly row), or null. It is used once: it leaves the
+ * address, so a later redraw of the page keeps the range picked since.
+ */
 const rangeFromAddress = (ctx) => {
   const [from, to] = [ctx.query.get('from'), ctx.query.get('to')];
+  if (from == null && to == null) return null;
+  ctx.query.delete('from');
+  ctx.query.delete('to');
+  const tail = ctx.query.toString();
+  history.replaceState(history.state, '', `#${ctx.path}${tail ? `?${tail}` : ''}`);
   return /^\d{4}-\d{2}-\d{2}$/.test(from ?? '') && /^\d{4}-\d{2}-\d{2}$/.test(to ?? '') && from <= to ? { from, to } : null;
 };
+/** The shared report currency has no data here (this shop or period) while another currency has. */
+const currencyMissing = (d) => d.currencies.length > 0 && !d.currencies.includes(d.currency);
 
 /** Change from before to now: "+12%" / "−8.5%" / "ใหม่" (nothing before) / "—" (nothing either side). */
 function change(now, before) {
@@ -1507,7 +1528,7 @@ function change(now, before) {
 /** Rate cell text and tone: ≥ 90% ok, ≥ 60% wait, below err (the number is always shown). */
 function rate(n, of) {
   if (!(of > 0)) return { text: '—', tone: '' };
-  const p = (n / of) * 100;
+  const p = Math.round((n / of) * 100); // the whole percent shown
   return { text: pct(n, of), tone: p >= 90 ? 'ok' : p >= 60 ? 'wait' : 'err' };
 }
 
@@ -1518,10 +1539,14 @@ const reportTiles = (tiles) => h('div', { class: 'kpis' }, tiles.map(([key, labe
   sub ? h('span', { class: 'kpi-sub', text: sub }) : null)));
 
 /** A report table in its own scroll box: header rows, body rows (or a note when empty), an optional total row. */
-const reportTable = ({ head, rows, foot = null, cols, emptyText, cls = '' }) => h('div', { class: `table-wrap${cls ? ` ${cls}-wrap` : ''}` }, h('table', { class: `table rpt ${cls}`.trim() },
-  h('thead', null, head),
-  h('tbody', null, rows.length ? rows : h('tr', null, h('td', { class: 'muted', colspan: cols, text: emptyText }))),
-  foot ? h('tfoot', null, foot) : null));
+function reportTable({ head, rows, foot = null, cols, emptyText, cls = '' }) {
+  const thead = h('thead', null, head);
+  for (const th of thead.querySelectorAll('th')) th.setAttribute('scope', th.colSpan > 1 ? 'colgroup' : 'col');
+  return h('div', { class: `table-wrap${cls ? ` ${cls}-wrap` : ''}` }, h('table', { class: `table rpt ${cls}`.trim() },
+    thead,
+    h('tbody', null, rows.length ? rows : h('tr', null, h('td', { class: 'muted', colspan: cols, text: emptyText }))),
+    foot ? h('tfoot', null, foot) : null));
+}
 /** Numeric cells: a "—" for zero in body rows (the total row shows the number). */
 const numCell = (v, { zero = '—', cls = 'n' } = {}) => h('td', { class: cls, text: Number(v) ? int(v) : zero });
 const moneyCell = (v, cur, { zero = '—' } = {}) => h('td', { class: 'm', text: Number(v) ? money(v, cur) : zero });
@@ -1530,15 +1555,18 @@ const toneCell = ({ text, tone }, cls) => h('td', { class: `n ${cls}${tone ? ` $
 /** Loads a report into slot (dimmed on reload); the switch shows the currencies with data. */
 function reportLoader(ctx, { slot, curSlot, url, query, csv = null, draw }) {
   let seq = 0;
-  const load = async () => {
+  // shown: the currency on screen when the shared choice has no data here (the choice stays for other pages)
+  const load = async (shown = null) => {
     const mine = ++seq;
     if (slot.firstChild && !slot.querySelector('.skel')) slot.classList.add('loading');
     else slot.replaceChildren(skeleton(3));
     try {
       const q = query();
-      if (S.reportCurrency) q.set('currency', S.reportCurrency);
+      const cur = shown ?? S.reportCurrency;
+      if (cur) q.set('currency', cur);
       const d = await api(`${url}?${q}`);
       if (mine !== seq || !ctx.alive()) return;
+      if (!shown && currencyMissing(d)) return load(d.currencies[0]);
       q.set('currency', d.currency);
       if (csv) csv.href = `/admin/api${url}.csv?${q}`;
       curSlot.replaceChildren(currencySwitch(d.currencies.includes(d.currency) ? d.currencies : [d.currency, ...d.currencies], d.currency, (c) => {
@@ -1590,14 +1618,19 @@ function dailyTiles(d) {
   ]);
 }
 
-/** The money and request columns shared by the daily and monthly tables (after the name / date). */
-const moneyCells = (x, cur, opts) => [
-  moneyCell(x.received.total, cur, opts), numCell(x.received.count, opts),
-  ...(x.change ? [toneCell(x.change, 'chg')] : []),
-  moneyCell(x.matched.total, cur, opts), numCell(x.matched.count, opts),
-  moneyCell(x.unmatched.total, cur, opts), numCell(x.unmatched.count, opts),
-  numCell(x.requests.created, opts), numCell(x.requests.paid, opts), toneCell(rate(x.requests.paid, x.requests.created), 'rate'),
-];
+/** The money and request columns shared by the daily and monthly tables (after the name / date); total: the total
+ *  row, which shows its zeros ($0.00, 0) where body rows show "—". */
+const moneyCells = (x, cur, total = false) => {
+  const nz = total ? { zero: '0' } : {};
+  const mz = total ? { zero: money(0, cur) } : {};
+  return [
+    moneyCell(x.received.total, cur, mz), numCell(x.received.count, nz),
+    ...(x.change ? [toneCell(x.change, 'chg')] : []),
+    moneyCell(x.matched.total, cur, mz), numCell(x.matched.count, nz),
+    moneyCell(x.unmatched.total, cur, mz), numCell(x.unmatched.count, nz),
+    numCell(x.requests.created, nz), numCell(x.requests.paid, nz), toneCell(rate(x.requests.paid, x.requests.created), 'rate'),
+  ];
+};
 /** The two header rows of those columns (withChange: the "vs previous" column of the daily report). */
 const moneyHead = (first, withChange) => [
   h('tr', null, h('th', { class: 'rank', rowspan: 2, text: '#' }), h('th', { class: 'l', rowspan: 2, text: first }),
@@ -1622,7 +1655,7 @@ function dailyReportTable(ctx, d) {
     head: moneyHead(ctx.mid ? t('บัญชี ABA') : t('ร้านค้า'), true),
     rows,
     foot: h('tr', null, h('td', null), h('td', { class: 'name', text: t('รวมทั้งหมด') }),
-      moneyCells({ ...tt, change: change(tt.received.total, tt.prev_received_total) }, cur, { zero: '0' })),
+      moneyCells({ ...tt, change: change(tt.received.total, tt.prev_received_total) }, cur, true)),
   });
 }
 
@@ -1690,7 +1723,7 @@ function monthlyReportTable(ctx, d) {
     cols: 11, emptyText: t('ยังไม่มีข้อมูลในช่วงนี้'),
     head: moneyHead(t('วันที่'), false),
     rows,
-    foot: h('tr', null, h('td', null), h('td', { class: 'name', text: t('รวมทั้งหมด') }), moneyCells(d.totals, cur, { zero: '0' })),
+    foot: h('tr', null, h('td', null), h('td', { class: 'name', text: t('รวมทั้งหมด') }), moneyCells(d.totals, cur, true)),
   });
 }
 
@@ -1704,10 +1737,12 @@ async function reportStatementPage(ctx) {
   const curSlot = h('div', { class: 'dash-switch' });
   const sumLine = h('p', { class: 'note', 'data-sum': '' });
   const csv = canExportReports(ctx) ? h('a', { class: 'btn', href: '#', download: '' }, t('ส่งออก CSV')) : null;
+  let shown = null; // the currency on screen when the shared choice has no data here (the choice stays for other pages)
   const params = () => {
     const r = currentRange(state);
     const q = new URLSearchParams({ from: r.from, to: r.to });
-    if (S.reportCurrency) q.set('currency', S.reportCurrency);
+    const cur = shown ?? S.reportCurrency;
+    if (cur) q.set('currency', cur);
     if (ctx.mid && /^\d+$/.test(query.state.account)) q.set('account_id', query.state.account);
     if (!ctx.mid && /^\d+$/.test(query.state.shop)) q.set('merchant_id', query.state.shop);
     return q;
@@ -1716,28 +1751,38 @@ async function reportStatementPage(ctx) {
   const list = serverList(ctx, {
     slot, url, query, params, sizeInPager: false,
     onData: (d) => {
+      if (!shown && currencyMissing(d)) {
+        shown = d.currencies[0];
+        list.reload();
+        return false;
+      }
       const q = params();
       q.set('currency', d.currency);
       if (csv) csv.href = `/admin/api${url}.csv?${q}`;
       curSlot.replaceChildren(currencySwitch(d.currencies.includes(d.currency) ? d.currencies : [d.currency, ...d.currencies], d.currency, (c) => {
         S.reportCurrency = c;
-        list.reload();
+        reload();
       }) ?? '');
       sumLine.textContent = t('รวมในช่วงนี้ {money} · {int} รายการ', { money: money(d.sum, d.currency), int: int(d.total) });
     },
     renderRows: (rows) => statementTable(ctx, rows, (query.state.page - 1) * S.pageSize),
     emptyView: () => empty(t('ไม่มีรายการในช่วงนี้'), t('ลองเปลี่ยนช่วงวันที่หรือตัวกรอง')),
   });
+  // a new period, filter or currency asks for the shared choice again
+  const reload = () => {
+    shown = null;
+    list.reload();
+  };
   const accounts = ctx.mid ? await accountOptions(ctx).catch(() => []) : [];
   const shops = ctx.mid ? [] : await loadMerchants().catch(() => []);
   if (!ctx.alive()) return;
-  const shopSelect = shops.length > 1 ? h('select', { class: 'inp', 'aria-label': t('ร้านค้า'), on: { change: (e) => { query.state.shop = e.target.value; list.reload(); } } },
+  const shopSelect = shops.length > 1 ? h('select', { class: 'inp', 'aria-label': t('ร้านค้า'), on: { change: (e) => { query.state.shop = e.target.value; reload(); } } },
     h('option', { value: '', text: t('ทุกร้าน') }), shops.map((m) => h('option', { value: m.id, text: m.name, selected: String(m.id) === query.state.shop }))) : null;
   renderShell(ctx, pageFrame({ title: t('รายการเดินบัญชี'), en: 'Statement', crumb: ctx.mid ? crumbFor(ctx) : null, actions: csv },
     h('p', { class: 'note', text: t('เงินเข้าทุกรายการพร้อมยอดสะสมของช่วงที่เลือก (เงินเข้าบัญชี ABA ของร้านโดยตรง ระบบไม่ได้ถือเงิน จึงไม่มียอดคงเหลือ)') }),
-    h('div', { class: 'dash-tools' }, rangePicker(() => list.reload(), state), curSlot),
+    h('div', { class: 'dash-tools' }, rangePicker(() => reload(), state), curSlot),
     h('div', { class: 'toolbar' },
-      ctx.mid ? accountSelect(accounts, query.state.account, (v) => { query.state.account = v; list.reload(); }) : shopSelect,
+      ctx.mid ? accountSelect(accounts, query.state.account, (v) => { query.state.account = v; reload(); }) : shopSelect,
       h('span', { class: 'spacer' }), pageSizeSelect((n) => list.setSize(n))),
     sumLine,
     section({ flush: true }, slot)));
@@ -1777,9 +1822,9 @@ function statementTable(ctx, rows, offset) {
   });
 }
 
-/** A small switch of options ([key, label]); the pressed one follows the pick. */
-function segmented(options, value, onPick, attr = 'data-view') {
-  const group = h('div', { class: 'seg', role: 'group' });
+/** A small switch of options ([key, label]) named label; the pressed one follows the pick. */
+function segmented(options, value, onPick, { label, attr = 'data-view' }) {
+  const group = h('div', { class: 'seg', role: 'group', 'aria-label': label });
   for (const [key, label] of options) {
     group.append(h('button', {
       type: 'button', [attr]: key, 'aria-pressed': String(key === value),
@@ -1798,10 +1843,13 @@ const rangeLabel = (bk, cur) => {
   const m = (n) => `${cur === 'KHR' ? '៛' : '$'}${Number(n).toLocaleString('en-US')}`;
   return bk.to == null ? `${m(bk.from)}+` : `${m(bk.from)}–${m(bk.to)}`;
 };
-/** The statuses of each view: [key, label, series class] (the first is the success). */
+/**
+ * The statuses of each view: [key, label, series class, the status it is a part of] (the first is the success).
+ * Received: "needs review" is a part of "not matched", which counts every payment without an order.
+ */
 const AMOUNT_VIEWS = {
   requests: [['paid', tk('ชำระแล้ว'), 's-paid'], ['cancelled', tk('ยกเลิก@@status'), 's-cancelled'], ['expired', tk('หมดอายุ'), 's-expired'], ['pending', tk('รอจ่าย'), 's-pending']],
-  received: [['matched', tk('จับคู่สำเร็จ'), 's-matched'], ['unmatched', tk('ยังไม่จับคู่'), 's-unmatched'], ['review', tk('ต้องตรวจ'), 's-cancelled']],
+  received: [['matched', tk('จับคู่สำเร็จ'), 's-matched'], ['unmatched', tk('ยังไม่จับคู่'), 's-unmatched'], ['review', tk('ในนั้นต้องตรวจ'), 's-cancelled', 'unmatched']],
 };
 
 /** Amounts: how many requests (or payments) at each amount and how many succeeded: ranges and the 20 most frequent. */
@@ -1834,7 +1882,7 @@ async function reportAmountsPage(ctx) {
         query.state.view = k;
         query.save();
         load();
-      }),
+      }, { label: t('มุมมอง') }),
       h('span', { class: 'spacer' }), shopSelect),
     slot));
   load();
@@ -1842,27 +1890,31 @@ async function reportAmountsPage(ctx) {
 
 function amountsView(d) {
   const view = AMOUNT_VIEWS[d.kind] ?? AMOUNT_VIEWS.requests;
-  const [ok, failed, third, fourth] = view;
+  const [ok, failed] = view;
   const tt = d.totals;
   const requests = d.kind !== 'received';
   const tiles = reportTiles([
     ['total', requests ? t('คำขอทั้งหมด') : t('เงินเข้าทั้งหมด'), int(tt.total), t('ในช่วงที่เลือก')],
     ['ok', t(ok[1]), int(tt[ok[0]]), t('{pct} ของทั้งหมด', { pct: pct(tt[ok[0]], tt.total) }), ok[2]],
-    ['failed', t(failed[1]), int(tt[failed[0]]), requests ? t('+{n} หมดอายุ', { n: int(tt.expired) }) : t('+{n} ต้องตรวจ', { n: int(tt.review) }), failed[2]],
+    ['failed', t(failed[1]), int(tt[failed[0]]), requests ? t('+{n} หมดอายุ', { n: int(tt.expired) }) : t('ในนั้นต้องตรวจ {n}', { n: int(tt.review) }), failed[2]],
     ['rate', requests ? t('อัตราสำเร็จ') : t('อัตราจับคู่'), pct(tt[ok[0]], tt.total), t('{int} จาก {total}', { int: int(tt[ok[0]]), total: int(tt.total) })],
   ]);
-  const parts = view.map(([k, label, cls]) => ({ n: tt[k], cls, label }));
+  const parts = view.map(([k, label, cls, partOf]) => ({ key: k, n: tt[k], cls, label, partOf }));
+  // the bar's segments do not overlap: a status shows without the statuses that are a part of it
+  const segments = parts.map((p) => ({ ...p, n: p.n - parts.filter((x) => x.partOf === p.key).reduce((a, x) => a + x.n, 0) }));
   const share = h('div', { class: 'outcomes', 'data-chart': 'share' },
-    segBar(parts, parts.map((p) => `${t(p.label)} ${int(p.n)}`).join(', ')),
+    segBar(segments, parts.map((p) => `${t(p.label)} ${int(p.n)}`).join(', ')),
     h('ul', { class: 'legend legend-list' }, parts.map((p) => h('li', { class: 'legend-item' },
       h('i', { class: `key ${p.cls}` }), h('span', { text: t(p.label) }), h('b', { class: 'num', text: int(p.n) }), h('span', { class: 'muted', text: pct(p.n, tt.total) })))));
   // the busiest range, the weakest range (at least 5 items) and the overall rate
   const busiest = [...d.buckets].sort((a, b) => b.total - a.total)[0];
   const weakest = d.buckets.filter((b) => b.total >= 5).sort((a, b) => a[ok[0]] / a.total - b[ok[0]] / b.total)[0];
+  const lowest = (v) => (requests ? t('อัตราสำเร็จต่ำสุด {range} ({pct})', v) : t('อัตราจับคู่ต่ำสุด {range} ({pct})', v));
+  const overall = (v) => (requests ? t('อัตราสำเร็จโดยรวม {pct}', v) : t('อัตราจับคู่โดยรวม {pct}', v));
   const insight = tt.total ? h('p', { class: 'callout', 'data-insight': '' }, [
     t('ช่วงที่มีรายการมากที่สุด {range}', { range: rangeLabel(busiest, d.currency) }),
-    weakest ? t('อัตราสำเร็จต่ำสุด {range} ({pct})', { range: rangeLabel(weakest, d.currency), pct: pct(weakest[ok[0]], weakest.total) }) : null,
-    t('อัตราสำเร็จโดยรวม {pct}', { pct: pct(tt[ok[0]], tt.total) }),
+    weakest ? lowest({ range: rangeLabel(weakest, d.currency), pct: pct(weakest[ok[0]], weakest.total) }) : null,
+    overall({ pct: pct(tt[ok[0]], tt.total) }),
   ].filter(Boolean).join(' · ')) : null;
   const statusHead = view.map(([, label]) => h('th', { text: t(label) }));
   const statusCells = (x) => view.map(([k]) => numCell(x[k]));
@@ -2711,7 +2763,7 @@ function merchantOverview(ctx) {
   });
   const live = h('span', { class: 'live on' }, h('i'), h('span', { text: t('อัปเดตอัตโนมัติ') }));
   const renameBtn = can('merchant.manage') ? h('button', { class: 'btn sm', type: 'button', on: { click: () => renameMerchant(ctx.merchant) } }, t('แก้ชื่อร้าน')) : null;
-  const dash = dashboardView({ url: `${ctx.base}/dashboard`, withRange: can('reports.view') });
+  const dash = dashboardView({ url: `${ctx.base}/dashboard`, recentOnly: !can('reports.view') });
   const today = section({ title: t('สถานะวันนี้'), en: 'Today' }, attn);
   renderShell(ctx, pageFrame({ title: ctx.merchant.name, sub: t('ภาพรวม · {code}', { code: ctx.merchant.code }), crumb: crumbFor(ctx), actions: [live, can('transactions.view') ? soundBtn : null, renameBtn] },
     setup,
@@ -2736,7 +2788,7 @@ function merchantOverview(ctx) {
       ]);
     }, { refresh: again });
     if (can('transactions.view')) {
-      fill(latest, () => api(`${ctx.base}/transactions?page_size=10`), ({ data }) => {
+      fill(latest, () => api(`${ctx.base}/transactions?page_size=10&count=0`), ({ data }) => {
         if (!data.length) return empty(t('ยังไม่มีเงินเข้า'), t('เมื่อลูกค้าจ่ายผ่าน KHQR รายการจะขึ้นที่นี่ภายในไม่กี่วินาที'));
         const fresh = lastTopId == null ? new Set() : new Set(data.filter((row) => row.id > lastTopId).map((row) => row.id));
         if (fresh.size) chime();
@@ -2791,7 +2843,7 @@ function listQuery(ctx, defaults = {}, allowed = {}) {
   for (const key of Object.keys(state)) {
     const v = ctx.query.get(key);
     if (v == null) continue;
-    if (key === 'page') state.page = Math.max(1, Number.parseInt(v, 10) || 1);
+    if (key === 'page') state.page = Math.min(100_000, Math.max(1, Number.parseInt(v, 10) || 1)); // the server's limit
     else if (!allowed[key] || allowed[key].includes(v)) state[key] = v.trim().slice(0, 100);
   }
   const save = () => {
@@ -2918,7 +2970,7 @@ function serverList(ctx, { slot, url, query, params = () => new URLSearchParams(
         save();
         if (r.total > 0) return load();
       }
-      onData?.(r);
+      if (onData?.(r) === false) return; // it asked for other data
       slot.replaceChildren(!r.data.length ? (state.q ? noMatch(state.q) : emptyView())
         : h('div', null, renderRows ? renderRows(r.data) : h('ul', { class: wrapClass }, r.data.map(renderItem)), pager({
           page: state.page, pageSize: S.pageSize, total: r.total,
@@ -3041,6 +3093,10 @@ const amountDiffers = (tx) => paidDiffers({
   paid: tx.amount, paidCurrency: tx.currency, qr: tx.order_pay_amount, price: tx.order_amount, currency: tx.order_currency ?? tx.currency,
 });
 
+/** The shop-name warning of a payment, muted once it is reviewed or linked to an order. */
+const warnChip = (tx) => (tx.review_flag
+  ? h('span', { class: `warn-chip${tx.reviewed_at || tx.intent_id ? ' muted' : ''}`, text: `⚠ ${labelOf(FLAGS, tx.review_flag)}` }) : null);
+
 /** Received payments as a table (cards on phones): order, status, Trx, payer, account, amounts, times. */
 function txTable(ctx, rows) {
   const head = {
@@ -3070,7 +3126,7 @@ function txTable(ctx, rows) {
         tx.payer_account ? h('span', { class: 'sub mono', text: tx.payer_account }) : null),
       h('td', { class: 'c-acct', 'data-label': head.acct },
         h('div', { title: tx.account_label ?? null, text: tx.account_label ?? '—' }),
-        h('span', { class: 'sub' }, tx.notice_name ?? '', tx.review_flag ? h('span', { class: 'warn-chip', text: `⚠ ${labelOf(FLAGS, tx.review_flag)}` }) : null)),
+        h('span', { class: 'sub' }, tx.notice_name ?? '', warnChip(tx))),
       h('td', { class: 'c-amt', 'data-label': head.amt },
         cellPair('amt-line', t('ขอ'), h('b', { text: tx.order_pay_amount != null ? money(tx.order_pay_amount, tx.order_currency ?? tx.currency) : '—' })),
         cellPair('amt-line', t('โอน'), h('b', { class: amountDiffers(tx) ? 'amt-diff' : null, title: amountDiffers(tx) ? t('ยอดที่โอนไม่ตรงกับยอดใน QR') : null, text: money(tx.amount, tx.currency) }))),
@@ -3106,8 +3162,8 @@ function txDetails(ctx, tx) {
         tx.payer_account ? [t('บัญชีผู้จ่าย'), h('span', { class: 'mono', text: tx.payer_account })] : null,
         tx.method ? [t('ช่องทาง'), tx.method] : null,
         [t('เข้าบัญชี'), tx.account_label ?? '—'],
-        [t('ชื่อร้านในแจ้งเตือน'), h('span', null, tx.notice_name ?? '—', tx.review_flag ? h('span', { class: 'warn-chip', text: `⚠ ${labelOf(FLAGS, tx.review_flag)}` }) : null)],
-        [t('เวลาในแจ้งเตือน'), whenFull(tx.paid_at)],
+        [t('ชื่อร้านในแจ้งเตือน'), h('span', null, tx.notice_name ?? '—', warnChip(tx))],
+        [t('เวลาในแจ้งเตือน'), stamp(tx.paid_at)],
         [t('ระบบได้รับเมื่อ'), stamp(tx.received_at)],
         tx.reviewed_at ? [t('ตรวจแล้วเมื่อ'), stamp(tx.reviewed_at)] : null,
         tx.review_note ? [t('หมายเหตุการตรวจ'), tx.review_note] : null,
@@ -3115,10 +3171,16 @@ function txDetails(ctx, tx) {
       tx.intent_id ? section({ title: t('order ที่ผูกอยู่') }, kvList([
         [t('เลข order'), copyValue(tx.claimed_ref, `order ${tx.claimed_ref}`)],
         tx.customer_ref ? [t('ลูกค้า'), tx.customer_ref] : null,
-        [t('ยอด QR'), h('b', { class: amountDiffers(tx) ? 'amt-diff' : null, text: money(tx.order_pay_amount, tx.order_currency ?? tx.currency) })],
-        tx.order_amount != null && tx.order_amount !== tx.order_pay_amount ? [t('ราคา'), money(tx.order_amount, tx.order_currency ?? tx.currency)] : null,
-        [t('สร้าง QR เมื่อ'), stamp(tx.order_created_at)],
-        tx.order_created_at ? [t('ใช้เวลาจ่าย'), duration(tx.order_created_at, tx.received_at) ?? '—'] : null,
+        // the order's QR amount, price and times are payment-request data: without that right the server leaves them out
+        ...(tx.order_pay_amount == null ? [] : [
+          [t('ยอด QR'), h('b', { text: money(tx.order_pay_amount, tx.order_currency ?? tx.currency) })],
+          [t('ยอดที่โอน'), h('b', {
+            class: amountDiffers(tx) ? 'amt-diff' : null, title: amountDiffers(tx) ? t('ยอดที่โอนไม่ตรงกับยอดใน QR') : null, text: money(tx.amount, tx.currency),
+          })],
+          tx.order_amount != null && tx.order_amount !== tx.order_pay_amount ? [t('ราคา'), money(tx.order_amount, tx.order_currency ?? tx.currency)] : null,
+          [t('สร้าง QR เมื่อ'), stamp(tx.order_created_at)],
+          tx.order_created_at ? [t('ใช้เวลาจ่าย'), duration(tx.order_created_at, tx.received_at) ?? '—'] : null,
+        ]),
       ])) : null),
     actions,
   });
@@ -3282,8 +3344,8 @@ function accountSelect(accounts, value, onPick) {
 async function transactionsPage(ctx) {
   const slot = h('div');
   // a link from a payment request brings the day of its money (the list filters by date)
-  const [from, to] = [ctx.query.get('from'), ctx.query.get('to')];
-  if (/^\d{4}-\d{2}-\d{2}$/.test(from ?? '') && /^\d{4}-\d{2}-\d{2}$/.test(to ?? '') && from <= to) S.range = { preset: 'custom', from, to };
+  const given = rangeFromAddress(ctx);
+  if (given) S.range = { preset: 'custom', ...given };
   const query = listQuery(ctx, { status: 'all', account: '' }, { status: TX_FILTERS.map(([k]) => k) });
   const { state } = query;
   const params = () => {

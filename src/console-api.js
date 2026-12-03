@@ -297,8 +297,9 @@ export function registerConsoleApi(app, deps) {
     ...(await reports.dashboard({ merchantId: null, from: req.query.from, to: req.query.to, topShops: can(req.user, 'platform.reports.view') })),
   }));
 
+  // per-shop daily rows: the all-shops report
   route('GET', '/global/daily', {
-    ...authed(needPlatform('platform.overview.view', 'platform.reports.view')),
+    ...authed(needPlatform('platform.reports.view')),
     schema: { querystring: { type: 'object', properties: { from: day, to: day } } },
   }, async (req) => ({ ok: true, ...(await reports.daily({ merchantId: null, from: req.query.from, to: req.query.to })) }));
 
@@ -398,8 +399,14 @@ export function registerConsoleApi(app, deps) {
     merchantId: req.mid, accountId: req.query.account_id, from: req.query.from, to: req.query.to, status: req.query.status, q: req.query.q,
   });
 
-  route('GET', '/m/:mid/transactions', scoped('transactions.view', { schema: { params: idParam('mid'), querystring: txQuery } }), async (req) => {
-    const { rows, total } = await reports.transactionPage({ ...txArgs(req), page: req.query.page, pageSize: req.query.page_size });
+  route('GET', '/m/:mid/transactions', scoped('transactions.view', {
+    // count=0: no total (the overview's latest list has no pager)
+    schema: { params: idParam('mid'), querystring: { ...txQuery, properties: { ...txQuery.properties, count: { type: 'integer', enum: [0, 1], default: 1 } } } },
+  }), async (req) => {
+    const { rows, total } = await reports.transactionPage({
+      ...txArgs(req), page: req.query.page, pageSize: req.query.page_size, count: req.query.count === 1,
+      withOrders: can(req.user, 'payments.view'), // the order's QR amount, price, time and customer are payment-request data
+    });
     return { ok: true, data: rows, total, page: req.query.page, page_size: req.query.page_size };
   });
 
@@ -450,17 +457,24 @@ export function registerConsoleApi(app, deps) {
   route('GET', '/m/:mid/dashboard', scoped('overview.view', {
     schema: { params: idParam('mid'), querystring: { type: 'object', properties: { from: day, to: day } } },
   }), async (req) => {
-    // without reports: what the overview always showed (the last 30 days), no daily series and no other ranges
+    // without reports: no daily series, and only ranges inside the last 30 days the overview always showed (clamped;
+    // a range left empty by the clamp falls back to the 30 days)
     const reportsOk = can(req.user, 'reports.view');
-    const range = reportsOk ? { from: req.query.from, to: req.query.to } : {};
-    return { ok: true, ...(await reports.dashboard({ merchantId: req.mid, ...range, daily: reportsOk })) };
+    let { from, to } = req.query;
+    if (!reportsOk) {
+      const last = reports.range();
+      from = from && from > last.from ? from : last.from;
+      to = to && to < last.to ? to : last.to;
+      if (from > to) ({ from, to } = last);
+    }
+    return { ok: true, ...(await reports.dashboard({ merchantId: req.mid, from, to, daily: reportsOk })) };
   });
 
   // ---------- report pages: daily, monthly, statement, amounts (shop: /m/:mid/reports/*, platform: /global/reports/*) ----------
 
   const currencyQ = { type: 'string', enum: ['USD', 'KHR'] };
   const rangeQ = { from: day, to: day, currency: currencyQ };
-  const monthQ = { month: { type: 'string', pattern: '^\\d{4}-\\d{2}$' }, currency: currencyQ };
+  const monthQ = { month: { type: 'string', pattern: '^\\d{4}-(0[1-9]|1[0-2])$' }, currency: currencyQ };
   const statementQ = { ...rangeQ, account_id: { type: 'integer', minimum: 1 }, ...paging };
   const amountsQ = { ...rangeQ, kind: { type: 'string', enum: ['requests', 'received'], default: 'requests' } };
   const shopFilter = { merchant_id: { type: 'integer', minimum: 1 } };
@@ -480,13 +494,6 @@ export function registerConsoleApi(app, deps) {
   const dailyCsv = (d) => Reports.csv(d.rows.map((r) => ({ name: r.name, currency: d.currency, ...flat(r), prev: r.prev_received_total })),
     [['name', 'name'], ['currency', 'currency'], ...MONEY_COLUMNS, ['prev', `received ${d.previous.from}..${d.previous.to}`]]);
   const monthlyCsv = (d) => Reports.csv(d.days.map((x) => ({ day: x.day, currency: d.currency, ...flat(x) })), [['day', 'day'], ['currency', 'currency'], ...MONEY_COLUMNS]);
-  const kindOf = (x) => (x.intent_id ? 'order payment' : 'direct');
-  const stateOf = (x) => (x.intent_id ? 'matched' : x.review_flag && !x.reviewed_at ? 'needs review' : x.reviewed_at ? 'reviewed' : 'not matched');
-  const statementCsv = (d, withShop) => Reports.csv(d.rows.map((x) => ({ ...x, kind: kindOf(x), state: stateOf(x) })), [
-    ['received_at', 'received at'], ...(withShop ? [['merchant_name', 'shop']] : []), ['account_label', 'ABA account'], ['trx_id', 'Trx ID'],
-    ['claimed_ref', 'order'], ['customer_ref', 'customer'], ['kind', 'type'], ['state', 'status'], ['currency', 'currency'], ['amount', 'amount'],
-    ['balance_before', 'running total before'], ['balance_after', 'running total after'],
-  ]);
   const exported = (req, report, range, global = false) => audit.record({
     actor: userActor(actor(req)), ...(global ? {} : { merchantId: req.mid }), action: global ? 'report.export_global' : 'report.export', ip: req.ip, details: { report, ...range },
   });
@@ -508,20 +515,22 @@ export function registerConsoleApi(app, deps) {
   });
   const statementArgs = (req) => ({
     from: req.query.from, to: req.query.to, currency: req.query.currency, accountId: req.query.account_id, page: req.query.page, pageSize: req.query.page_size,
+    withOrders: can(req.user, 'payments.view'), // the customer ref and request id are payment-request data (platform: the shops right)
   });
   // single payments: the report right and the received-payments right
   route('GET', '/m/:mid/reports/statement', {
     preHandler: [session, merchantScope, needAll('reports.view', 'transactions.view')], schema: { params: idParam('mid'), querystring: qs(statementQ) },
   }, async (req) => {
-    const d = await reports.reportStatement({ merchantId: req.mid, ...statementArgs(req) });
-    return { ok: true, ...d, data: d.rows, page: req.query.page, page_size: req.query.page_size };
+    const { rows, ...d } = await reports.reportStatement({ merchantId: req.mid, ...statementArgs(req) });
+    return { ok: true, ...d, data: rows, page: req.query.page, page_size: req.query.page_size };
   });
   route('GET', '/m/:mid/reports/statement.csv', {
     preHandler: [session, merchantScope, needAll('reports.export', 'transactions.view')], schema: { params: idParam('mid'), querystring: qs(statementQ) },
   }, async (req, reply) => {
-    const d = await reports.reportStatement({ merchantId: req.mid, ...statementArgs(req), oldestFirst: true, limit: 10_000 });
-    await exported(req, 'statement', d.range);
-    return csv(reply, `statement-${req.mid}-${d.range.from}-${d.range.to}.csv`, statementCsv(d, false));
+    const body = await reports.statementCsv({ merchantId: req.mid, ...statementArgs(req) });
+    const { from, to } = reports.range(req.query.from, req.query.to);
+    await exported(req, 'statement', { from, to });
+    return csv(reply, `statement-${req.mid}-${from}-${to}.csv`, body);
   });
   route('GET', '/m/:mid/reports/amounts', scoped('reports.view', { schema: { params: idParam('mid'), querystring: qs(amountsQ) } }),
     async (req) => ({ ok: true, ...(await reports.reportAmounts({ merchantId: req.mid, ...amountArgs(req) })) }));
@@ -543,13 +552,14 @@ export function registerConsoleApi(app, deps) {
     return csv(reply, `monthly-all-${d.month}.csv`, monthlyCsv(d));
   });
   route('GET', '/global/reports/statement', platformReports({ schema: { querystring: qs({ ...statementQ, ...shopFilter }) } }), async (req) => {
-    const d = await reports.reportStatement({ shopId: req.query.merchant_id, ...statementArgs(req) });
-    return { ok: true, ...d, data: d.rows, page: req.query.page, page_size: req.query.page_size };
+    const { rows, ...d } = await reports.reportStatement({ shopId: req.query.merchant_id, ...statementArgs(req) });
+    return { ok: true, ...d, data: rows, page: req.query.page, page_size: req.query.page_size };
   });
   route('GET', '/global/reports/statement.csv', platformReports({ schema: { querystring: qs({ ...statementQ, ...shopFilter }) } }), async (req, reply) => {
-    const d = await reports.reportStatement({ shopId: req.query.merchant_id, ...statementArgs(req), oldestFirst: true, limit: 10_000 });
-    await exported(req, 'statement', d.range, true);
-    return csv(reply, `statement-all-${d.range.from}-${d.range.to}.csv`, statementCsv(d, true));
+    const body = await reports.statementCsv({ shopId: req.query.merchant_id, ...statementArgs(req), withShop: true });
+    const { from, to } = reports.range(req.query.from, req.query.to);
+    await exported(req, 'statement', { from, to }, true);
+    return csv(reply, `statement-all-${from}-${to}.csv`, body);
   });
   route('GET', '/global/reports/amounts', platformReports({ schema: { querystring: qs({ ...amountsQ, ...shopFilter }) } }),
     async (req) => ({ ok: true, ...(await reports.reportAmounts({ shopId: req.query.merchant_id, ...amountArgs(req) })) }));
