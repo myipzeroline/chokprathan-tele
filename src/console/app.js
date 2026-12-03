@@ -968,30 +968,6 @@ function txRow(tx, { mid = null, fresh = false } = {}) {
     h('div', { class: 'state' }, state, linkBtn));
 }
 
-function paymentRow(p, mid) {
-  const adjusted = p.adjustment && Number(p.adjustment) !== 0;
-  const actions = [];
-  if (p.status === 'pending') actions.push(h('a', { class: 'btn sm', href: safeHref(p.pay_url), target: '_blank', rel: 'noopener' }, t('หน้าจ่ายเงิน')));
-  if (can('payments.manage') && p.status !== 'paid') {
-    actions.push(h('button', { class: 'btn sm', type: 'button', on: { click: () => manualLinkDialog(mid, { orderRef: p.order_ref }) } }, t('ผูกรายการ')));
-  }
-  if (can('payments.manage') && p.status === 'pending') {
-    actions.push(h('button', { class: 'btn sm danger', type: 'button', on: { click: () => cancelPayment(mid, p) } }, t('ยกเลิก')));
-  }
-  return h('li', { class: 'rowi' },
-    h('div', { class: 'amt' }, money(p.pay_amount, p.currency),
-      h('small', { text: adjusted ? t('ราคา {money}', { money: money(p.amount, p.currency) }) : p.currency })),
-    h('div', { class: 'main-col' },
-      h('div', { class: 'who' }, 'order ', h('span', { class: p.order_ref.length > 18 ? 'mono' : null, text: p.order_ref })),
-      h('div', { class: 'meta' },
-        h('span', { text: t('สร้าง {when}', { when: when(p.created_at) }) }),
-        p.status === 'paid' ? h('span', { text: t('จ่าย {when}', { when: when(p.paid_at) }) }) : h('span', { text: t('หมดอายุ {when}', { when: when(p.expires_at) }) }),
-        p.account_label ? h('span', { text: t('บัญชี {account_label}', { account_label: p.account_label }) }) : null,
-        p.trx_id ? h('span', null, 'Trx ', h('span', { class: 'mono', text: p.trx_id })) : null,
-        p.matched_by === 'manual' ? h('span', { text: t('ผูกด้วยมือ') }) : null)),
-    h('div', { class: 'state' }, badge(labelPair(PAYMENT_STATUS, p.status)), actions));
-}
-
 function manualLinkDialog(mid, { orderRef = '', trxId = '' }) {
   const form = h('form', { class: 'form', novalidate: true },
     h('p', { class: 'note', text: t('ใช้เมื่อระบบจับคู่อัตโนมัติไม่ได้ (เช่น ลูกค้าจ่ายไม่ตรงยอด หรือจ่ายหลัง QR หมดอายุ) รายการเงินเข้าต้องเข้าบัญชีเดียวกับ order') }),
@@ -2655,6 +2631,25 @@ const copyBtn = (value, label) => h('button', {
   class: 'copy', type: 'button', title: t('คัดลอก'), 'aria-label': t('คัดลอก {v}', { v: label }),
   on: { click: (e) => { e.stopPropagation(); copy(value); } },
 }, icon('copy'));
+/** A <dl> of label / value pairs (empty pairs left out). */
+const kvList = (pairs) => h('dl', { class: 'kv' }, pairs.filter(Boolean).flatMap(([k, v]) => [h('dt', { text: k }), h('dd', null, v)]));
+/** A value in mono type with its copy button. */
+const copyValue = (value, label) => h('span', { class: 'line' }, h('span', { class: 'mono', text: value }), copyBtn(value, label));
+/** One "label value" line of a table cell (amounts, times). */
+const cellPair = (cls, k, v) => h('div', { class: cls }, h('span', { class: 'k', text: k }), v);
+/** A table row's details button; its accessible name says which row it opens. */
+const eyeBtn = (name, onClick) => h('button', {
+  class: 'btn sm icon-btn', type: 'button', 'aria-label': name, title: t('ดูรายละเอียด'), on: { click: onClick },
+}, icon('eye'));
+/** A dialog action that closes its dialog first (the dialog is made after its buttons, hence getModal). */
+const closing = (getModal, fn) => () => {
+  getModal().close();
+  fn();
+};
+/** Money received that is neither the QR amount nor the price (paying the price is accepted), or came in another
+ *  currency (a forced link). */
+const paidDiffers = ({ paid, paidCurrency, qr, price, currency }) => paid != null && qr != null
+  && (paidCurrency !== currency || (Number(paid) !== Number(qr) && Number(paid) !== Number(price)));
 /** [text, class, title] of a received payment's state; short: "needs review" without its reason (kept as the title). */
 function txState(tx, { short = false } = {}) {
   if (tx.intent_id) return [t('จับคู่สำเร็จ'), 'b-ok'];
@@ -2665,23 +2660,22 @@ function txState(tx, { short = false } = {}) {
   if (tx.reviewed_at) return [t('ตรวจแล้ว@@status'), '', tx.review_note ?? ''];
   return [t('ยังไม่ผูก order'), ''];
 }
-/** The money received is neither the QR amount nor the order's price (paying the price is accepted). */
-const amountDiffers = (tx) => tx.order_pay_amount != null
-  && Number(tx.amount) !== Number(tx.order_pay_amount) && Number(tx.amount) !== Number(tx.order_amount);
+/** The money received is neither the QR amount nor the order's price (paying the price is accepted), or came in
+ *  another currency (a forced link). */
+const amountDiffers = (tx) => paidDiffers({
+  paid: tx.amount, paidCurrency: tx.currency, qr: tx.order_pay_amount, price: tx.order_amount, currency: tx.order_currency ?? tx.currency,
+});
 
 /** Received payments as a table (cards on phones): order, status, Trx, payer, account, amounts, times. */
 function txTable(ctx, rows) {
   const head = {
     order: t('เลข order'), status: t('สถานะ'), trx: 'Trx ID', payer: t('ผู้จ่าย'), acct: t('เข้าบัญชี'), amt: t('ยอดเงิน'), time: t('เวลา'),
   };
-  const pair = (cls, k, v, extra = null) => h('div', { class: cls }, h('span', { class: 'k', text: k }), v, extra);
   const row = (tx) => {
     const [stateText, stateCls, stateTitle] = txState(tx, { short: true });
     const took = tx.intent_id && tx.order_created_at ? duration(tx.order_created_at, tx.received_at) : null;
     return h('tr', null,
-      h('td', { class: 'c-view' }, h('button', {
-        class: 'btn sm icon-btn', type: 'button', 'aria-label': t('ดูรายละเอียด'), title: t('ดูรายละเอียด'), on: { click: () => txDetails(ctx, tx) },
-      }, icon('eye'))),
+      h('td', { class: 'c-view' }, eyeBtn(t('ดูรายละเอียด Trx {trx}', { trx: tx.trx_id }), () => txDetails(ctx, tx))),
       h('td', { class: 'c-order', 'data-label': head.order },
         tx.intent_id
           ? h('div', { class: 'line' },
@@ -2703,11 +2697,11 @@ function txTable(ctx, rows) {
         h('div', { title: tx.account_label ?? null, text: tx.account_label ?? '—' }),
         h('span', { class: 'sub' }, tx.notice_name ?? '', tx.review_flag ? h('span', { class: 'warn-chip', text: `⚠ ${labelOf(FLAGS, tx.review_flag)}` }) : null)),
       h('td', { class: 'c-amt', 'data-label': head.amt },
-        pair('amt-line', t('ขอ'), h('b', { text: tx.order_pay_amount != null ? money(tx.order_pay_amount, tx.currency) : '—' })),
-        pair('amt-line', t('โอน'), h('b', { class: amountDiffers(tx) ? 'amt-diff' : null, title: amountDiffers(tx) ? t('ยอดที่โอนไม่ตรงกับยอดใน QR') : null, text: money(tx.amount, tx.currency) }))),
+        cellPair('amt-line', t('ขอ'), h('b', { text: tx.order_pay_amount != null ? money(tx.order_pay_amount, tx.order_currency ?? tx.currency) : '—' })),
+        cellPair('amt-line', t('โอน'), h('b', { class: amountDiffers(tx) ? 'amt-diff' : null, title: amountDiffers(tx) ? t('ยอดที่โอนไม่ตรงกับยอดใน QR') : null, text: money(tx.amount, tx.currency) }))),
       h('td', { class: 'c-time', 'data-label': head.time },
-        pair('time-line', t('สร้าง'), h('span', { text: stamp(tx.order_created_at) })),
-        pair('time-line', t('รับ'), h('span', { text: stamp(tx.received_at) }))));
+        cellPair('time-line', t('สร้าง'), h('span', { text: stamp(tx.order_created_at) })),
+        cellPair('time-line', t('รับ'), h('span', { text: stamp(tx.received_at) }))));
   };
   return h('div', { class: 'table-wrap tx-wrap' }, h('table', { class: 'table txt' },
     h('thead', null, h('tr', null, h('th', { class: 'c-view' }, h('span', { class: 'sr', text: t('ดูรายละเอียด') })),
@@ -2717,15 +2711,10 @@ function txTable(ctx, rows) {
 
 /** Every field of one received payment, with the actions the user may take on it. */
 function txDetails(ctx, tx) {
-  const kv = (pairs) => h('dl', { class: 'kv' }, pairs.filter(Boolean).flatMap(([k, v]) => [h('dt', { text: k }), h('dd', null, v)]));
-  const withCopy = (value, label) => h('span', { class: 'line' }, h('span', { class: 'mono', text: value }), copyBtn(value, label));
   const manage = can('payments.manage');
   const flagged = tx.review_flag && !tx.reviewed_at;
   let m = null;
-  const then = (fn) => () => {
-    m.close();
-    fn();
-  };
+  const then = (fn) => closing(() => m, fn);
   const actions = !manage ? [] : tx.intent_id
     ? [h('button', { class: 'btn danger', type: 'button', on: { click: then(() => unlinkTx(ctx.mid, tx)) } }, t('ยกเลิกการผูก'))]
     : [flagged ? h('button', { class: 'btn', type: 'button', on: { click: then(() => reviewTx(ctx.mid, tx)) } }, t('ตรวจแล้ว')) : null,
@@ -2734,9 +2723,9 @@ function txDetails(ctx, tx) {
   m = modal({
     title: t('เงินเข้า {money}', { money: money(tx.amount, tx.currency) }),
     content: h('div', { class: 'stack' },
-      kv([
+      kvList([
         [t('สถานะ'), badge([stateText, stateCls])],
-        ['Trx ID', withCopy(tx.trx_id, `Trx ${tx.trx_id}`)],
+        ['Trx ID', copyValue(tx.trx_id, `Trx ${tx.trx_id}`)],
         tx.apv ? ['APV', h('span', { class: 'mono', text: tx.apv })] : null,
         [t('ผู้จ่าย'), tx.payer_name || t('ไม่ทราบชื่อผู้จ่าย')],
         tx.payer_account ? [t('บัญชีผู้จ่าย'), h('span', { class: 'mono', text: tx.payer_account })] : null,
@@ -2748,14 +2737,154 @@ function txDetails(ctx, tx) {
         tx.reviewed_at ? [t('ตรวจแล้วเมื่อ'), stamp(tx.reviewed_at)] : null,
         tx.review_note ? [t('หมายเหตุการตรวจ'), tx.review_note] : null,
       ]),
-      tx.intent_id ? section({ title: t('order ที่ผูกอยู่') }, kv([
-        [t('เลข order'), withCopy(tx.claimed_ref, `order ${tx.claimed_ref}`)],
+      tx.intent_id ? section({ title: t('order ที่ผูกอยู่') }, kvList([
+        [t('เลข order'), copyValue(tx.claimed_ref, `order ${tx.claimed_ref}`)],
         tx.customer_ref ? [t('ลูกค้า'), tx.customer_ref] : null,
-        [t('ยอด QR'), h('b', { class: amountDiffers(tx) ? 'amt-diff' : null, text: money(tx.order_pay_amount, tx.currency) })],
-        tx.order_amount != null && tx.order_amount !== tx.order_pay_amount ? [t('ราคา'), money(tx.order_amount, tx.currency)] : null,
+        [t('ยอด QR'), h('b', { class: amountDiffers(tx) ? 'amt-diff' : null, text: money(tx.order_pay_amount, tx.order_currency ?? tx.currency) })],
+        tx.order_amount != null && tx.order_amount !== tx.order_pay_amount ? [t('ราคา'), money(tx.order_amount, tx.order_currency ?? tx.currency)] : null,
         [t('สร้าง QR เมื่อ'), stamp(tx.order_created_at)],
         tx.order_created_at ? [t('ใช้เวลาจ่าย'), duration(tx.order_created_at, tx.received_at) ?? '—'] : null,
       ])) : null),
+    actions,
+  });
+}
+
+const HOOK_STATE = {
+  sent: [tk('แจ้งเว็บไซต์แล้ว'), 'ok'],
+  pending: [tk('กำลังแจ้งเว็บไซต์'), 'wait'],
+  failed: [tk('แจ้งเว็บไซต์ไม่สำเร็จ'), 'err'],
+};
+const MATCHED_BY = { auto: tk('จับคู่อัตโนมัติ'), manual: tk('ผูกด้วยมือ') };
+/** Webhook state as text, with ⚠ when the website could not be told. */
+const hookText = (p) => {
+  const hook = HOOK_STATE[p.webhook_status];
+  return hook ? [hook[1] === 'err' ? `⚠ ${t(hook[0])}` : t(hook[0]), hook[1]] : null;
+};
+/** The money received for a request is neither its QR amount nor its price (paying the price is accepted), or came
+ *  in another currency (a forced link). */
+const requestAmountDiffers = (p) => paidDiffers({
+  paid: p.paid_amount, paidCurrency: p.paid_currency ?? p.currency, qr: p.pay_amount, price: p.amount, currency: p.currency,
+});
+/** The Received page at the day the money arrived (it filters by date), searched for this Trx ID. */
+const trxHref = (ctx, trx, iso) => {
+  const day = iso ? F.dayKey.format(new Date(iso)) : null;
+  return `#${ctx.base}/transactions?q=${encodeURIComponent(trx)}${day ? `&from=${day}&to=${day}` : ''}`;
+};
+
+/** Payment requests as a table, in the Received table's style (same classes, columns give way, cards on phones). */
+function requestTable(ctx, rows) {
+  const head = {
+    order: t('เลข order'), status: t('สถานะ'), payer: t('ผู้จ่าย'), trx: 'Trx ID', acct: t('เข้าบัญชี'), amt: t('ยอดเงิน'), time: t('เวลา'),
+  };
+  const now = new Date().toISOString();
+  // payer and the money received are received-payment data: without that right the server leaves them out
+  const seePayments = can('transactions.view');
+  const row = (p) => {
+    const paid = p.status === 'paid';
+    // when the money arrived: for a manual link paid_at is the moment someone linked it
+    const moneyAt = p.money_at ?? p.paid_at;
+    const left = p.status === 'pending' ? duration(now, p.expires_at) : null;
+    const sub = left ? t('เหลือ {duration}', { duration: left }) : paid && moneyAt ? duration(p.created_at, moneyAt) : null;
+    const hook = hookText(p);
+    return h('tr', { 'data-id': p.id },
+      h('td', { class: 'c-view' }, eyeBtn(t('ดูรายละเอียด order {ref}', { ref: p.order_ref }), () => requestDetails(ctx, p))),
+      h('td', { class: 'c-order', 'data-label': head.order },
+        h('div', { class: 'line' }, h('span', { class: 'mono', title: p.order_ref, text: shortRef(p.order_ref) }), copyBtn(p.order_ref, `order ${p.order_ref}`)),
+        p.customer_ref ? h('span', { class: 'cust', title: p.customer_ref, text: t('ลูกค้า {v}', { v: p.customer_ref }) }) : null),
+      h('td', { class: 'c-status', 'data-label': head.status },
+        badge(labelPair(PAYMENT_STATUS, p.status)),
+        sub ? h('span', { class: 'sub', title: paid ? t('ตั้งแต่สร้าง QR จนเงินเข้า') : null, text: sub }) : null,
+        // the one webhook state that needs action stays in a column that never hides
+        p.webhook_status === 'failed' ? h('span', { class: 'sub hook-err', text: `⚠ ${t('แจ้งเว็บไซต์ไม่สำเร็จ')}` }) : null),
+      seePayments ? h('td', { class: 'c-payer', 'data-label': head.payer },
+        h('div', { class: 'strong', title: p.payer_name || null, text: p.payer_name || (paid ? t('ไม่ทราบชื่อผู้จ่าย') : '—') }),
+        p.payer_account ? h('span', { class: 'sub mono', text: p.payer_account }) : null) : null,
+      h('td', { class: 'c-trx', 'data-label': head.trx },
+        p.trx_id
+          ? h('div', { class: 'line' },
+            can('transactions.view') ? h('a', { class: 'mono', href: trxHref(ctx, p.trx_id, p.money_at ?? p.paid_at), text: p.trx_id })
+              : h('span', { class: 'mono', text: p.trx_id }),
+            copyBtn(p.trx_id, `Trx ${p.trx_id}`))
+          : h('span', { class: 'muted', text: '—' }),
+        p.matched_by ? h('span', { class: 'sub', text: labelOf(MATCHED_BY, p.matched_by) }) : null),
+      h('td', { class: 'c-acct', 'data-label': head.acct },
+        h('div', { title: p.account_label ?? null, text: p.account_label ?? '—' }),
+        hook && hook[1] !== 'err' ? h('span', { class: `sub hook-${hook[1]}`, text: hook[0] }) : null),
+      h('td', { class: 'c-amt', 'data-label': head.amt },
+        cellPair('amt-line', t('ขอ'), h('b', {
+          title: Number(p.amount) !== Number(p.pay_amount) ? t('ราคา {money}', { money: money(p.amount, p.currency) }) : null, text: money(p.pay_amount, p.currency),
+        })),
+        seePayments ? cellPair('amt-line', t('โอน'), h('b', {
+          class: requestAmountDiffers(p) ? 'amt-diff' : null, title: requestAmountDiffers(p) ? t('ยอดที่โอนไม่ตรงกับยอดใน QR') : null,
+          text: p.paid_amount != null ? money(p.paid_amount, p.paid_currency ?? p.currency) : '—',
+        })) : null),
+      h('td', { class: 'c-time', 'data-label': head.time },
+        cellPair('time-line', t('สร้าง'), h('span', { text: stamp(p.created_at) })),
+        paid ? cellPair('time-line', t('จ่าย'), h('span', { text: stamp(moneyAt) })) : cellPair('time-line', t('หมดอายุ@@at'), h('span', { text: stamp(p.expires_at) }))));
+  };
+  return h('div', { class: 'table-wrap tx-wrap' }, h('table', { class: 'table txt' },
+    h('thead', null, h('tr', null, h('th', { class: 'c-view' }, h('span', { class: 'sr', text: t('ดูรายละเอียด') })),
+      ['order', 'status', seePayments ? 'payer' : null, 'trx', 'acct', 'amt', 'time'].filter(Boolean)
+        .map((k) => h('th', { class: `c-${k}${k === 'amt' ? ' r' : ''}`, text: head[k] })))),
+    h('tbody', null, rows.map(row))));
+}
+
+/** Every field of one payment request, its QR while it can be paid, and the actions the user may take. */
+function requestDetails(ctx, p) {
+  const manage = can('payments.manage');
+  const seePayments = can('transactions.view');
+  // the list may have been drawn before the QR ran out: judge "payable" now, not by the list's status
+  const live = p.status === 'pending' && Date.parse(p.expires_at) > Date.now();
+  const status = p.status === 'pending' && !live ? 'expired' : p.status;
+  const paid = status === 'paid';
+  const hook = hookText(p);
+  let m = null;
+  const then = (fn) => closing(() => m, fn);
+  // pay-page actions: dropped as well if the QR turns out not to work any more
+  const payOnly = { 'data-pay': '' };
+  const actions = [
+    live ? h('a', { class: 'btn', href: safeHref(p.pay_url), target: '_blank', rel: 'noopener', ...payOnly }, t('เปิดหน้าจ่ายเงิน')) : null,
+    live ? h('button', { class: 'btn', type: 'button', ...payOnly, on: { click: () => copy(p.pay_url) } }, t('คัดลอกลิงก์จ่ายเงิน')) : null,
+    paid && p.trx_id && seePayments
+      ? h('a', { class: 'btn', href: trxHref(ctx, p.trx_id, p.money_at ?? p.paid_at), on: { click: () => m.close() } }, t('ดูเงินเข้า')) : null,
+    manage && !paid ? h('button', { class: 'btn', type: 'button', on: { click: then(() => manualLinkDialog(ctx.mid, { orderRef: p.order_ref })) } }, t('ผูกกับเงินเข้า')) : null,
+    manage && live ? h('button', { class: 'btn danger', type: 'button', ...payOnly, on: { click: then(() => cancelPayment(ctx.mid, p)) } }, t('ยกเลิกคำขอ')) : null,
+  ].filter(Boolean);
+  // the QR through the console's own signed-in route (the public one would be logged as a customer's visit)
+  const qr = live ? h('img', {
+    class: 'qr-dialog', src: `/admin/api${ctx.base}/payments/${encodeURIComponent(p.id)}/qr.png`, alt: t('QR สำหรับจ่ายเงิน'), width: 200, height: 200,
+    on: {
+      error: (e) => {
+        const dlg = e.currentTarget.closest('dialog');
+        e.currentTarget.replaceWith(h('p', { class: 'callout', text: t('QR นี้ใช้ไม่ได้แล้ว (คำขออาจหมดอายุหรือถูกชำระแล้ว)') }));
+        for (const el of dlg?.querySelectorAll('[data-pay]') ?? []) el.remove();
+      },
+    },
+  }) : null;
+  m = modal({
+    title: t('คำขอ {money}', { money: money(p.pay_amount, p.currency) }),
+    content: h('div', { class: 'stack' },
+      qr,
+      kvList([
+        [t('สถานะ'), badge(labelPair(PAYMENT_STATUS, status))],
+        [t('เลข order'), copyValue(p.order_ref, `order ${p.order_ref}`)],
+        [t('รหัสคำขอ'), copyValue(p.id, `${t('รหัสคำขอ')} ${p.id}`)],
+        p.customer_ref ? [t('ลูกค้า'), p.customer_ref] : null,
+        [t('ราคา'), money(p.amount, p.currency)],
+        [t('ยอด QR'), money(p.pay_amount, p.currency)],
+        [t('เข้าบัญชี'), p.account_label ?? '—'],
+        [t('สร้างเมื่อ'), stamp(p.created_at)],
+        paid ? null : [t('หมดอายุเมื่อ'), stamp(p.expires_at)],
+        p.trx_id ? ['Trx ID', copyValue(p.trx_id, `Trx ${p.trx_id}`)] : null,
+        paid && seePayments ? [t('ผู้จ่าย'), p.payer_name || t('ไม่ทราบชื่อผู้จ่าย')] : null,
+        p.payer_account ? [t('บัญชีผู้จ่าย'), h('span', { class: 'mono', text: p.payer_account })] : null,
+        p.paid_amount != null ? [t('ยอดที่โอน'), h('b', { class: requestAmountDiffers(p) ? 'amt-diff' : null, text: money(p.paid_amount, p.paid_currency ?? p.currency) })] : null,
+        p.money_at ? [t('เงินเข้าเมื่อ'), stamp(p.money_at)] : null,
+        p.matched_by ? [t('จับคู่'), labelOf(MATCHED_BY, p.matched_by)] : null,
+        p.matched_by === 'manual' && p.paid_at ? [t('ผูกเมื่อ'), stamp(p.paid_at)] : null,
+        paid && p.money_at ? [t('ใช้เวลาจ่าย'), duration(p.created_at, p.money_at) ?? '—'] : null,
+        hook ? [t('แจ้งเว็บไซต์'), hook[0]] : null,
+      ])),
     actions,
   });
 }
@@ -2777,6 +2906,9 @@ function accountSelect(accounts, value, onPick) {
 
 async function transactionsPage(ctx) {
   const slot = h('div');
+  // a link from a payment request brings the day of its money (the list filters by date)
+  const [from, to] = [ctx.query.get('from'), ctx.query.get('to')];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(from ?? '') && /^\d{4}-\d{2}-\d{2}$/.test(to ?? '') && from <= to) S.range = { preset: 'custom', from, to };
   const query = listQuery(ctx, { status: 'all', account: '' }, { status: TX_FILTERS.map(([k]) => k) });
   const { state } = query;
   const params = () => {
@@ -2829,7 +2961,8 @@ async function paymentsPage(ctx) {
       if (/^\d+$/.test(state.account)) q.set('account_id', state.account);
       return q;
     },
-    renderItem: (p) => paymentRow(p, ctx.mid),
+    sizeInPager: false,
+    renderRows: (rows) => requestTable(ctx, rows),
     emptyView: () => (state.status || state.account ? empty(t('ไม่มีคำขอในสถานะนี้'), t('ลองเปลี่ยนตัวกรอง'))
       : empty(t('ยังไม่มีคำขอชำระเงิน'), t('คำขอถูกสร้างจากเว็บไซต์ของร้านผ่าน API เท่านั้น ดูวิธีเชื่อมต่อในหน้า "เชื่อมต่อเว็บไซต์"'))),
   });
@@ -2841,7 +2974,8 @@ async function paymentsPage(ctx) {
       searchBox({ value: state.q, placeholder: t('ค้นหาเลข order, รหัสคำขอ, รหัสลูกค้า หรือยอดเงิน'), onSearch: (q) => list.search(q) }),
       filterChips(REQUEST_FILTERS.map(([k, label]) => [k, t(label)]), state.status, (k) => { state.status = k; list.reload(); }),
       h('span', { class: 'spacer' }),
-      accountSelect(accounts, state.account, (v) => { state.account = v; list.reload(); })),
+      accountSelect(accounts, state.account, (v) => { state.account = v; list.reload(); }),
+      pageSizeSelect((n) => list.setSize(n))),
     section({ flush: true }, slot)));
   list.load();
 }

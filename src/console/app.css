@@ -481,3 +481,9 @@ textarea.inp[name="reason"]{font-family:inherit;font-size:14px}
   .txt .cust{width:auto}
   .txt .amt-line,.txt .time-line{display:flex;flex-wrap:wrap;justify-content:flex-start;column-gap:8px;white-space:normal}
 }
+/* payment requests: the same table; webhook state and the QR in the details */
+.txt .hook-ok{color:var(--ok)}
+.txt .hook-wait{color:var(--wait)}
+.txt .hook-err{color:var(--err);font-weight:600}
+.qr-dialog{justify-self:center;width:200px;height:200px;object-fit:contain;border:1px solid var(--line);border-radius:var(--r-sm);background:#fff}
+

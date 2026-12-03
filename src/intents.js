@@ -284,7 +284,7 @@ export class PaymentIntents {
    * One page (1-based, newest first) of payment requests and how many match in all. merchantId null = every
    * merchant. q: order ref, public id or customer ref (any case, % and _ literal), or an exact amount.
    */
-  async page({ merchantId = null, status = null, accountId = null, q = null, page = 1, pageSize = 50 } = {}) {
+  async page({ merchantId = null, status = null, accountId = null, q = null, page = 1, pageSize = 50, withPayments = true } = {}) {
     const where = [];
     const params = [];
     if (merchantId != null) {
@@ -308,13 +308,26 @@ export class PaymentIntents {
     }
     const sql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const [{ n }] = await this.pool.query(`SELECT COUNT(*) AS n FROM ${this.t.intents} i ${sql}`, params);
+    // the received payment that paid it: payer, amount received (in its own currency) and when the money arrived
+    // (paid_at is the moment of the match, which for a manual link is when someone linked it). withPayments false:
+    // left out, as received payments need their own right (transactions.view).
     const rows = await this.pool.query(
-      `SELECT i.*, a.khqr_name AS account_name, a.label AS account_label
-         FROM ${this.t.intents} i LEFT JOIN ${this.t.accounts} a ON a.id = i.account_id
+      `SELECT i.*, a.khqr_name AS account_name, a.label AS account_label,
+              x.amount AS paid_amount, x.currency AS paid_currency, x.payer_name, x.payer_account, x.received_at AS money_at
+         FROM ${this.t.intents} i
+         LEFT JOIN ${this.t.accounts} a ON a.id = i.account_id
+         LEFT JOIN ${this.t.tx} x ON x.trx_id = i.trx_id AND x.merchant_id = i.merchant_id
         ${sql} ORDER BY i.id DESC LIMIT ? OFFSET ?`,
       [...params, pageSize, (page - 1) * pageSize],
     );
-    return { rows: rows.map((r) => ({ row_id: r.id, account_label: r.account_label, ...this.toDto(r) })), total: Number(n) };
+    const payment = (r) => (!withPayments ? {} : {
+      paid_amount: r.paid_amount ?? null, paid_currency: r.paid_currency ?? null,
+      payer_name: r.payer_name ?? null, payer_account: r.payer_account ?? null, money_at: dbTimeToIso(r.money_at, this.tz),
+    });
+    return {
+      rows: rows.map((r) => ({ row_id: r.id, account_label: r.account_label, ...payment(r), ...this.toDto(r) })),
+      total: Number(n),
+    };
   }
 
   async transaction(trxId) {

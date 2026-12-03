@@ -282,3 +282,58 @@ test('received payments carry their order: QR amount, price, creation time and c
   const loose = rows.find((x) => !x.intent_id);
   assert.deepEqual([loose.order_id, loose.order_amount, loose.order_pay_amount, loose.order_created_at, loose.customer_ref], [null, null, null, null, null]);
 });
+
+test('payment requests carry the payment that paid them', async (t) => {
+  if (!dbOk) return t.skip();
+  const all = (await page(owner, `/m/${A.m.id}/payments?page_size=100`)).data;
+  const paid = all.find((x) => x.status === 'paid' && x.matched_by === 'auto');
+  assert.equal(paid.payer_name, 'TEST PAYER');
+  assert.match(paid.payer_account ?? '', /999/);
+  assert.equal(paid.paid_amount, paid.pay_amount, 'it paid its QR amount');
+  assert.ok(Date.parse(paid.money_at) >= Date.parse(paid.created_at) && Date.parse(paid.money_at) <= Date.now(), 'the money came after the QR');
+  const forced = all.find((x) => x.amount === '7.00');
+  assert.deepEqual([forced.status, forced.matched_by, forced.paid_amount], ['paid', 'manual', '7.77']);
+  assert.ok(Date.parse(forced.money_at) < Date.parse(forced.paid_at), 'a manual link: the money arrived before someone linked it');
+  const pending = all.find((x) => x.status === 'pending');
+  assert.deepEqual([pending.paid_amount, pending.payer_name, pending.payer_account, pending.money_at], [null, null, null, null]);
+  const api = (await P.call(A.key, 'GET', `/v1/payments/${paid.id}`)).json().data;
+  for (const k of ['paid_amount', 'payer_name', 'payer_account', 'money_at']) assert.equal(k in api, false, `${k} stays out of the API`);
+});
+
+test('payer data on payment requests needs the received-payments right', async (t) => {
+  if (!dbOk) return t.skip();
+  const made = await owner.send('POST', `/m/${A.m.id}/users`, { email: 'dev2@shop-a.test', name: 'Dev Two', role: 'developer' });
+  assert.equal(made.statusCode, 201, made.body);
+  const dev = await P.session('dev2@shop-a.test', made.json().temporary_password, { newPassword: 'Helper-password-123' });
+  const paid = (await page(dev, `/m/${A.m.id}/payments?status=paid&page_size=100`)).data;
+  assert.ok(paid.length > 0);
+  for (const k of ['payer_name', 'payer_account', 'paid_amount', 'paid_currency', 'money_at']) {
+    assert.equal(paid.some((x) => k in x), false, `${k} needs transactions.view`);
+  }
+  assert.ok((await page(owner, `/m/${A.m.id}/payments?status=paid&page_size=100`)).data.some((x) => x.payer_name), 'the owner still sees them');
+});
+
+test('a forced link across currencies keeps each amount in its own currency', async (t) => {
+  if (!dbOk) return t.skip();
+  const khr = (await page(owner, `/m/${A.m.id}/transactions?q=25000&page_size=10`)).data.find((x) => x.currency === 'KHR' && !x.intent_id);
+  const req = (await P.call(A.key, 'POST', '/v1/payments', { amount: '6.00', currency: 'USD' }, { headers: idem() })).json().data;
+  const linked = await owner.send('POST', `/m/${A.m.id}/payments/match`, { order_ref: req.order_ref, trx_id: khr.trx_id, force: true, reason: 'paid in riel' });
+  assert.equal(linked.statusCode, 200, linked.body);
+  const row = (await page(owner, `/m/${A.m.id}/payments?q=${req.id}`)).data[0];
+  assert.deepEqual([row.currency, row.paid_currency, row.paid_amount], ['USD', 'KHR', '25000.00']);
+  const tx = (await page(owner, `/m/${A.m.id}/transactions?q=${khr.trx_id}`)).data[0];
+  assert.deepEqual([tx.currency, tx.order_currency], ['KHR', 'USD']);
+});
+
+test('the console shows a request QR through its own route: signed in, own shop, only while payable', async (t) => {
+  if (!dbOk) return t.skip();
+  const req = (await P.call(A.key, 'POST', '/v1/payments', { amount: '3.00', currency: 'USD' }, { headers: idem() })).json().data;
+  const png = await owner.get(`/m/${A.m.id}/payments/${req.id}/qr.png`);
+  assert.equal(png.statusCode, 200, png.body);
+  assert.match(png.headers['content-type'], /image\/png/);
+  assert.equal((await root.get(`/m/${B.m.id}/payments/${req.id}/qr.png`)).statusCode, 404, "another shop's request");
+  const paid = (await page(owner, `/m/${A.m.id}/payments?status=paid&page_size=1`)).data[0];
+  assert.equal((await owner.get(`/m/${A.m.id}/payments/${paid.id}/qr.png`)).statusCode, 410, 'paid: no QR');
+  const anon = await P.app.inject({ method: 'GET', url: `/admin/api/m/${A.m.id}/payments/${req.id}/qr.png` });
+  assert.equal(anon.statusCode, 401, 'signed in only');
+});

@@ -225,7 +225,7 @@ export class Reports {
       `SELECT x.id, x.trx_id, x.apv, x.amount, x.currency, x.payer_name, x.payer_account, x.method, x.merchant AS notice_name,
               x.received_at, x.paid_at, x.merchant_id, m.name AS merchant_name, x.account_id, a.label AS account_label,
               x.claimed_ref, x.intent_id, x.review_flag, x.reviewed_at, x.review_note, x.tg_chat_id,
-              i.public_id AS order_id, i.amount AS order_amount, i.pay_amount AS order_pay_amount,
+              i.public_id AS order_id, i.currency AS order_currency, i.amount AS order_amount, i.pay_amount AS order_pay_amount,
               i.created_at AS order_created_at, i.customer_ref
          FROM ${this.t.tx} x
          LEFT JOIN ${this.t.merchants} m ON m.id = x.merchant_id

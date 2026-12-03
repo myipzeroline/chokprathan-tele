@@ -426,8 +426,21 @@ export function registerConsoleApi(app, deps) {
   }), async (req) => {
     const { rows, total } = await intents.page({
       merchantId: req.mid, status: req.query.status, accountId: req.query.account_id, q: req.query.q, page: req.query.page, pageSize: req.query.page_size,
+      withPayments: can(req.user, 'transactions.view'), // payer and the money received are received-payment data
     });
     return { ok: true, data: rows, total, page: req.query.page, page_size: req.query.page_size };
+  });
+
+  // the QR of a request the shop can still be paid on, for the console's details dialog (the public /pay/<id>/qr.png
+  // would be logged as a customer opening the pay page)
+  route('GET', '/m/:mid/payments/:id/qr.png', scoped('payments.view', {
+    schema: { params: { type: 'object', properties: { mid: { type: 'integer', minimum: 1 }, id: { type: 'string', pattern: '^[A-Za-z0-9_-]{16,32}$' } } } },
+  }), async (req, reply) => {
+    const row = await intents.getRowByPublicId(req.params.id);
+    if (!row || row.merchant_id !== req.mid) throw new ConsoleError(404, 'not_found', 'ไม่พบข้อมูล');
+    if (intents.toPublic(row).status !== 'pending') return reply.code(410).send({ ok: false, error: 'gone' });
+    const png = await QRCode.toBuffer(row.qr_string, { type: 'png', errorCorrectionLevel: 'M', margin: 2, width: 480 });
+    return reply.type('image/png').header('cache-control', 'no-store').send(png);
   });
 
   route('GET', '/m/:mid/dashboard', scoped('overview.view', {
