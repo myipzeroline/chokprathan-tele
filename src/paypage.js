@@ -3,14 +3,14 @@ import { formatMoney, fromCents, toCents } from './money.js';
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 const STYLE = `
-:root{--red:#e1232e;--ink:#16181d;--muted:#6b7280;--line:#e5e7eb;--ok:#0f9d58;--bg:#f4f5f7}
+:root{--red:#e1232e;--ink:#16181d;--muted:#6b7280;--line:#e5e7eb;--bg:#f4f5f7}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans Khmer","Khmer OS",sans-serif}
 .card{max-width:420px;margin:24px auto;background:#fff;border-radius:20px;overflow:hidden;box-shadow:0 10px 30px rgba(0,0,0,.08)}
 .band{background:var(--red);color:#fff;padding:14px 22px;font-weight:800;letter-spacing:.12em}
 .body{padding:22px}
 .merchant{font-size:22px;font-weight:800;margin:0}.order{color:var(--muted);font-size:14px;margin:2px 0 16px}
 .amount{font-size:44px;font-weight:800;line-height:1.1;font-variant-numeric:tabular-nums}
-.sub{color:var(--muted);font-size:14px;margin-top:4px}.save{color:var(--ok);font-weight:600}
+.sub{color:var(--muted);font-size:14px;margin-top:4px}
 .qr{margin:18px auto 8px;width:260px;height:260px;border:1px solid var(--line);border-radius:14px;padding:8px;background:#fff}
 .qr img{width:100%;height:100%;image-rendering:pixelated;display:block}
 .timer{text-align:center;font-variant-numeric:tabular-nums;color:var(--muted);font-size:14px}
@@ -26,10 +26,10 @@ const STYLE = `
 
 /** Payment page: one-time KHQR with the amount locked, live status, countdown, renew on expiry. */
 export function renderPayPage({ state, publicId, nonce }) {
-  const discount = toCents(state.amount) - toCents(state.pay_amount);
-  const diffText = discount > 0
-    ? `<span class="save">You save ${esc(formatMoney(fromCents(discount), state.currency))}</span>`
-    : discount < 0 ? `incl. ${esc(formatMoney(fromCents(-discount), state.currency))} fee` : '';
+  // the QR amount sits a few cents off the price (unique among the account's pending requests): a raised amount is
+  // explained as a fee, a lowered one is not mentioned
+  const extra = toCents(state.pay_amount) - toCents(state.amount);
+  const diffText = extra > 0 ? `incl. ${esc(formatMoney(fromCents(extra), state.currency))} fee` : '';
   const json = JSON.stringify({ ...state, id: publicId }).replace(/</g, '\\u003c');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
