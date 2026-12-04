@@ -27,6 +27,9 @@ export function createPool(db) {
       'SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED',
       // fail fast instead of holding an API request for 50 s; such errors are retried by the caller
       'SET SESSION innodb_lock_wait_timeout = 10',
+      // a table another session holds (an open transaction in a SQL client, a dump): a startup migration gives up
+      // and retries instead of waiting for MariaDB's default of a day
+      ...(Number.isInteger(db.lockWaitSec) && db.lockWaitSec > 0 ? [`SET SESSION lock_wait_timeout = ${db.lockWaitSec}`] : []),
     ],
   });
 }

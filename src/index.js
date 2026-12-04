@@ -1,7 +1,7 @@
 import pino from 'pino';
 import { config, tableNames } from './config.js';
 import { createPool } from './db.js';
-import { migrate } from './schema.js';
+import { migrate, migrationErrorKind } from './schema.js';
 import { Repo } from './repo.js';
 import { Doorbell } from './doorbell.js';
 import { IngestPipeline } from './pipeline.js';
@@ -53,10 +53,11 @@ for (let attempt = 1; ; attempt++) {
     });
     break;
   } catch (err) {
-    if (attempt >= 3 && !/ECONN|ETIMEDOUT|EHOSTUNREACH|ENOTFOUND|ER_CON_COUNT|pool timeout/i.test(`${err.code} ${err.message}`)) {
-      fatal(`database migration failed: ${err.message}`);
-    }
-    logger.error({ err, attempt }, 'database not reachable, retrying in 5s');
+    const kind = migrationErrorKind(err);
+    if (attempt >= 3 && kind === 'fatal') fatal(`database migration failed: ${err.message}`);
+    logger.error({ err, attempt }, kind === 'locked'
+      ? 'a table is held by another database session (an open transaction in a SQL client, a dump); close it, retrying in 5s'
+      : kind === 'unreachable' ? 'database not reachable, retrying in 5s' : 'database migration failed, retrying in 5s');
     await sleep(5000);
   }
 }

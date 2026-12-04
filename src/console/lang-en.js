@@ -856,4 +856,5 @@ export default {
   'อัตราจับคู่ต่ำสุด {range} ({pct})': 'Lowest match rate {range} ({pct})',
   'อัตราจับคู่โดยรวม {pct}': 'Overall match rate {pct}',
   'มุมมอง': 'View',
+  'ไม่มีวันที่นี้ในปฏิทิน': 'There is no such date',
 };

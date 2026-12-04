@@ -413,13 +413,9 @@ export function registerConsoleApi(app, deps) {
   // everything the filters and the search find (up to 10,000 rows), whatever page the screen shows
   route('GET', '/m/:mid/transactions.csv', scoped('transactions.export', { schema: { params: idParam('mid'), querystring: txQuery } }),
     async (req, reply) => {
-      const rows = await reports.transactions({ ...txArgs(req), limit: 10_000 });
-      await audit.record({ actor: userActor(actor(req)), merchantId: req.mid, action: 'transactions.export', ip: req.ip, details: { rows: rows.length } });
-      return csv(reply, `transactions-${req.mid}.csv`, Reports.csv(rows, [
-        ['received_at', 'received at'], ['trx_id', 'Trx ID'], ['apv', 'APV'], ['amount', 'amount'], ['currency', 'currency'],
-        ['payer_name', 'payer'], ['payer_account', 'payer account'], ['method', 'method'], ['account_label', 'ABA account'],
-        ['claimed_ref', 'order'], ['review_flag', 'flag'],
-      ]));
+      const { text, rows, total } = await reports.transactionsCsv(txArgs(req));
+      await audit.record({ actor: userActor(actor(req)), merchantId: req.mid, action: 'transactions.export', ip: req.ip, details: { rows, total } });
+      return csv(reply, `transactions-${req.mid}.csv`, text);
     });
 
   route('GET', '/m/:mid/payments', scoped('payments.view', {

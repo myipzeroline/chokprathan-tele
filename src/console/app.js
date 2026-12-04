@@ -64,11 +64,11 @@ const todayKey = () => F.dayKey.format(new Date());
 const addDays = (day, n) => new Date(Date.parse(`${day}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
 const dayLabel = (day) => F.dayUtc.format(new Date(`${day}T12:00:00Z`));
 function when(iso) {
-  if (!iso) return '-';
+  if (!iso) return '—';
   const d = new Date(iso);
   return F.dayKey.format(d) === todayKey() ? F.time.format(d) : `${F.dayMonth.format(d)} ${F.time.format(d)}`;
 }
-const whenFull = (iso) => (iso ? F.full.format(new Date(iso)) : '-');
+const whenFull = (iso) => (iso ? F.full.format(new Date(iso)) : '—');
 const int = (n) => Number(n ?? 0).toLocaleString('en-US');
 function money(amount, currency) {
   const n = Number(amount ?? 0);
@@ -1753,7 +1753,7 @@ async function reportStatementPage(ctx) {
     onData: (d) => {
       if (!shown && currencyMissing(d)) {
         shown = d.currencies[0];
-        list.reload();
+        list.load(); // the same page in the currency that has data
         return false;
       }
       const q = params();
@@ -2227,7 +2227,7 @@ function platformRoleFields(initialRole = 'platform_finance', initialPerms = [])
   const rows = meta.menus.map((mn) => h('tr', null,
     h('td', { text: t(mn.label) }),
     h('td', { class: 'c' }, box(mn.view)),
-    h('td', { class: 'c' }, mn.edit ? box(mn.edit) : h('span', { class: 'muted', text: '-' }))));
+    h('td', { class: 'c' }, mn.edit ? box(mn.edit) : h('span', { class: 'muted', text: '—' }))));
   const checked = () => [...boxes].filter(([, b]) => b.checked).map(([k]) => k);
   const setTo = (keys) => {
     for (const [k, b] of boxes) b.checked = keys.includes(k);
@@ -2354,8 +2354,8 @@ function unroutedPage(ctx) {
       h('div', { class: 'main-col' },
         h('div', { class: 'who', text: tx.payer_name || t('ไม่ทราบชื่อผู้จ่าย') }),
         h('div', { class: 'meta' },
-          h('span', { text: t('ชื่อร้านในแจ้งเตือน: {v}', { v: tx.notice_name ?? '-' }) }),
-          h('span', null, tn('กลุ่ม {chat}', { chat: h('span', { class: 'mono', text: tx.tg_chat_id ?? '-' }) })),
+          h('span', { text: t('ชื่อร้านในแจ้งเตือน: {v}', { v: tx.notice_name ?? '—' }) }),
+          h('span', null, tn('กลุ่ม {chat}', { chat: h('span', { class: 'mono', text: tx.tg_chat_id ?? '—' }) })),
           h('span', null, 'Trx ', h('span', { class: 'mono', text: tx.trx_id })))),
       h('div', { class: 'state' }, badge([t('ยังไม่ระบุร้าน'), 'b-err']),
         can('platform.unrouted.edit') ? h('button', { class: 'btn sm', type: 'button', on: { click: () => moveTxDialog(tx).catch(fail) } }, t('ย้ายไปร้าน')) : null)),
@@ -2404,7 +2404,7 @@ const FIELD_LABELS = {
   matched_by: tk('ผูกโดย'), merchant_id: tk('ร้าน'), account_id: tk('บัญชี'), totp_enabled: '2FA',
 };
 const showValue = (v) => {
-  if (v == null || v === '') return '-';
+  if (v == null || v === '') return '—';
   if (typeof v === 'boolean') return v ? t('เปิด') : t('ปิด');
   if (Array.isArray(v)) return v.length ? v.join(', ') : t('(ว่าง)');
   if (typeof v === 'object') return JSON.stringify(v);
@@ -2445,13 +2445,13 @@ function logsPage(ctx, mid) {
   const csvLink = h('a', { class: 'btn sm', download: '' }, t('ส่งออก CSV'));
   const syncCsv = () => csvLink.setAttribute('href', `/admin/api${base}/${tab}.csv?${params()}`);
 
-  const merchantName = (id) => (id == null ? '-' : names.get(id) ?? `#${id}`);
+  const merchantName = (id) => (id == null ? '—' : names.get(id) ?? `#${id}`);
   const statusBadge = (st) => badge(st == null ? [t('ไม่มีคำตอบ'), 'b-err'] : st >= 500 ? [String(st), 'b-err'] : st >= 400 ? [String(st), 'b-wait'] : [String(st), 'b-ok']);
   const detailBtn = (fn) => h('button', { class: 'btn sm quiet', type: 'button', on: { click: fn } }, t('รายละเอียด'));
 
   const changeRow = (a) => h('tr', null,
     h('td', { class: 'nowrap', text: whenFull(a.at) }),
-    h('td', null, h('div', { text: a.actor ? dataLabel(a.actor) : labelOf(ACTOR_TYPES, a.actor_type, '-') }), a.actor ? h('div', { class: 'muted small', text: labelOf(ACTOR_TYPES, a.actor_type) }) : null),
+    h('td', null, h('div', { text: a.actor ? dataLabel(a.actor) : labelOf(ACTOR_TYPES, a.actor_type, '—') }), a.actor ? h('div', { class: 'muted small', text: labelOf(ACTOR_TYPES, a.actor_type) }) : null),
     h('td', null, h('div', { text: labelOf(ACTIONS, a.action) }), a.target ? h('div', { class: 'muted small mono', text: a.target }) : null),
     mid ? null : h('td', { text: merchantName(a.merchant_id) }),
     h('td', { class: 'mono small', text: a.ip ?? '' }),
@@ -2460,8 +2460,8 @@ function logsPage(ctx, mid) {
     h('td', { class: 'nowrap', text: whenFull(r.at) }),
     h('td', null, h('div', { class: 'mono small' }, h('strong', { text: `${r.method} ` }), r.path), h('div', { class: 'muted small', text: [labelOf(KIND_LABELS, r.kind), r.summary].filter(Boolean).join(' · ') })),
     h('td', null, statusBadge(r.status), r.error_code ? h('div', { class: 'muted small mono', text: r.error_code }) : null),
-    h('td', null, h('div', { text: r.actor ? dataLabel(r.actor) : labelOf(ACTOR_TYPES, r.actor_type, '-') }), r.actor ? h('div', { class: 'muted small', text: labelOf(ACTOR_TYPES, r.actor_type, '') }) : null),
-    h('td', { class: 'r num nowrap', text: r.duration_ms == null ? '-' : `${int(r.duration_ms)} ms` }),
+    h('td', null, h('div', { text: r.actor ? dataLabel(r.actor) : labelOf(ACTOR_TYPES, r.actor_type, '—') }), r.actor ? h('div', { class: 'muted small', text: labelOf(ACTOR_TYPES, r.actor_type, '') }) : null),
+    h('td', { class: 'r num nowrap', text: r.duration_ms == null ? '—' : `${int(r.duration_ms)} ms` }),
     mid ? null : h('td', { text: merchantName(r.merchant_id) }),
     h('td', null, detailBtn(() => requestDetail(r))));
 
@@ -2499,8 +2499,8 @@ function logsPage(ctx, mid) {
         h('dt', { text: t('เวลา') }), h('dd', { text: whenFull(r.at) }),
         h('dt', { text: t('ประเภท') }), h('dd', { text: labelOf(KIND_LABELS, r.kind) }),
         h('dt', { text: t('ผลลัพธ์') }), h('dd', null, statusBadge(r.status), r.error_code ? ` ${r.error_code}` : ''),
-        h('dt', { text: t('ใช้เวลา') }), h('dd', { text: r.duration_ms == null ? '-' : `${int(r.duration_ms)} ms` }),
-        h('dt', { text: t('ผู้ทำ') }), h('dd', { text: `${r.actor ? dataLabel(r.actor) : '-'} ${r.actor_type ? `(${labelOf(ACTOR_TYPES, r.actor_type)})` : ''}` }),
+        h('dt', { text: t('ใช้เวลา') }), h('dd', { text: r.duration_ms == null ? '—' : `${int(r.duration_ms)} ms` }),
+        h('dt', { text: t('ผู้ทำ') }), h('dd', { text: `${r.actor ? dataLabel(r.actor) : '—'} ${r.actor_type ? `(${labelOf(ACTOR_TYPES, r.actor_type)})` : ''}` }),
         r.summary ? [h('dt', { text: t('สรุป') }), h('dd', { text: r.summary })] : null,
         r.ip ? [h('dt', { text: 'IP' }), h('dd', { class: 'mono', text: r.ip })] : null,
         r.user_agent ? [h('dt', { text: t('อุปกรณ์') }), h('dd', { class: 'small', text: r.user_agent })] : null,
@@ -2964,13 +2964,13 @@ function serverList(ctx, { slot, url, query, params = () => new URLSearchParams(
       if (state.q) qs.set('q', state.q);
       const r = await api(`${url}?${qs}`);
       if (mine !== seq || !ctx.alive()) return;
+      if (onData?.(r) === false) return; // it asked for other data (before the page is clamped to this answer)
       const pages = Math.max(1, Math.ceil(r.total / S.pageSize));
       if (state.page > pages) {
         state.page = pages;
         save();
         if (r.total > 0) return load();
       }
-      if (onData?.(r) === false) return; // it asked for other data
       slot.replaceChildren(!r.data.length ? (state.q ? noMatch(state.q) : emptyView())
         : h('div', null, renderRows ? renderRows(r.data) : h('ul', { class: wrapClass }, r.data.map(renderItem)), pager({
           page: state.page, pageSize: S.pageSize, total: r.total,
@@ -3563,7 +3563,7 @@ function accountBlock(ctx, a, { manage, pairing, reload }) {
     a.status === 'disabled' ? null : steps,
     h('dl', { class: 'kv' },
       h('dt', { text: 'account_id' }), h('dd', { class: 'mono', text: String(a.id) }),
-      linked ? [h('dt', { text: t('กลุ่ม Telegram') }), h('dd', null, a.telegram.title ?? '-', ' ', h('span', { class: 'mono muted', text: a.telegram.chat_id }))] : null,
+      linked ? [h('dt', { text: t('กลุ่ม Telegram') }), h('dd', null, a.telegram.title ?? '—', ' ', h('span', { class: 'mono muted', text: a.telegram.chat_id }))] : null,
       h('dt', { text: t('แจ้งเตือนล่าสุด') }), h('dd', { text: whenFull(a.last_notification_at) })),
     controls);
 }

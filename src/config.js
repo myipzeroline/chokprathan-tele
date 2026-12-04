@@ -44,6 +44,8 @@ export const config = {
     user: str('DB_USER'),
     password: process.env.DB_PASSWORD ?? '',
     poolSize: int('DB_POOL_SIZE', 10),
+    // seconds a statement waits for a table another session holds (MariaDB's default is a day)
+    lockWaitSec: int('DB_LOCK_WAIT_TIMEOUT', 30),
     timezone: dbTimezone,
     tzOffsetMinutes: parseOffset(dbTimezone, 'DB_TIMEZONE'),
     tablePrefix,

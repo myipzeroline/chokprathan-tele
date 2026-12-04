@@ -36,3 +36,10 @@ test('every module the console loads is versioned and cached for good', async ()
     await app.close();
   }
 });
+
+test('the console marks a missing value with one dash, "—", never "-"', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../src/console/app.js', import.meta.url), 'utf8');
+  const hyphens = [...src.matchAll(/(?:\?|:|return|,)\s*'-'(?=\s*[)}\],;:])/g)].map((m) => src.slice(0, m.index).split('\n').length);
+  assert.deepEqual(hyphens, [], `lines with '-' as an empty value: ${hyphens.join(', ')}`);
+});

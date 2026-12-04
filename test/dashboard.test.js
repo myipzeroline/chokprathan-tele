@@ -393,3 +393,20 @@ test('the platform dashboard is refused to staff without the overview right', as
   assert.equal((await s.get('/global/dashboard')).statusCode, 403);
 });
 
+test('a received-payments CSV cut at the export limit says so in its last row', async (t) => {
+  if (!dbOk) return t.skip();
+  const { total } = await page(owner, `/m/${A.m.id}/transactions?page_size=1`);
+  assert.ok(total > 2);
+  const cut = await P.reports.transactionsCsv({ merchantId: A.m.id, max: 2 });
+  const lines = cut.text.trim().split('\r\n');
+  assert.equal(lines.length, 1 + 2 + 1);
+  assert.match(lines.at(-1), new RegExp(`the newest 2 of ${total} payments`));
+  assert.deepEqual([cut.rows, cut.total], [2, total]);
+  const whole = await P.reports.transactionsCsv({ merchantId: A.m.id });
+  assert.equal(whole.text.trim().split('\r\n').length, 1 + total, 'no note when nothing is cut');
+  // the route exports the same and records how many of how many
+  const r = await owner.get(`/m/${A.m.id}/transactions.csv`);
+  assert.equal(r.statusCode, 200);
+  const [logged] = await P.audit.list({ action: 'transactions.export', limit: 1 });
+  assert.deepEqual([logged.details.rows, logged.details.total], [total, total]);
+});

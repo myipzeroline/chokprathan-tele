@@ -52,9 +52,16 @@ export class DayRangeError extends Error {
   }
 }
 
+/** A YYYY-MM-DD that is a real day (no 2026-11-31 or 2026-02-29, which Date.parse would roll into the next month). */
+const onCalendar = (day) => {
+  const ms = Date.parse(`${day}T00:00:00Z`);
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === day;
+};
+
 /** Calendar days [from, to] (YYYY-MM-DD, DB local time) -> DATETIME bounds [fromTs, toTs). At most 366 days. */
 export function dayRange(from, to) {
   if (!DAY_RE.test(from ?? '') || !DAY_RE.test(to ?? '')) throw new DayRangeError('วันที่ต้องเป็นรูปแบบ YYYY-MM-DD');
+  if (!onCalendar(from) || !onCalendar(to)) throw new DayRangeError('ไม่มีวันที่นี้ในปฏิทิน');
   const days = (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000;
   if (!(days >= 0) || days > 366) throw new DayRangeError('ช่วงวันที่ไม่ถูกต้อง (สูงสุด 366 วัน)');
   const end = new Date(Date.parse(`${to}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);

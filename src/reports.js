@@ -481,6 +481,24 @@ export class Reports {
     return { rows, total: n };
   }
 
+  /**
+   * Received payments as CSV, newest first (filters as in #txWhere): at most max rows, and a last line saying so
+   * when more match. rows: payments written; total: payments matching.
+   */
+  async transactionsCsv({ max = 10_000, ...filters }) {
+    const { rows, total } = await this.transactionPage({ ...filters, page: 1, pageSize: max });
+    const out = [...rows];
+    if (total > rows.length) {
+      out.push({ received_at: `cut at the export limit: the newest ${rows.length} of ${total} payments; narrow the dates or filters for the rest` });
+    }
+    const text = Reports.csv(out, [
+      ['received_at', 'received at'], ['trx_id', 'Trx ID'], ['apv', 'APV'], ['amount', 'amount'], ['currency', 'currency'],
+      ['payer_name', 'payer'], ['payer_account', 'payer account'], ['method', 'method'], ['account_label', 'ABA account'],
+      ['claimed_ref', 'order'], ['review_flag', 'flag'],
+    ]);
+    return { text, rows: rows.length, total };
+  }
+
   /** RFC 4180 CSV; cells that a spreadsheet would run as a formula are neutralised. */
   static csv(rows, columns) {
     const cell = (v) => {

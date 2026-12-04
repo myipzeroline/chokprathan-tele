@@ -361,14 +361,19 @@ export async function installAuditProtection(pool, t, logger = noLog) {
     if (backfilled) logger.info({ rows: backfilled }, 'existing audit rows added to the hash chain');
   }
   let triggers = true;
+  const have = new Set(existing.map((r) => r.TRIGGER_NAME));
   try {
     for (const [suffix, event] of [['no_update', 'UPDATE'], ['no_delete', 'DELETE']]) {
+      // already there: no start needs the log table to itself (CREATE TRIGGER waits for every open transaction on it)
+      if (have.has(`${t.audit}_${suffix}`)) continue;
       await pool.query(
         `CREATE TRIGGER IF NOT EXISTS ${t.audit}_${suffix} BEFORE ${event} ON ${t.audit} FOR EACH ROW
            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'audit log is append-only'`,
       );
     }
   } catch (err) {
+    // another session holds the log table, or the database went away: the start retries rather than run without them
+    if (migrationErrorKind(err) !== 'fatal') throw err;
     triggers = false;
     logger.warn({ err: err.message }, 'audit log triggers not installed (no TRIGGER privilege?): edits are still detectable by the hash chain');
   }
@@ -417,6 +422,17 @@ export async function bootstrapLegacyMerchant(pool, t, { khqrTemplate, tgChatIds
   } finally {
     conn.release();
   }
+}
+
+/**
+ * Why a startup migration failed: 'locked' (another session holds a table: retry), 'unreachable' (no database
+ * yet: retry) or 'fatal'.
+ */
+export function migrationErrorKind(err) {
+  const text = `${err?.code} ${err?.message}`;
+  if (/ER_LOCK_WAIT_TIMEOUT|Lock wait timeout/i.test(text)) return 'locked';
+  if (/ECONN|ETIMEDOUT|EHOSTUNREACH|ENOTFOUND|ER_CON_COUNT|pool timeout/i.test(text)) return 'unreachable';
+  return 'fatal';
 }
 
 export async function migrate(pool, tables, options = {}) {

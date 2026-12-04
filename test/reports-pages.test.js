@@ -355,3 +355,9 @@ test('the statement leaves order details to the payment-requests right', async (
   assert.ok((await get(root, `/global/reports/statement?${range}`)).data.some((x) => x.order_id), 'the superadmin still sees them');
 });
 
+test('a day that is not on the calendar is refused by the reports', async (t) => {
+  if (!dbOk) return t.skip();
+  const r = await owner.get(`/m/${A.m.id}/reports/daily?from=2026-11-31&to=2026-12-01`);
+  assert.equal(r.statusCode, 400);
+  assert.equal(r.json().message, 'ไม่มีวันที่นี้ในปฏิทิน');
+});

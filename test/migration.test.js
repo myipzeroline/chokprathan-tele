@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 process.env.DB_TABLE_PREFIX = `zzmg_${process.pid}_`;
 const { config, tableNames } = await import('../src/config.js');
 const { createPool } = await import('../src/db.js');
-const { migrate } = await import('../src/schema.js');
+const { migrate, migrationErrorKind } = await import('../src/schema.js');
 const legacy = await import('./fixtures/legacy-schema.js');
 
 const SHOP_QR_USD = '00020101021130510016abaakhppxxx@abaa01151251011071351770208ABA Bank5204581453038405802KH5908BOU BIBI'
@@ -182,5 +182,75 @@ test('a backfill that dies half way can simply run again', async (t) => {
     assert.equal(v.checked, 300);
   } finally {
     await pool.query(`DROP TABLE IF EXISTS ${Object.values(t2).join(', ')}`);
+  }
+});
+
+test('a startup migration does not wait a day on a table another session holds', async (t) => {
+  if (!dbOk) return t.skip();
+  // every pooled connection caps metadata-lock waits (the server default is a day)
+  const [{ v }] = await pool.query('SELECT @@SESSION.lock_wait_timeout AS v');
+  assert.equal(Number(v), config.db.lockWaitSec);
+  assert.ok(config.db.lockWaitSec <= 60);
+  const quick = createPool({ ...config.db, poolSize: 1, lockWaitSec: 1 });
+  const holder = createPool({ ...config.db, poolSize: 1 });
+  const table = `zzlk_${process.pid}_probe`;
+  try {
+    const [{ v: q }] = await quick.query('SELECT @@SESSION.lock_wait_timeout AS v');
+    assert.equal(Number(q), 1, 'the setting follows the config');
+    await quick.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, at DATETIME NULL)`);
+    const conn = await holder.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.query(`SELECT * FROM ${table}`); // an open transaction keeps a metadata lock on the table
+      const started = Date.now();
+      await assert.rejects(quick.query(`ALTER TABLE ${table} ADD KEY IF NOT EXISTS idx_at (at)`), (err) => migrationErrorKind(err) === 'locked');
+      assert.ok(Date.now() - started < 5000, 'it gave up quickly');
+    } finally {
+      await conn.rollback();
+      conn.release();
+    }
+  } finally {
+    await quick.query(`DROP TABLE IF EXISTS ${table}`);
+    await quick.end();
+    await holder.end();
+  }
+});
+
+test('startup tells a locked table from an unreachable database and from a real failure', () => {
+  assert.equal(migrationErrorKind({ code: 'ER_LOCK_WAIT_TIMEOUT', message: 'Lock wait timeout exceeded; try restarting transaction' }), 'locked');
+  assert.equal(migrationErrorKind({ code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 127.0.0.1:3306' }), 'unreachable');
+  assert.equal(migrationErrorKind({ code: 'ER_GET_CONNECTION_TIMEOUT', message: 'pool timeout: failed to retrieve a connection from pool' }), 'unreachable');
+  assert.equal(migrationErrorKind({ code: 'ER_PARSE_ERROR', message: 'You have an error in your SQL syntax' }), 'fatal');
+});
+
+test('a log table held by another session makes the start retry, never run without its triggers', async (t) => {
+  if (!dbOk) return t.skip();
+  const { installAuditProtection } = await import('../src/schema.js');
+  const t3 = tableNames(`zzml_${process.pid}_`);
+  const quick = createPool({ ...config.db, poolSize: 2, lockWaitSec: 1 });
+  const holder = createPool({ ...config.db, poolSize: 1 });
+  const holding = async (fn) => {
+    const conn = await holder.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.query(`SELECT COUNT(*) FROM ${t3.audit}`); // an open transaction (a SQL client) holds the log table
+      return await fn();
+    } finally {
+      await conn.rollback();
+      conn.release();
+    }
+  };
+  try {
+    await migrate(pool, t3);
+    for (const name of await triggersOn(t3.audit)) await pool.query(`DROP TRIGGER ${name}`);
+    await holding(() => assert.rejects(installAuditProtection(quick, t3), (err) => migrationErrorKind(err) === 'locked'));
+    assert.equal((await installAuditProtection(quick, t3)).triggers, true, 'released: the triggers go in');
+    assert.equal((await triggersOn(t3.audit)).length, 2);
+    // with both triggers in place, a start does not need the log table to itself
+    assert.equal((await holding(() => installAuditProtection(quick, t3))).triggers, true);
+  } finally {
+    await pool.query(`DROP TABLE IF EXISTS ${Object.values(t3).join(', ')}`);
+    await quick.end();
+    await holder.end();
   }
 });
