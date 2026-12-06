@@ -310,9 +310,14 @@ export function registerConsoleApi(app, deps) {
   route('GET', '/merchants', authed(platformSide), async (req) => {
     const list = await merchants.list();
     if (seesFees(req)) {
-      // the superadmin: each shop's fee per payment (null = not set)
-      const fees = new Map((await merchants.fees()).map((f) => [f.merchant_id, f]));
-      return { ok: true, data: list.map((m) => ({ ...m, fee_usd: fees.get(m.id)?.fee_usd ?? null, fee_khr: fees.get(m.id)?.fee_khr ?? null })) };
+      // the superadmin: each shop's own fee rate (null = the platform default) and the rate it pays
+      const [rates, defaultRate] = await Promise.all([merchants.feeRates(), merchants.feeDefault()]);
+      const own = new Map(rates.map((f) => [f.merchant_id, f.fee_rate]));
+      return {
+        ok: true,
+        fee_default: defaultRate,
+        data: list.map((m) => ({ ...m, fee_rate: own.get(m.id) ?? null, fee_rate_now: own.get(m.id) ?? defaultRate })),
+      };
     }
     if (can(req.user, 'platform.merchants.view')) return { ok: true, data: list };
     // everyone else on the platform side needs names for filters and shop pages, nothing more
@@ -582,21 +587,30 @@ export function registerConsoleApi(app, deps) {
 
   // ---------- platform fees: the superadmin only (its fee.* log rows and /fees requests are hidden from everyone else) ----------
 
-  const feeValue = { type: ['string', 'number'], maxLength: 20 };
+  const rateValue = { type: ['string', 'number'], maxLength: 20 };
+  // the rate every shop without its own pays
+  route('PUT', '/fees/default', {
+    ...authed(superadmin),
+    schema: { body: { type: 'object', required: ['rate'], additionalProperties: false, properties: { rate: rateValue } } },
+  }, async (req) => ({ ok: true, data: await merchants.setFeeDefault(req.body.rate, actor(req), req.ip) }));
+  // a shop's own rate; null: back to the default
   route('PUT', '/fees/merchants/:id', {
     ...authed(superadmin),
-    schema: { params: idParam('id'), body: { type: 'object', required: ['usd', 'khr'], additionalProperties: false, properties: { usd: feeValue, khr: feeValue } } },
-  }, async (req) => ({ ok: true, data: await merchants.setFees(req.params.id, req.body, actor(req), req.ip) }));
+    schema: {
+      params: idParam('id'),
+      body: { type: 'object', required: ['rate'], additionalProperties: false, properties: { rate: { type: ['string', 'number', 'null'], maxLength: 20 } } },
+    },
+  }, async (req) => ({ ok: true, data: await merchants.setFeeRate(req.params.id, req.body.rate, actor(req), req.ip) }));
   route('GET', '/fees/report', { ...authed(superadmin), schema: { querystring: qs(rangeQ) } },
     async (req) => ({ ok: true, ...(await reports.reportFees(rangeArgs(req))) }));
   const feesCsv = (d) => {
     const line = (r) => ({
-      code: r.code, name: r.name, currency: d.currency, fee: r.code ? ((d.currency === 'KHR' ? r.fee_khr : r.fee_usd) ?? 'not set') : '',
+      code: r.code, name: r.name, currency: d.currency, rate: r.code ? r.rate : '', source: r.code ? (r.fee_rate == null ? 'default' : 'this shop') : '',
       received_count: r.received.count, received_total: r.received.total, received_fee: r.received.fee,
       matched_count: r.matched.count, matched_fee: r.matched.fee, unmatched_count: r.unmatched.count, unmatched_fee: r.unmatched.fee, no_fee: r.no_fee_count,
     });
     return Reports.csv([...d.rows.map(line), line({ ...d.totals, code: '', name: 'all shops' })], [
-      ['code', 'merchant code'], ['name', 'merchant'], ['currency', 'currency'], ['fee', 'fee per payment now'],
+      ['code', 'merchant code'], ['name', 'merchant'], ['currency', 'currency'], ['rate', 'fee % now'], ['source', 'rate set by'],
       ['received_count', 'received'], ['received_total', 'received amount'], ['received_fee', 'fees'],
       ['matched_count', 'matched'], ['matched_fee', 'matched fees'], ['unmatched_count', 'not matched'], ['unmatched_fee', 'not matched fees'],
       ['no_fee', 'payments without a fee'],

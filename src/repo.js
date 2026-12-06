@@ -50,7 +50,7 @@ export class Repo {
         const ids = [...insertedTx].filter((r) => ofShops.has(String(r.trx_id))).map((r) => r.id);
         if (ids.length) {
           await conn.query(
-            `UPDATE ${this.t.tx} x JOIN ${this.t.merchants} m ON m.id = x.merchant_id SET x.fee = ${feeOf('x', 'm')}
+            `UPDATE ${this.t.tx} x JOIN ${this.t.merchants} m ON m.id = x.merchant_id SET x.fee = ${feeOf(this.t, 'x', 'm')}
               WHERE x.id IN (${ids.map(() => '?').join(',')})`,
             ids,
           );

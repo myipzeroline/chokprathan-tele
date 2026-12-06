@@ -3,8 +3,7 @@ import { validateTemplate, decodeKhqr } from './khqr.js';
 import { randomToken, sha256hex } from './security.js';
 import { userActor, diffChanges } from './audit.js';
 import { dbTimeToIso, toDbTime } from './time.js';
-import { feeOf, FEE_MAX } from './fees.js';
-import { toCents, fromCents } from './money.js';
+import { feeOf, FEE_RATE_MAX } from './fees.js';
 
 export class MerchantError extends Error {
   constructor(statusCode, code, message, data) {
@@ -32,16 +31,12 @@ const cityOf = (khqr) => decodeKhqr(khqr).merchantCity ?? null;
 
 export const normalizePairingCode = (code) => String(code ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 
-/** A fee per payment as an exact string ('0.10', '400.00'): USD in cents, KHR in whole riel, 0 up to FEE_MAX. */
-export function feeAmount(value, currency) {
+/** A fee rate in % as the database keeps it ('0.800'): 0 up to FEE_RATE_MAX, at most 3 decimals ("0.8", "1.25", "0.875"). */
+export function feeRate(value) {
   const text = typeof value === 'number' && Number.isFinite(value) ? String(value) : typeof value === 'string' ? value.trim() : '';
-  const ok = currency === 'KHR' ? /^\d{1,6}(\.0{1,2})?$/.test(text) : /^\d{1,3}(\.\d{1,2})?$/.test(text);
-  if (!ok || toCents(text) > FEE_MAX[currency] * 100) {
-    throw currency === 'KHR'
-      ? bad('ค่าธรรมเนียม KHR ต้องเป็นจำนวนเต็ม 0 ถึง 400,000 เรียล')
-      : bad('ค่าธรรมเนียม USD ต้องเป็น 0 ถึง 100.00 (ทศนิยมไม่เกิน 2 ตำแหน่ง)');
-  }
-  return fromCents(toCents(text));
+  const m = /^(\d{1,2})(?:\.(\d{1,3}))?$/.exec(text);
+  if (!m || Number(text) > FEE_RATE_MAX) throw bad('อัตราค่าธรรมเนียมต้องเป็น 0 ถึง 20% (ทศนิยมไม่เกิน 3 ตำแหน่ง)');
+  return `${Number(m[1])}.${(m[2] ?? '').padEnd(3, '0')}`;
 }
 
 function pairingCode() {
@@ -167,26 +162,46 @@ export class MerchantService {
 
   // ---------- platform fees (superadmin only) ----------
 
-  /** Every shop's fee per received payment ({ merchant_id, fee_usd, fee_khr }; null = not set). */
-  async fees() {
-    const rows = await this.pool.query(`SELECT id, fee_usd, fee_khr FROM ${this.t.merchants} ORDER BY id`);
-    return rows.map((m) => ({ merchant_id: m.id, fee_usd: m.fee_usd ?? null, fee_khr: m.fee_khr ?? null }));
+  /** The platform default fee rate in % ('0.800'): every shop without its own rate pays it. */
+  async feeDefault() {
+    const [row] = await this.pool.query(`SELECT value FROM ${this.t.settings} WHERE name = 'fee_rate'`);
+    return row ? feeRate(row.value) : '0.000';
+  }
+
+  /** Every shop's own fee rate ({ merchant_id, fee_rate }; null = it pays the platform default). */
+  async feeRates() {
+    const rows = await this.pool.query(`SELECT id, fee_rate FROM ${this.t.merchants} ORDER BY id`);
+    return rows.map((m) => ({ merchant_id: m.id, fee_rate: m.fee_rate ?? null }));
   }
 
   /**
-   * Superadmin only: the shop's fee per received payment in each currency (0 = free). Payments keep the fee they
-   * got when they reached the shop, so the change applies to later payments only.
+   * Superadmin only: the platform default fee rate in % (0 = shops without their own rate pay nothing). Payments keep
+   * the fee they got when they reached their shop, so a change applies to later payments only.
    */
-  async setFees(id, { usd, khr }, actor, ip = null) {
+  async setFeeDefault(rate, actor, ip = null) {
+    if (!actor?.is_superadmin) throw new MerchantError(403, 'forbidden', 'เฉพาะ superadmin');
+    const next = feeRate(rate);
+    const before = await this.feeDefault();
+    await this.pool.query(
+      `INSERT INTO ${this.t.settings} (name, value) VALUES ('fee_rate', ?) ON DUPLICATE KEY UPDATE value = VALUES(value)`, [next]);
+    // fee.* rows are shown to the superadmin only (console-logs.js)
+    const changes = diffChanges({ fee_rate: before }, { fee_rate: next }, ['fee_rate']);
+    if (changes) await this.audit?.record({ actor: userActor(actor), action: 'fee.default_set', ip, changes });
+    return { fee_rate: next };
+  }
+
+  /**
+   * Superadmin only: a shop's own fee rate in % (null: back to the platform default). Later payments only, as above.
+   */
+  async setFeeRate(id, rate, actor, ip = null) {
     if (!actor?.is_superadmin) throw new MerchantError(403, 'forbidden', 'เฉพาะ superadmin');
     const m = await this.getRow(id);
     if (!m) throw notFound();
-    const next = { fee_usd: feeAmount(usd, 'USD'), fee_khr: feeAmount(khr, 'KHR') };
-    await this.pool.query(`UPDATE ${this.t.merchants} SET fee_usd = ?, fee_khr = ? WHERE id = ?`, [next.fee_usd, next.fee_khr, id]);
-    const changes = diffChanges({ fee_usd: m.fee_usd ?? null, fee_khr: m.fee_khr ?? null }, next, ['fee_usd', 'fee_khr']);
-    // fee.* rows are shown to the superadmin only (console-logs.js)
+    const next = rate === null ? null : feeRate(rate); // an empty field is refused, not taken as "the default"
+    await this.pool.query(`UPDATE ${this.t.merchants} SET fee_rate = ? WHERE id = ?`, [next, id]);
+    const changes = diffChanges({ fee_rate: m.fee_rate ?? null }, { fee_rate: next }, ['fee_rate']);
     if (changes) await this.audit?.record({ actor: userActor(actor), merchantId: id, action: 'fee.set', target: m.code, ip, changes });
-    return { merchant_id: id, ...next };
+    return { merchant_id: id, fee_rate: next };
   }
 
   // ---------- webhook ----------
@@ -412,7 +427,7 @@ export class MerchantService {
     // take its fee as it is now (set first, while merchant_id still holds where they were)
     const claimed = await this.pool.query(
       `UPDATE ${this.t.tx} x
-          SET x.fee = IF(x.merchant_id <=> ?, x.fee, (SELECT ${feeOf('x', 'm')} FROM ${this.t.merchants} m WHERE m.id = ?)),
+          SET x.fee = IF(x.merchant_id <=> ?, x.fee, (SELECT ${feeOf(this.t, 'x', 'm')} FROM ${this.t.merchants} m WHERE m.id = ?)),
               x.merchant_id = ?, x.account_id = ?
         WHERE x.tg_chat_id = ? AND x.account_id IS NULL`,
       [a.merchant_id, a.merchant_id, a.merchant_id, a.id, Number(chatId)],

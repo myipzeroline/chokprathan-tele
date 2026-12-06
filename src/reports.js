@@ -1,5 +1,6 @@
 import { dbTimeToIso, dayRange, DayRangeError } from './time.js';
 import { searchSql } from './search.js';
+import { defaultRateSql } from './fees.js';
 
 /**
  * "Needs review": flagged (e.g. the notice names another shop), not marked reviewed, and not linked to an order —
@@ -424,9 +425,9 @@ export class Reports {
   }
 
   /**
-   * Fees (the superadmin only): every shop with its fee per payment now, and for the range in one currency its
-   * received payments and the fees locked on them, all / matched / not matched, and how many carry no fee (they
-   * reached the shop before it had one). Shops with the most fees first.
+   * Fees (the superadmin only): the platform default rate, every shop with its rate now (fee_rate: its own, null = the
+   * default; rate: what it pays), and for the range in one currency its received payments and the fees locked on
+   * them, all / matched / not matched, and how many carry no fee (stored before fees existed). Most fees first.
    */
   async reportFees({ from, to, currency = null }) {
     const r = this.range(from, to);
@@ -437,18 +438,20 @@ export class Reports {
         WHERE received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL AND currency = ?${group ? ' GROUP BY merchant_id' : ''}`,
       [r.fromTs, r.toTs, cur],
     );
-    const [shops, groups, [all]] = await Promise.all([
-      this.pool.query(`SELECT id, name, code, status, fee_usd, fee_khr FROM ${this.t.merchants}`), query(true), query(false),
+    const [shops, groups, [all], [def]] = await Promise.all([
+      this.pool.query(`SELECT id, name, code, status, fee_rate FROM ${this.t.merchants}`), query(true), query(false),
+      this.pool.query(`SELECT ${defaultRateSql(this.t)} AS rate`),
     ]);
+    const defaultRate = String(def.rate);
     const rows = shops.map((m) => {
       const g = groups.find((x) => x.gid === m.id);
       return {
-        id: m.id, name: m.name, code: m.code, status: m.status, fee_usd: m.fee_usd ?? null, fee_khr: m.fee_khr ?? null,
+        id: m.id, name: m.name, code: m.code, status: m.status, fee_rate: m.fee_rate ?? null, rate: m.fee_rate ?? defaultRate,
         ...receivedOf(g, true), no_fee_count: Number(g?.no_fee_count ?? 0),
       };
     }).sort((a, b) => Number(b.received.fee) - Number(a.received.fee) || b.received.count - a.received.count || a.name.localeCompare(b.name));
     return {
-      range: { from: r.from, to: r.to }, currency: cur, currencies, rows,
+      range: { from: r.from, to: r.to }, currency: cur, currencies, default_rate: defaultRate, rows,
       totals: { ...receivedOf(all, true), no_fee_count: Number(all?.no_fee_count ?? 0) },
     };
   }

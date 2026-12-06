@@ -124,5 +124,6 @@ export function tableNames(prefix = config.db.tablePrefix) {
     audit: `${prefix}pf_audit`,
     auditHead: `${prefix}pf_audit_head`,
     requestLog: `${prefix}pf_request_log`,
+    settings: `${prefix}pf_settings`,
   };
 }

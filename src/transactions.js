@@ -57,7 +57,7 @@ export class TransactionAdmin {
     // (the fee is set first, while merchant_id still holds the shop it comes from)
     const res = await this.pool.query(
       `UPDATE ${this.t.tx} x
-          SET x.fee = IF(x.merchant_id <=> ?, x.fee, (SELECT ${feeOf('x', 'm')} FROM ${this.t.merchants} m WHERE m.id = ?)),
+          SET x.fee = IF(x.merchant_id <=> ?, x.fee, (SELECT ${feeOf(this.t, 'x', 'm')} FROM ${this.t.merchants} m WHERE m.id = ?)),
               x.merchant_id = ?, x.account_id = ?
         WHERE x.id = ? AND x.intent_id IS NULL${onlyUnrouted ? ' AND x.merchant_id IS NULL' : ''}`,
       [merchantId, merchantId, merchantId, accountId, x.id]);

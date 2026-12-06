@@ -1,5 +1,6 @@
 import { validateTemplate } from './khqr.js';
 import { GENESIS_HASH, auditRowHash } from './audit-chain.js';
+import { INITIAL_FEE_RATE } from './fees.js';
 
 const TABLE_OPTIONS = 'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci';
 
@@ -14,8 +15,7 @@ export function schemaStatements(t) {
       webhook_url   VARCHAR(500) NULL,
       webhook_secret_enc VARCHAR(400) NULL COMMENT 'AES-GCM encrypted',
       created_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-      fee_usd       DECIMAL(18,2) NULL COMMENT 'platform fee per received USD payment (superadmin only); NULL = not set',
-      fee_khr       DECIMAL(18,2) NULL COMMENT 'platform fee per received KHR payment (superadmin only); NULL = not set',
+      fee_rate      DECIMAL(6,3) NULL COMMENT 'platform fee % of each received payment for this shop (superadmin only); NULL = the platform default',
       PRIMARY KEY (id),
       UNIQUE KEY uq_code (code)
     ) ${TABLE_OPTIONS}`,
@@ -167,6 +167,12 @@ export function schemaStatements(t) {
       KEY idx_actor_at (actor_type, actor_id, at),
       KEY idx_request (request_id)
     ) ${TABLE_OPTIONS}`,
+    `CREATE TABLE IF NOT EXISTS ${t.settings} (
+      name          VARCHAR(60) CHARACTER SET ascii NOT NULL,
+      value         VARCHAR(500) NOT NULL,
+      updated_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+      PRIMARY KEY (name)
+    ) ${TABLE_OPTIONS} COMMENT='platform settings (superadmin only), e.g. fee_rate: the fee % of every shop without its own'`,
     `CREATE TABLE IF NOT EXISTS ${t.tx} (
       id             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'cursor for after_id',
       merchant_id    BIGINT UNSIGNED NULL COMMENT 'NULL = arrived in a Telegram group not linked yet',
@@ -306,11 +312,14 @@ export function upgradeStatements(t) {
     `ALTER TABLE ${t.intents} ADD COLUMN IF NOT EXISTS webhook_seq INT UNSIGNED NOT NULL DEFAULT 0 AFTER webhook_event`,
     // all-shops request counts by creation time (idx_merchant_created starts with the shop)
     `ALTER TABLE ${t.intents} ADD KEY IF NOT EXISTS idx_created (created_at)`,
-    // platform fees (superadmin only): each shop's fee per payment, and the fee locked on each payment. Payments
-    // stored before fees existed keep NULL (no fee).
+    // platform fees (superadmin only): a % of each received payment — the platform default (settings fee_rate) or
+    // the shop's own rate — locked on each payment as it reaches its shop. Payments stored before fees existed keep
+    // NULL (no fee). The fixed per-payment amounts of df8be5e (fee_usd, fee_khr) are gone.
+    `ALTER TABLE ${t.merchants} DROP COLUMN IF EXISTS fee_usd, DROP COLUMN IF EXISTS fee_khr`,
     `ALTER TABLE ${t.merchants}
-       ADD COLUMN IF NOT EXISTS fee_usd DECIMAL(18,2) NULL COMMENT 'platform fee per received USD payment (superadmin only); NULL = not set' AFTER created_at,
-       ADD COLUMN IF NOT EXISTS fee_khr DECIMAL(18,2) NULL COMMENT 'platform fee per received KHR payment (superadmin only); NULL = not set' AFTER fee_usd`,
+       ADD COLUMN IF NOT EXISTS fee_rate DECIMAL(6,3) NULL COMMENT 'platform fee % of each received payment for this shop (superadmin only); NULL = the platform default' AFTER created_at`,
+    // the default every shop starts with (kept as it is once set: the superadmin changes it in the console)
+    `INSERT IGNORE INTO ${t.settings} (name, value) VALUES ('fee_rate', '${INITIAL_FEE_RATE}')`,
     `ALTER TABLE ${t.tx}
        ADD COLUMN IF NOT EXISTS fee DECIMAL(18,2) NULL COMMENT 'platform fee, locked when the payment reached its shop (superadmin only); NULL = none' AFTER created_at`,
   ];

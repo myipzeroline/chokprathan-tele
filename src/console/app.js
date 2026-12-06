@@ -87,7 +87,7 @@ function compact(n) {
 const PAGE_SIZES = [25, 50, 100];
 const storedPageSize = Number(localStorage.getItem('console.pageSize'));
 const S = {
-  me: null, csrf: null, meta: null, features: {}, merchants: null, merchantCache: new Map(), platform: null,
+  me: null, csrf: null, meta: null, features: {}, merchants: null, merchantCache: new Map(), platform: null, feeDefault: null,
   range: { preset: '30d', from: null, to: null }, recentRange: { preset: '30d' }, dashCurrency: null,
   pageSize: PAGE_SIZES.includes(storedPageSize) ? storedPageSize : 50,
   // each report page keeps its own range; the currency choice is shared by them
@@ -940,7 +940,11 @@ async function merchantInfo(mid) {
 
 async function loadMerchants(force = false) {
   if (!isPlatformSide()) return [];
-  if (!S.merchants || force) S.merchants = (await api('/merchants')).data;
+  if (!S.merchants || force) {
+    const r = await api('/merchants');
+    S.merchants = r.data;
+    S.feeDefault = r.fee_default ?? null; // the superadmin's answer only
+  }
   return S.merchants;
 }
 
@@ -1974,59 +1978,92 @@ function amountsView(d) {
 
 // ---------- platform fees (the superadmin only) ----------
 
-/** A shop's fee per payment in one currency (null = not set). */
-const feePer = (m, cur) => (cur === 'KHR' ? m.fee_khr : m.fee_usd);
-/** Both of a shop's fees, "$0.10 · ៛400"; "not set" before the superadmin sets them, "free" at 0 / 0. */
+/** A rate in % as text: "0.8%", "1.25%". */
+const pctText = (rate) => `${Number(rate ?? 0)}%`;
+/** A shop's rate now, and whether it is the platform default or the shop's own. */
 function feeSetting(m) {
-  if (m.fee_usd == null && m.fee_khr == null) return badge([t('ยังไม่ตั้ง'), 'b-wait']);
-  if (!Number(m.fee_usd) && !Number(m.fee_khr)) return h('span', { class: 'muted', text: t('ไม่คิดค่าธรรมเนียม') });
-  const one = (v, cur) => (v == null ? '—' : money(v, cur));
-  return h('span', { class: 'nowrap', text: `${one(m.fee_usd, 'USD')} · ${one(m.fee_khr, 'KHR')}` });
+  return h('span', { class: 'fee-rate' }, h('b', { class: 'num', text: pctText(m.fee_rate ?? m.fee_rate_now ?? m.rate) }),
+    h('small', { class: 'muted', text: m.fee_rate == null ? t('ค่ามาตรฐาน') : t('เฉพาะร้านนี้') }));
 }
 
-/** The superadmin sets a shop's fee per received payment in each currency (0 = free); later payments only. */
-function feeDialog(m, onDone) {
-  const usd = input({ name: 'usd', type: 'number', inputmode: 'decimal', min: 0, max: 100, step: '0.01', required: true, value: m.fee_usd ?? '' });
-  const khr = input({
-    name: 'khr', type: 'number', inputmode: 'numeric', min: 0, max: 400000, step: 1, required: true, value: m.fee_khr == null ? '' : String(Math.round(Number(m.fee_khr))),
-  });
+/** A rate field in % (0 to 20, up to 3 decimals). */
+const rateInput = (attrs) => input({ type: 'number', inputmode: 'decimal', min: 0, max: 20, step: '0.001', ...attrs });
+
+/**
+ * The superadmin picks a shop's fee: the platform default (defaultRate) or a rate of its own. Later payments only.
+ */
+function feeDialog(m, defaultRate, onDone) {
+  const own = m.fee_rate != null;
+  const choice = (value, label) => h('label', { class: 'check' },
+    h('input', { type: 'radio', name: 'mode', value, checked: (value === 'own') === own, on: { change: () => { rate.disabled = value !== 'own'; if (value === 'own') rate.focus(); } } }),
+    h('span', { text: label }));
+  const rate = rateInput({ name: 'rate', value: own ? String(Number(m.fee_rate)) : '', disabled: !own, 'aria-label': t('อัตราของร้านนี้ (%)') });
   const form = h('form', { class: 'form', novalidate: true },
-    h('p', { class: 'note', text: t('คิดกับทุกรายการเงินเข้าของร้านนี้ ทั้งที่จับคู่สำเร็จและยังไม่จับคู่ ใช้กับเงินที่เข้าหลังจากบันทึก รายการเดิมไม่เปลี่ยน ใส่ 0 ถ้าไม่คิดค่าธรรมเนียม') }),
-    field(t('ต่อรายการ USD ($)'), usd, t('0 ถึง 100.00')),
-    field(t('ต่อรายการ KHR (៛)'), khr, t('จำนวนเต็ม 0 ถึง 400,000')),
+    h('p', { class: 'note', text: t('คิดเป็น % ของเงินเข้าทุกรายการของร้านนี้ ทั้งที่จับคู่สำเร็จและยังไม่จับคู่ ใช้กับเงินที่เข้าหลังจากบันทึก รายการเดิมไม่เปลี่ยน') }),
+    choice('default', t('ใช้ค่ามาตรฐาน ({rate})', { rate: pctText(defaultRate) })),
+    choice('own', t('กำหนดเองสำหรับร้านนี้')),
+    field(t('อัตราของร้านนี้ (%)'), rate, t('0 ถึง 20 ทศนิยมไม่เกิน 3 ตำแหน่ง ใส่ 0 ถ้าไม่คิดค่าธรรมเนียม')),
     formMsg(),
     h('div', { class: 'modal-foot' }, h('button', { class: 'btn primary', type: 'submit' }, t('บันทึก'))));
   const dlg = modal({ title: t('ค่าธรรมเนียมของ {name}', { name: m.name }), content: form });
   onSubmit(form, async (fd) => {
-    await api(`/fees/merchants/${m.id}`, { method: 'PUT', body: { usd: String(fd.get('usd') ?? '').trim(), khr: String(fd.get('khr') ?? '').trim() } });
+    const value = fd.get('mode') === 'own' ? String(fd.get('rate') ?? '').trim() : null;
+    await api(`/fees/merchants/${m.id}`, { method: 'PUT', body: { rate: value } });
     dlg.close();
     toast(t('บันทึกค่าธรรมเนียมแล้ว'));
     onDone?.();
   });
-  usd.focus();
+  (own ? rate : form.querySelector('input[type="radio"]'))?.focus();
 }
 
-/** Fees: per shop its fee per payment and the fees locked on the range's received payments, with the total. */
+/** The superadmin changes the rate every shop without its own pays. Later payments only. */
+function defaultFeeDialog(defaultRate, onDone) {
+  const rate = rateInput({ name: 'rate', required: true, value: String(Number(defaultRate ?? 0)) });
+  const form = h('form', { class: 'form', novalidate: true },
+    h('p', { class: 'note', text: t('ใช้กับทุกร้านที่ไม่ได้กำหนดอัตราเอง รวมร้านที่เพิ่มใหม่ มีผลกับเงินที่เข้าหลังจากบันทึก รายการเดิมไม่เปลี่ยน') }),
+    field(t('ค่าธรรมเนียมมาตรฐาน (%)'), rate, t('0 ถึง 20 ทศนิยมไม่เกิน 3 ตำแหน่ง ใส่ 0 ถ้าไม่คิดค่าธรรมเนียม')),
+    formMsg(),
+    h('div', { class: 'modal-foot' }, h('button', { class: 'btn primary', type: 'submit' }, t('บันทึก'))));
+  const dlg = modal({ title: t('ค่าธรรมเนียมมาตรฐาน'), content: form });
+  onSubmit(form, async (fd) => {
+    await api('/fees/default', { method: 'PUT', body: { rate: String(fd.get('rate') ?? '').trim() } });
+    dlg.close();
+    toast(t('บันทึกค่าธรรมเนียมแล้ว'));
+    onDone?.();
+  });
+  rate.focus();
+}
+
+/** Fees: the default rate, per shop its rate and the fees locked on the range's received payments, with the total. */
 function reportFeesPage(ctx) {
   const state = S.reportRanges.fees;
   const given = rangeFromAddress(ctx);
   if (given) Object.assign(state, { preset: 'custom', ...given });
   const slot = h('div', { class: 'stack' });
   const curSlot = h('div', { class: 'dash-switch' });
+  const rateLine = h('p', { class: 'fee-default', 'data-fee-default': '' });
   const csv = h('a', { class: 'btn', href: '#', download: '' }, t('ส่งออก CSV'));
+  const reload = () => {
+    loadMerchants(true).catch(() => {});
+    load();
+  };
   const load = reportLoader(ctx, {
     slot, curSlot, csv, url: '/fees/report',
     query: () => {
       const r = currentRange(state);
       return new URLSearchParams({ from: r.from, to: r.to });
     },
-    draw: (d) => [feeReportTiles(d), section({ flush: true }, feeReportTable(d, () => {
-      loadMerchants(true).catch(() => {});
-      load();
-    }))],
+    draw: (d) => {
+      rateLine.replaceChildren(
+        h('span', { text: t('ค่าธรรมเนียมมาตรฐาน') }), h('b', { class: 'num', text: pctText(d.default_rate) }),
+        h('span', { class: 'muted', text: t('ของเงินเข้าแต่ละรายการ ใช้กับทุกร้านที่ไม่ได้กำหนดอัตราเอง') }),
+        h('button', { class: 'btn sm', type: 'button', on: { click: () => defaultFeeDialog(d.default_rate, reload) } }, t('แก้ค่ามาตรฐาน')));
+      return [feeReportTiles(d), section({ flush: true }, feeReportTable(d, reload))];
+    },
   });
   renderShell(ctx, pageFrame({ title: t('ค่าธรรมเนียม'), en: 'Fees', actions: csv },
-    h('p', { class: 'note', text: t('ค่าธรรมเนียมต่อรายการเงินเข้าของแต่ละร้าน แต่ละรายการใช้ค่าธรรมเนียมตอนที่เงินเข้า เปลี่ยนแล้วมีผลกับเงินที่เข้าหลังจากนั้น เห็นเฉพาะ superadmin') }),
+    h('p', { class: 'note', text: t('แต่ละรายการคิดค่าธรรมเนียมตามอัตราตอนที่เงินเข้า เปลี่ยนอัตราแล้วมีผลกับเงินที่เข้าหลังจากนั้น เห็นเฉพาะ superadmin') }),
+    rateLine,
     h('div', { class: 'dash-tools' }, rangePicker(() => load(), state), curSlot),
     slot));
   load();
@@ -2035,13 +2072,11 @@ function reportFeesPage(ctx) {
 function feeReportTiles(d) {
   const tt = d.totals;
   const cur = d.currency;
-  const notSet = d.rows.filter((m) => feePer(m, cur) == null).length;
   return reportTiles([
     ['fee', t('ค่าธรรมเนียม'), money(tt.received.fee, cur), t('จาก {int} รายการเงินเข้า', { int: int(tt.received.count) })],
     ['matched', t('จับคู่สำเร็จ'), money(tt.matched.fee, cur), t('{int} รายการ', { int: int(tt.matched.count) }), 's-matched'],
     ['unmatched', t('ยังไม่จับคู่'), money(tt.unmatched.fee, cur), t('{int} รายการ', { int: int(tt.unmatched.count) }), 's-unmatched'],
-    ['no-fee', t('รายการที่ไม่มีค่าธรรมเนียม'), int(tt.no_fee_count),
-      notSet ? t('{int} ร้านยังไม่ตั้งค่าธรรมเนียม {cur}', { int: int(notSet), cur }) : t('ทุกร้านตั้งค่าธรรมเนียมแล้ว')],
+    ['no-fee', t('รายการที่ไม่มีค่าธรรมเนียม'), int(tt.no_fee_count), t('เงินที่เข้ามาก่อนเริ่มคิดค่าธรรมเนียม')],
   ]);
 }
 
@@ -2062,14 +2097,14 @@ function feeReportTable(d, reload) {
   const rows = d.rows.map((m, i) => h('tr', { 'data-shop': m.id },
     h('td', { class: 'rank', text: String(i + 1) }),
     h('td', { class: 'name' }, h('a', { href: `#/m/${m.id}/reports/daily${q}`, text: m.name }), h('small', { class: 'mono', text: m.code })),
-    h('td', { class: 'n c-per' }, feePer(m, cur) == null ? badge([t('ยังไม่ตั้ง'), 'b-wait']) : money(feePer(m, cur), cur)),
+    h('td', { class: 'n c-per' }, feeSetting(m)),
     cells(m),
-    h('td', null, h('button', { class: 'btn sm', type: 'button', on: { click: () => feeDialog(m, reload) } }, t('ตั้งค่าธรรมเนียม')))));
+    h('td', null, h('button', { class: 'btn sm', type: 'button', on: { click: () => feeDialog(m, d.default_rate, reload) } }, t('ตั้งค่าธรรมเนียม')))));
   return reportTable({
     cols: 12, emptyText: t('ยังไม่มีร้านค้า'),
     head: [
       h('tr', null, h('th', { class: 'rank', rowspan: 2, text: '#' }), h('th', { class: 'l', rowspan: 2, text: t('ร้านค้า') }),
-        h('th', { rowspan: 2, text: t('ต่อรายการ (ตอนนี้)') }),
+        h('th', { rowspan: 2, text: t('อัตราตอนนี้') }),
         h('th', { class: 'grp', colspan: 3, text: t('เงินเข้า') }), h('th', { class: 'grp', colspan: 2, text: t('จับคู่สำเร็จ') }),
         h('th', { class: 'grp', colspan: 2, text: t('ยังไม่จับคู่') }), h('th', { rowspan: 2, text: t('ไม่มีค่าธรรมเนียม') }),
         h('th', { rowspan: 2 }, h('span', { class: 'sr-only', text: t('ตั้งค่าธรรมเนียม') }))),
@@ -2127,7 +2162,7 @@ function merchantsPage(ctx) {
     const { rows, pager: nav } = localPage(found, { state, save, redraw });
     const fees = isSuper(); // the server sends fee settings to the superadmin only
     return h('div', null, h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
-      h('thead', null, h('tr', null, [t('ร้านค้า'), t('รหัส'), t('สถานะ'), t('บัญชี ABA'), t('ผู้ใช้'), ...(fees ? [t('ค่าธรรมเนียมต่อรายการ')] : []), t('สร้างเมื่อ'), '']
+      h('thead', null, h('tr', null, [t('ร้านค้า'), t('รหัส'), t('สถานะ'), t('บัญชี ABA'), t('ผู้ใช้'), ...(fees ? [t('ค่าธรรมเนียม')] : []), t('สร้างเมื่อ'), '']
         .map((label, i) => h('th', { class: i >= 3 && i <= 4 ? 'r' : null, text: label })))),
       h('tbody', null, rows.map((m) => h('tr', null,
         h('td', null, canOpenShops() ? h('a', { href: `#/m/${m.id}`, text: m.name }) : m.name),
@@ -2138,7 +2173,7 @@ function merchantsPage(ctx) {
         fees ? h('td', { class: 'c-fee' }, feeSetting(m)) : null,
         h('td', { class: 'nowrap', text: whenFull(m.created_at) }),
         h('td', null, h('div', { class: 'actions' },
-          fees ? h('button', { class: 'btn sm', type: 'button', on: { click: () => feeDialog(m, reload) } }, t('ตั้งค่าธรรมเนียม')) : null,
+          fees ? h('button', { class: 'btn sm', type: 'button', on: { click: () => feeDialog(m, S.feeDefault, reload) } }, t('ตั้งค่าธรรมเนียม')) : null,
           m.users === 0 && can('platform.merchants.edit') ? h('button', {
             class: 'btn sm primary', type: 'button',
             on: { click: () => ownerDialog(m, reload) },
@@ -2534,7 +2569,7 @@ const ACTIONS = {
   'telegram.bot_added': tk('บอทถูกเพิ่มเข้ากลุ่ม@@event'), 'telegram.bot_removed': tk('บอทถูกนำออกจากกลุ่ม@@event'), 'telegram.pairing_failed': tk('ผูกกลุ่มไม่สำเร็จ (รหัสผิด)@@event'),
   'system.start': tk('ระบบเริ่มทำงาน@@event'), 'system.stop': tk('ระบบหยุดทำงาน@@event'), 'audit.verified': tk('ตรวจ log: ถูกต้อง@@event'), 'audit.broken': tk('ตรวจ log: พบความผิดปกติ@@event'),
   'logs.export': tk('ส่งออก log@@event'),
-  'fee.set': tk('ตั้งค่าธรรมเนียมร้าน@@event'), 'fee.export': tk('ส่งออกรายงานค่าธรรมเนียม@@event'),
+  'fee.set': tk('ตั้งค่าธรรมเนียมร้าน@@event'), 'fee.default_set': tk('แก้ค่าธรรมเนียมมาตรฐาน@@event'), 'fee.export': tk('ส่งออกรายงานค่าธรรมเนียม@@event'),
 };
 const ACTION_GROUPS = [
   ['', tk('ทุกประเภท')], ['login.', tk('การเข้าสู่ระบบ (รวมที่ไม่สำเร็จ)')], ['user.', tk('ผู้ใช้')], ['merchant.', tk('ร้านค้า')], ['account.', tk('บัญชี ABA')],
@@ -2548,7 +2583,7 @@ const FIELD_LABELS = {
   name: tk('ชื่อ'), email: tk('อีเมล'), role: tk('บทบาท'), permissions: tk('สิทธิ์'), status: tk('สถานะ'), webhook_url: 'Webhook URL', khqr_name: tk('ชื่อใน QR'),
   label: tk('ชื่อบัญชี'), tg_alerts: tk('แจ้งเตือนในกลุ่ม'), tg_chat_id: tk('กลุ่ม Telegram'), ip_allowlist: tk('IP ที่อนุญาต'), trx_id: 'Trx ID',
   matched_by: tk('ผูกโดย'), merchant_id: tk('ร้าน'), account_id: tk('บัญชี'), totp_enabled: '2FA',
-  fee_usd: tk('ค่าธรรมเนียม USD'), fee_khr: tk('ค่าธรรมเนียม KHR'),
+  fee_rate: tk('อัตราค่าธรรมเนียม (%)'),
 };
 const showValue = (v) => {
   if (v == null || v === '') return '—';
