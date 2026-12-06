@@ -2034,6 +2034,54 @@ function defaultFeeDialog(defaultRate, onDone) {
   rate.focus();
 }
 
+/**
+ * The superadmin works out fees for earlier payments (stored before fees existed) at each shop's rate now: a range
+ * and a shop (or all), a preview of what it adds, then the real thing. Payments with a fee stay as they are.
+ */
+function backfillDialog(range, shops, onDone) {
+  const from = input({ type: 'date', name: 'from', value: range.from, max: todayKey(), required: true });
+  const to = input({ type: 'date', name: 'to', value: range.to, max: todayKey(), required: true });
+  const shop = h('select', { class: 'inp', name: 'shop' }, h('option', { value: '', text: t('ทุกร้าน') }),
+    shops.map((m) => h('option', { value: m.id, text: m.name })));
+  const preview = h('p', { class: 'callout', 'data-backfill-preview': '', 'aria-live': 'polite' });
+  const submit = h('button', { class: 'btn primary', type: 'submit', disabled: true }, t('คำนวณ'));
+  const form = h('form', { class: 'form', novalidate: true },
+    h('p', { class: 'note', text: t('คิดค่าธรรมเนียมให้เงินเข้าที่ยังไม่มีค่าธรรมเนียม (เข้ามาก่อนเริ่มคิดค่าธรรมเนียม) ด้วยอัตราตอนนี้ของแต่ละร้าน รายการที่มีค่าธรรมเนียมแล้วไม่เปลี่ยน') }),
+    field(t('ตั้งแต่วันที่'), from), field(t('ถึงวันที่'), to), field(t('ร้านค้า'), shop),
+    preview, formMsg(),
+    h('div', { class: 'modal-foot' }, submit));
+  const dlg = modal({ title: t('คำนวณค่าธรรมเนียมย้อนหลัง'), content: form });
+  const body = () => ({ from: from.value, to: to.value, ...(shop.value ? { merchant_id: Number(shop.value) } : {}) });
+  let seq = 0;
+  const check = async () => {
+    const mine = ++seq;
+    submit.disabled = true;
+    if (!from.value || !to.value || from.value > to.value) {
+      preview.textContent = t('เลือกช่วงวันที่ให้ถูกต้อง');
+      return;
+    }
+    preview.textContent = t('กำลังตรวจ…');
+    try {
+      const d = await api(`/fees/backfill?${new URLSearchParams(body())}`);
+      if (mine !== seq) return;
+      preview.textContent = d.count
+        ? t('พบ {int} รายการที่ยังไม่มีค่าธรรมเนียม จะคิดเป็น {fees}', { int: int(d.count), fees: d.currencies.map((c) => money(c.fee, c.currency)).join(' · ') })
+        : t('ไม่มีรายการที่ต้องคำนวณในช่วงนี้');
+      submit.disabled = !d.count;
+    } catch (err) {
+      if (mine === seq && !err.handled) preview.textContent = err.message;
+    }
+  };
+  for (const el of [from, to, shop]) el.addEventListener('change', check);
+  onSubmit(form, async () => {
+    const r = await api('/fees/backfill', { method: 'POST', body: body() });
+    dlg.close();
+    toast(t('คำนวณค่าธรรมเนียมย้อนหลังแล้ว {int} รายการ', { int: int(r.updated) }));
+    onDone?.();
+  });
+  check();
+}
+
 /** Fees: the default rate, per shop its rate and the fees locked on the range's received payments, with the total. */
 function reportFeesPage(ctx) {
   const state = S.reportRanges.fees;
@@ -2043,6 +2091,10 @@ function reportFeesPage(ctx) {
   const curSlot = h('div', { class: 'dash-switch' });
   const rateLine = h('p', { class: 'fee-default', 'data-fee-default': '' });
   const csv = h('a', { class: 'btn', href: '#', download: '' }, t('ส่งออก CSV'));
+  const backfill = h('button', {
+    class: 'btn', type: 'button', 'data-backfill': '',
+    on: { click: async () => backfillDialog(currentRange(state), await loadMerchants().catch(() => []), () => load()) },
+  }, t('คำนวณย้อนหลัง'));
   const reload = () => {
     loadMerchants(true).catch(() => {});
     load();
@@ -2061,7 +2113,7 @@ function reportFeesPage(ctx) {
       return [feeReportTiles(d), section({ flush: true }, feeReportTable(d, reload))];
     },
   });
-  renderShell(ctx, pageFrame({ title: t('ค่าธรรมเนียม'), en: 'Fees', actions: csv },
+  renderShell(ctx, pageFrame({ title: t('ค่าธรรมเนียม'), en: 'Fees', actions: [backfill, csv] },
     h('p', { class: 'note', text: t('แต่ละรายการคิดค่าธรรมเนียมตามอัตราตอนที่เงินเข้า เปลี่ยนอัตราแล้วมีผลกับเงินที่เข้าหลังจากนั้น เห็นเฉพาะ superadmin') }),
     rateLine,
     h('div', { class: 'dash-tools' }, rangePicker(() => load(), state), curSlot),
@@ -2570,6 +2622,7 @@ const ACTIONS = {
   'system.start': tk('ระบบเริ่มทำงาน@@event'), 'system.stop': tk('ระบบหยุดทำงาน@@event'), 'audit.verified': tk('ตรวจ log: ถูกต้อง@@event'), 'audit.broken': tk('ตรวจ log: พบความผิดปกติ@@event'),
   'logs.export': tk('ส่งออก log@@event'),
   'fee.set': tk('ตั้งค่าธรรมเนียมร้าน@@event'), 'fee.default_set': tk('แก้ค่าธรรมเนียมมาตรฐาน@@event'), 'fee.export': tk('ส่งออกรายงานค่าธรรมเนียม@@event'),
+  'fee.backfill': tk('คำนวณค่าธรรมเนียมย้อนหลัง@@event'),
 };
 const ACTION_GROUPS = [
   ['', tk('ทุกประเภท')], ['login.', tk('การเข้าสู่ระบบ (รวมที่ไม่สำเร็จ)')], ['user.', tk('ผู้ใช้')], ['merchant.', tk('ร้านค้า')], ['account.', tk('บัญชี ABA')],

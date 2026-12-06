@@ -1,4 +1,4 @@
-import { toDbTime, dbTimeToIso } from './time.js';
+import { toDbTime, dbTimeToIso, dayRange } from './time.js';
 import { feeOf } from './fees.js';
 
 export class TxAdminError extends Error {
@@ -41,6 +41,32 @@ export class TransactionAdmin {
     );
     if (!res.affectedRows) throw new TxAdminError(409, 'already_reviewed', 'รายการนี้ตรวจแล้ว');
     return { trx_id: x.trx_id, review_flag: x.review_flag, reviewed_at: dbTimeToIso(now, this.tz), review_note: note };
+  }
+
+  /**
+   * Fees for payments that have none (stored before fees existed), at each shop's rate now (its own, else the platform
+   * default), received in [from, to] (local days), in one shop or all (merchantId null). dryRun: only what it would
+   * add, per currency. A payment that already carries a fee is never touched.
+   */
+  async backfillFees({ from, to, merchantId = null, dryRun = true }) {
+    const r = dayRange(from, to);
+    const where = `x.fee IS NULL AND x.received_at >= ? AND x.received_at < ?${merchantId != null ? ' AND x.merchant_id = ?' : ''}`;
+    const params = [r.fromTs, r.toTs, ...(merchantId != null ? [merchantId] : [])];
+    const sums = await this.pool.query(
+      `SELECT x.currency, COUNT(*) AS n, SUM(${feeOf(this.t, 'x', 'm')}) AS fee
+         FROM ${this.t.tx} x JOIN ${this.t.merchants} m ON m.id = x.merchant_id
+        WHERE ${where} GROUP BY x.currency ORDER BY x.currency DESC`,
+      params,
+    );
+    const currencies = sums.map((s) => ({ currency: s.currency, count: Number(s.n), fee: s.fee == null ? '0.00' : String(s.fee) }));
+    const out = { range: { from: r.from, to: r.to }, merchant_id: merchantId, count: currencies.reduce((n, c) => n + c.count, 0), currencies };
+    if (dryRun) return out;
+    const res = await this.pool.query(
+      `UPDATE ${this.t.tx} x JOIN ${this.t.merchants} m ON m.id = x.merchant_id SET x.fee = ${feeOf(this.t, 'x', 'm')} WHERE ${where}`,
+      params,
+    );
+    this.log.info({ ...out.range, merchantId, updated: res.affectedRows }, 'fees worked out for earlier payments');
+    return { ...out, updated: res.affectedRows };
   }
 
   /**

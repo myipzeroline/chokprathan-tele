@@ -324,6 +324,51 @@ test('rate changes and fee requests show in the superadmin\'s logs only', async 
   assert.ok(shop.length > 0 && shop.every((x) => !x.action.startsWith('fee.')));
 });
 
+// ---------- earlier payments ----------
+
+test('the superadmin works out fees for earlier payments at each shop\'s rate now; charged payments stay as they are', async (t) => {
+  if (!dbOk) return t.skip();
+  const YESTERDAY = new Date(Date.now() + tz * 60_000 - 86_400_000).toISOString().slice(0, 10);
+  const yesterday = new Date(Date.now() - 86_400_000);
+  // stored before fees existed: A yesterday, B yesterday, and A.legacy today (from the reports test)
+  const aOld = await pay(A.main.chatId, '20.00', { receivedAt: yesterday });
+  const bOld = await pay(B.main.chatId, '30.00', { shop: 'SHOP B', receivedAt: yesterday });
+  const charged = await pay(A.main.chatId, '40.00', { receivedAt: yesterday });
+  await P.pool.query(`UPDATE ${P.tables.tx} SET fee = NULL WHERE trx_id IN (?, ?)`, [aOld, bOld]);
+  const chargedFee = await feeOfTrx(charged);
+  assert.equal(chargedFee, '0.40');
+
+  for (const s of [adm, owner]) {
+    assert.equal((await s.get(`/fees/backfill?from=${YESTERDAY}&to=${TODAY}`)).statusCode, 403);
+    assert.equal((await s.send('POST', '/fees/backfill', { from: YESTERDAY, to: TODAY })).statusCode, 403);
+  }
+  assert.equal((await root.get(`/fees/backfill?from=${TODAY}&to=${YESTERDAY}`)).statusCode, 400, 'from after to');
+  assert.equal((await root.get('/fees/backfill?from=2026-02-30&to=2026-03-01')).statusCode, 400, 'not a day');
+  assert.equal((await root.get(`/fees/backfill?from=${TODAY}`)).statusCode, 400, 'both ends');
+
+  // what it would add: A at the 1% default, B at its own 2%
+  const all = (await get(root, `/fees/backfill?from=${YESTERDAY}&to=${TODAY}`)).json();
+  assert.deepEqual([all.count, all.currencies], [3, [{ currency: 'USD', count: 3, fee: '0.89' }]]); // 0.20 + 0.60 + 0.09
+  const onlyB = (await get(root, `/fees/backfill?from=${YESTERDAY}&to=${TODAY}&merchant_id=${B.m.id}`)).json();
+  assert.deepEqual([onlyB.count, onlyB.currencies[0].fee], [1, '0.60']);
+  assert.deepEqual([await feeOfTrx(aOld), await feeOfTrx(bOld)], [null, null], 'a preview changes nothing');
+
+  // one shop, one day
+  assert.equal((await ok(root.send('POST', '/fees/backfill', { from: YESTERDAY, to: YESTERDAY, merchant_id: B.m.id }))).updated, 1);
+  assert.deepEqual([await feeOfTrx(bOld), await feeOfTrx(aOld), await feeOfTrx(A.legacy)], ['0.60', null, null]);
+  // the rest
+  assert.equal((await ok(root.send('POST', '/fees/backfill', { from: YESTERDAY, to: TODAY }))).updated, 2);
+  assert.deepEqual([await feeOfTrx(aOld), await feeOfTrx(A.legacy), await feeOfTrx(charged)], ['0.20', '0.09', chargedFee]);
+  assert.equal((await get(root, `/fees/backfill?from=${YESTERDAY}&to=${TODAY}`)).json().count, 0, 'nothing left');
+  assert.equal((await get(root, `/fees/report?from=${YESTERDAY}&to=${TODAY}&currency=USD`)).json().totals.no_fee_count, 0);
+
+  // logged for the superadmin only
+  const mine = (await get(root, '/logs/changes?action=fee.backfill')).json().data;
+  assert.deepEqual(mine.map((x) => x.details.updated), [2, 1]);
+  assert.deepEqual((await get(adm, '/logs/changes?action=fee.backfill')).json().data, []);
+  assert.ok((await get(adm, '/logs/requests?limit=500')).json().data.every((x) => !x.path.startsWith('/admin/api/fees')));
+});
+
 // ---------- upgrade ----------
 
 test('startup migration: the fixed amounts of the first version go, the 0.8% default is seeded once and kept', async (t) => {
