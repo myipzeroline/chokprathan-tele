@@ -20,6 +20,7 @@ import { Reports } from './reports.js';
 import { RequestLog } from './request-log.js';
 import { TransactionAdmin } from './transactions.js';
 import { Maintenance } from './maintenance.js';
+import { FeeTelegram } from './fee-telegram.js';
 
 const logger = pino({ level: config.logLevel });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -118,12 +119,16 @@ webhook = new WebhookDispatcher({
   },
 });
 
-// Telegram: one platform bot in every merchant's ABA group (routes each message by chat id)
+// Telegram: one platform bot in every merchant's ABA group (routes each message by chat id); it also sends the
+// superadmin's fee report to their private chat at 09:00 every day
 let collector = null;
+const feeTelegram = new FeeTelegram({
+  pool, tables, reports, api: botApi, botUsername: () => collector?.me?.username ?? null, tzOffsetMinutes: tz, logger, audit,
+});
 if (config.tg.botToken) {
   const problem = telegramBotConfigProblem(config.tg);
   if (problem) logger.warn(`Telegram bot disabled: ${problem}`);
-  else collector = new TelegramBotCollector({ config, pipeline, merchants, logger, api: botApi, audit });
+  else collector = new TelegramBotCollector({ config, pipeline, merchants, logger, api: botApi, audit, privateLinks: feeTelegram });
 } else {
   logger.warn('TG_BOT_TOKEN not set: no ABA notifications will be read');
 }
@@ -140,6 +145,7 @@ const app = buildApi({
   config, logger,
   pingDb: () => pool.query('SELECT 1'),
   users, merchants, apiKeys, intents, reports, audit, webhook, intentBell, groupCreator, telegramStatus, botInfo, requestLog, txAdmin,
+  feeTelegram,
 });
 await app.listen({ host: config.http.host, port: config.http.port });
 intents.start();
@@ -172,6 +178,8 @@ const cleanup = setInterval(() => {
   apiKeys.cleanup().catch((err) => logger.warn({ err: err.message }, 'api cleanup failed'));
   maintenance.tick();
 }, 10 * 60_000);
+// the superadmin's fee report: checked every minute, sent once a day from 09:00
+const feeReport = setInterval(() => feeTelegram.tick().catch(() => {}), 60_000);
 
 let stopping = false;
 async function shutdown(signal) {
@@ -179,6 +187,7 @@ async function shutdown(signal) {
   stopping = true;
   logger.info({ signal }, 'shutting down');
   clearInterval(cleanup);
+  clearInterval(feeReport);
   await audit.record({ action: 'system.stop', details: { signal } });
   doorbell.close(); // answer pending long-polls right away
   intentBell.close();

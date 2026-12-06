@@ -2082,6 +2082,94 @@ function backfillDialog(range, shops, onDone) {
   check();
 }
 
+/** The hour of the daily Telegram report, "09:00". */
+const atHour = (st) => `${String(st.hour ?? 9).padStart(2, '0')}:00`;
+
+/**
+ * Linking the superadmin's private Telegram chat: a one-time link opens the bot, pressing Start there links the chat.
+ * The dialog waits for that (asks every 3 seconds) and closes itself once linked.
+ */
+async function telegramLinkDialog(onLinked) {
+  let link;
+  try {
+    link = (await api('/fees/telegram/link', { method: 'POST' })).data;
+  } catch (err) {
+    fail(err);
+    return;
+  }
+  const waiting = h('p', { class: 'callout', 'aria-live': 'polite', text: t('รอให้กด Start ในแชตกับบอท…') });
+  const m = modal({
+    title: t('เชื่อม Telegram'),
+    content: h('div', { class: 'form' },
+      h('p', { class: 'note', text: t('กดปุ่มด้านล่างเพื่อเปิดแชตกับบอทใน Telegram แล้วกด Start (เริ่ม) ลิงก์ใช้ได้ครั้งเดียวภายใน 10 นาที') }),
+      h('a', { class: 'btn primary', href: safeHref(link.url), target: '_blank', rel: 'noopener noreferrer', 'data-tg-link': '' }, t('เปิด Telegram')),
+      secretBox(t('หรือเปิดลิงก์นี้ในมือถือ'), link.url),
+      waiting),
+  });
+  const timer = setInterval(async () => {
+    try {
+      const st = (await api('/fees/telegram', { quiet: true, background: true })).data;
+      if (!st.linked) return;
+      clearInterval(timer);
+      m.close();
+      toast(t('เชื่อม Telegram แล้ว'));
+      onLinked?.();
+    } catch { /* tried again in 3 seconds */ }
+  }, 3000);
+  m.dlg.addEventListener('close', () => clearInterval(timer));
+}
+
+/** The superadmin's own fee report in Telegram (daily and monthly, every day at 09:00): status and actions. */
+function telegramReportSection() {
+  const body = h('div', { class: 'tg-report', 'data-tg-report': '' }, skeleton(1));
+  const load = () => fill(body, () => api('/fees/telegram'), ({ data: st }) => {
+    const what = t('รายงานค่าธรรมเนียมรายวัน (เมื่อวาน) และรายเดือน (ตั้งแต่วันที่ 1) ส่งเข้า Telegram ส่วนตัวของคุณทุกวันเวลา {at}', { at: atHour(st) });
+    if (!st.linked) {
+      return h('div', { class: 'tg-row' }, h('p', { text: what }), st.ready
+        ? h('button', { class: 'btn primary', type: 'button', 'data-tg-connect': '', on: { click: () => telegramLinkDialog(load) } }, t('เชื่อม Telegram'))
+        : h('p', { class: 'muted', text: t('บอท Telegram ยังไม่ทำงาน ตรวจ TG_BOT_TOKEN ที่ server') }));
+    }
+    const sendNow = h('button', {
+      class: 'btn', type: 'button', 'data-tg-send': '',
+      on: {
+        click: async () => {
+          busy(sendNow, true);
+          try {
+            await api('/fees/telegram/test', { method: 'POST' });
+            toast(t('ส่งรายงานเข้า Telegram แล้ว'));
+          } catch (err) {
+            fail(err);
+          } finally {
+            busy(sendNow, false);
+          }
+        },
+      },
+    }, t('ส่งรายงานตอนนี้'));
+    const unlink = h('button', {
+      class: 'btn danger', type: 'button',
+      on: {
+        click: async () => {
+          if (!(await confirmDialog(t('ยกเลิกการส่งรายงานค่าธรรมเนียมเข้า Telegram นี้?'), { title: t('ยกเลิกการเชื่อม Telegram'), confirm: t('ยกเลิกการเชื่อม'), danger: true }))) return;
+          try {
+            await api('/fees/telegram/unlink', { method: 'POST' });
+            toast(t('ยกเลิกการเชื่อม Telegram แล้ว'));
+            load();
+          } catch (err) {
+            fail(err);
+          }
+        },
+      },
+    }, t('ยกเลิกการเชื่อม'));
+    return h('div', { class: 'tg-row' },
+      h('div', null,
+        h('p', { 'data-tg-linked': '', text: t('ส่งเข้า Telegram ของ {name} ทุกวันเวลา {at}', { name: st.name ?? (st.username ? `@${st.username}` : t('คุณ')), at: atHour(st) }) }),
+        h('p', { class: 'muted small', text: st.last_sent_day ? t('ส่งล่าสุดวันที่ {day}', { day: dayLabel(st.last_sent_day) }) : t('ยังไม่เคยส่งตามเวลา') })),
+      h('div', { class: 'actions' }, sendNow, unlink));
+  });
+  load();
+  return section({ title: t('รายงานทาง Telegram'), en: 'Telegram' }, body);
+}
+
 /** Fees: the default rate, per shop its rate and the fees locked on the range's received payments, with the total. */
 function reportFeesPage(ctx) {
   const state = S.reportRanges.fees;
@@ -2117,7 +2205,8 @@ function reportFeesPage(ctx) {
     h('p', { class: 'note', text: t('แต่ละรายการคิดค่าธรรมเนียมตามอัตราตอนที่เงินเข้า เปลี่ยนอัตราแล้วมีผลกับเงินที่เข้าหลังจากนั้น เห็นเฉพาะ superadmin') }),
     rateLine,
     h('div', { class: 'dash-tools' }, rangePicker(() => load(), state), curSlot),
-    slot));
+    slot,
+    telegramReportSection()));
   load();
 }
 
@@ -2623,6 +2712,7 @@ const ACTIONS = {
   'logs.export': tk('ส่งออก log@@event'),
   'fee.set': tk('ตั้งค่าธรรมเนียมร้าน@@event'), 'fee.default_set': tk('แก้ค่าธรรมเนียมมาตรฐาน@@event'), 'fee.export': tk('ส่งออกรายงานค่าธรรมเนียม@@event'),
   'fee.backfill': tk('คำนวณค่าธรรมเนียมย้อนหลัง@@event'),
+  'fee.telegram_linked': tk('เชื่อม Telegram สำหรับรายงานค่าธรรมเนียม@@event'), 'fee.telegram_unlinked': tk('ยกเลิกการเชื่อม Telegram รายงานค่าธรรมเนียม@@event'),
 };
 const ACTION_GROUPS = [
   ['', tk('ทุกประเภท')], ['login.', tk('การเข้าสู่ระบบ (รวมที่ไม่สำเร็จ)')], ['user.', tk('ผู้ใช้')], ['merchant.', tk('ร้านค้า')], ['account.', tk('บัญชี ABA')],

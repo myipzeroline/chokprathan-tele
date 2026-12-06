@@ -616,6 +616,31 @@ export function registerConsoleApi(app, deps) {
     });
     return { ok: true, ...r };
   });
+  // the superadmin's own fee report in Telegram (FeeTelegram): link a private chat, send now, unlink
+  const feeTelegram = deps.feeTelegram ?? null;
+  const telegramReady = async () => {
+    if (!feeTelegram || !(await feeTelegram.status()).ready) throw new ConsoleError(409, 'bot_off', 'บอท Telegram ยังไม่ทำงาน ตรวจ TG_BOT_TOKEN ที่ server');
+  };
+  route('GET', '/fees/telegram', authed(superadmin), async () => ({
+    ok: true, data: feeTelegram ? await feeTelegram.status() : { linked: false, ready: false },
+  }));
+  route('POST', '/fees/telegram/link', authed(superadmin), async () => {
+    await telegramReady();
+    return { ok: true, data: await feeTelegram.createLink() };
+  });
+  route('POST', '/fees/telegram/test', authed(superadmin), async () => {
+    await telegramReady();
+    if (!(await feeTelegram.status()).linked) throw new ConsoleError(409, 'not_linked', 'ยังไม่ได้เชื่อม Telegram');
+    try {
+      await feeTelegram.sendNow();
+    } catch (err) {
+      throw new ConsoleError(409, 'telegram_failed', `ส่งข้อความ Telegram ไม่สำเร็จ: ${err.message}`);
+    }
+    return { ok: true };
+  });
+  route('POST', '/fees/telegram/unlink', authed(superadmin), async (req) => ({
+    ok: true, data: feeTelegram ? await feeTelegram.unlink(actor(req)) : { linked: false },
+  }));
   route('GET', '/fees/report', { ...authed(superadmin), schema: { querystring: qs(rangeQ) } },
     async (req) => ({ ok: true, ...(await reports.reportFees(rangeArgs(req))) }));
   const feesCsv = (d) => {

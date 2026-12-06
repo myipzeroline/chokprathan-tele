@@ -17,6 +17,7 @@ import { ApiKeyService } from '../../src/apikeys.js';
 import { Reports } from '../../src/reports.js';
 import { RequestLog } from '../../src/request-log.js';
 import { TransactionAdmin } from '../../src/transactions.js';
+import { FeeTelegram } from '../../src/fee-telegram.js';
 import { buildApi } from '../../src/api.js';
 import { crc16 } from '../../src/khqr.js';
 
@@ -82,15 +83,27 @@ export async function startPlatform(prefix, { fetchImpl, intentSettings = {} } =
     },
   });
   webhook = new WebhookDispatcher({ pool, tables, intents, merchants, logger, fetchImpl, concurrency: 4, requestLog });
+  // the superadmin's Telegram fee report, with a fake Bot API that keeps what it was asked to send
+  const tgSent = [];
+  const tgApi = {
+    fail: null,
+    async call(method, params) {
+      if (tgApi.fail) throw Object.assign(new Error(`${method}: ${tgApi.fail}`), { code: 403 });
+      tgSent.push({ method, params });
+      return { message_id: tgSent.length };
+    },
+  };
+  const feeTelegram = new FeeTelegram({ pool, tables, reports, api: tgApi, botUsername: () => 'fee_test_bot', tzOffsetMinutes: tz, logger, audit });
   const app = buildApi({
     config: testConfig, logger, pingDb: () => pool.query('SELECT 1'),
-    users, merchants, apiKeys, intents, reports, audit, webhook, intentBell, requestLog, txAdmin,
+    users, merchants, apiKeys, intents, reports, audit, webhook, intentBell, requestLog, txAdmin, feeTelegram,
     groupCreator: null, telegramStatus: () => ({ enabled: false }), botInfo: () => ({ id: '1', username: 'test_bot' }),
   });
   await app.ready();
 
   const p = {
     tables, pool, app, users, merchants, apiKeys, intents, pipeline, webhook, reports, audit, vault, paid, reviews, txBell, intentBell, requestLog, txAdmin,
+    feeTelegram, tgApi, tgSent,
     superadmin: null,
     chatSeq: 0,
 

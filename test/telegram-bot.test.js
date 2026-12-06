@@ -297,3 +297,32 @@ test('the bot being blocked in a private chat is not logged', async () => {
   await collector.stop();
   assert.deepEqual(records, []);
 });
+
+test('a private "/start CODE" links the superadmin\'s fee report chat; other private messages are ignored', async () => {
+  const GOOD = 'GoodCode_0123456789abcdef';
+  const linked = [];
+  const privateLinks = {
+    hour: 9,
+    async linkChat({ chatId, code, name, username }) {
+      linked.push([chatId, code, name, username]);
+      return code === GOOD;
+    },
+  };
+  const ME = 424242;
+  const priv = (id, text) => ({
+    update_id: nextUpdateId++,
+    message: { message_id: id, date: 1796000000 + id, chat: { id: ME, type: 'private' }, from: { id: ME, is_bot: false, first_name: 'Root', last_name: 'P', username: 'rootp' }, text },
+  });
+  const tg = fakeTelegram({ updates: [priv(1, '/start'), priv(2, `/start ${GOOD}`), priv(3, '/start WrongCode_0123456789abcd'), priv(4, 'hello')] });
+  const collector = new TelegramBotCollector({
+    config: { tg: { botToken: TOKEN, senderIds: [String(ABA_BOT)] } }, pipeline: fakePipeline([]), merchants: fakeMerchants(), logger: captureLogger(), api: tg.api, privateLinks,
+  });
+  await collector.start();
+  await until(() => tg.pending().length === 0);
+  await collector.stop();
+  assert.deepEqual(linked, [[String(ME), GOOD, 'Root P', 'rootp'], [String(ME), 'WrongCode_0123456789abcd', 'Root P', 'rootp']]);
+  assert.deepEqual(replies(tg), [
+    [String(ME), '✅ เชื่อมแล้ว บอทจะส่งรายงานค่าธรรมเนียมรายวันและรายเดือนให้ที่แชตนี้ทุกวันเวลา 09:00'],
+    [String(ME), '❌ ลิงก์นี้หมดอายุหรือใช้ไปแล้ว สร้างลิงก์ใหม่ในหน้าค่าธรรมเนียมของ console'],
+  ]);
+});

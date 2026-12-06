@@ -77,9 +77,12 @@ export class TelegramBotCollector {
   #connected = new Set();
   #touched = new Map();
   #pairAttempts = new Map();
+  #linkAttempts = new Map();
 
-  constructor({ config, pipeline, merchants, logger, api, audit = null }) {
+  /** privateLinks: links a private chat from "/start CODE" (the superadmin's fee report, FeeTelegram). */
+  constructor({ config, pipeline, merchants, logger, api, audit = null, privateLinks = null }) {
     this.audit = audit;
+    this.privateLinks = privateLinks;
     this.api = api ?? new TelegramBotApi(config.tg.botToken);
     this.pipeline = pipeline;
     this.merchants = merchants;
@@ -174,6 +177,31 @@ export class TelegramBotCollector {
     }
   }
 
+  /** A private chat: only "/start CODE" from the console's fee-report link is answered; anything else is ignored. */
+  async #private(msg) {
+    const m = /^\/start(?:@\w+)?\s+([A-Za-z0-9_-]{16,64})\s*$/.exec(String(msg.text ?? '').trim());
+    if (!m || !this.privateLinks) return undefined;
+    const chatId = String(msg.chat.id);
+    const now = Date.now();
+    const recent = (this.#linkAttempts.get(chatId) ?? []).filter((t) => now - t < 3_600_000);
+    recent.push(now);
+    this.#linkAttempts.set(chatId, recent);
+    if (recent.length > 10) return this.#reply(chatId, '❌ ลองบ่อยเกินไป รอ 1 ชั่วโมงแล้วลองใหม่');
+    const from = msg.from ?? {};
+    let linked = false;
+    try {
+      linked = await this.privateLinks.linkChat({
+        chatId, code: m[1], name: [from.first_name, from.last_name].filter(Boolean).join(' ') || null, username: from.username ?? null,
+      });
+    } catch (err) {
+      this.log.warn({ err: err.message }, 'private chat could not be linked');
+    }
+    const at = `${String(this.privateLinks.hour ?? 9).padStart(2, '0')}:00`;
+    return this.#reply(chatId, linked
+      ? `✅ เชื่อมแล้ว บอทจะส่งรายงานค่าธรรมเนียมรายวันและรายเดือนให้ที่แชตนี้ทุกวันเวลา ${at}`
+      : '❌ ลิงก์นี้หมดอายุหรือใช้ไปแล้ว สร้างลิงก์ใหม่ในหน้าค่าธรรมเนียมของ console');
+  }
+
   /** The bot itself was added to or removed from a group (Telegram's my_chat_member update). */
   async #membership(m) {
     if (!this.me || String(m.new_chat_member?.user?.id) !== String(this.me.id)) return undefined;
@@ -203,7 +231,7 @@ export class TelegramBotCollector {
     if (!msg?.chat) return undefined;
     const chatId = String(msg.chat.id);
     const isGroup = ['group', 'supergroup', 'channel'].includes(msg.chat.type);
-    if (!isGroup) return undefined;
+    if (!isGroup) return msg.chat.type === 'private' ? this.#private(msg) : undefined;
     const link = await this.merchants.resolveChat(chatId);
 
     if (msg.migrate_to_chat_id && link) {
