@@ -10,10 +10,10 @@ const KEYS = { chat: 'fee_tg_chat', code: 'fee_tg_code', last: 'fee_tg_last_day'
 
 /** Errors carry a code; the console turns them into its own (Thai) messages. */
 const refuse = (code, message) => Object.assign(new Error(message), { code });
-const int = (n) => Number(n ?? 0).toLocaleString('en-US');
 const addDays = (day, n) => new Date(Date.parse(`${day}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
-const THAI_DAY = new Intl.DateTimeFormat('th-TH-u-ca-gregory', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
-const thaiDay = (day) => THAI_DAY.format(new Date(`${day}T12:00:00Z`));
+const SHORT_DAY = new Intl.DateTimeFormat('th-TH-u-ca-gregory', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+/** "14 พ.ย." */
+const shortDay = (day) => SHORT_DAY.format(new Date(`${day}T12:00:00Z`));
 
 /**
  * The superadmin's own fee report in Telegram: the platform bot sends it to the superadmin's private chat every day
@@ -113,32 +113,46 @@ export class FeeTelegram {
     return [first, ...others].filter((d) => d.totals.received.count > 0);
   }
 
-  #section(list) {
-    if (!list.length) return ['ไม่มีเงินเข้า'];
-    const out = [];
+  /**
+   * One part of the report: "<label>: $0.28 · ៛200", then a line per shop with a fee ("• Shop A $0.24 · ៛200"),
+   * most fees first. Fees only: no counts or amounts received (the user asked for it short).
+   */
+  #part(label, list) {
+    if (!list.length) return [`${label}: ไม่มีเงินเข้า`];
+    const fees = (byCurrency) => list.filter((d) => byCurrency.has(d.currency)).map((d) => formatMoney(byCurrency.get(d.currency), d.currency)).join(' · ');
+    const shops = new Map();
     for (const d of list) {
-      const cur = d.currency;
-      const tt = d.totals.received;
-      out.push(`${cur}: ค่าธรรมเนียม ${formatMoney(tt.fee, cur)} · เงินเข้า ${formatMoney(tt.total, cur)} (${int(tt.count)} รายการ)`);
-      const shops = d.rows.filter((r) => r.received.count > 0); // most fees first
-      for (const r of shops.slice(0, SHOPS_LISTED)) out.push(`• ${r.name} ${formatMoney(r.received.fee, cur)} (${int(r.received.count)} รายการ)`);
-      if (shops.length > SHOPS_LISTED) out.push(`• และอีก ${shops.length - SHOPS_LISTED} ร้าน`);
+      for (const r of d.rows) {
+        if (!(Number(r.received.fee) > 0)) continue;
+        if (!shops.has(r.id)) shops.set(r.id, { name: r.name, fees: new Map() });
+        shops.get(r.id).fees.set(d.currency, r.received.fee);
+      }
     }
+    const order = list.map((d) => d.currency); // USD first
+    const sorted = [...shops.values()].sort((a, b) => {
+      for (const cur of order) {
+        const diff = Number(b.fees.get(cur) ?? 0) - Number(a.fees.get(cur) ?? 0);
+        if (diff) return diff;
+      }
+      return a.name.localeCompare(b.name);
+    });
+    const out = [`${label}: ${fees(new Map(list.map((d) => [d.currency, d.totals.received.fee])))}`];
+    for (const shop of sorted.slice(0, SHOPS_LISTED)) out.push(`• ${shop.name} ${fees(shop.fees)}`);
+    if (sorted.length > SHOPS_LISTED) out.push(`• และอีก ${sorted.length - SHOPS_LISTED} ร้าน`);
     return out;
   }
 
-  /** The report sent on local day `today`: yesterday, and yesterday's month up to yesterday. */
+  /**
+   * The report sent on local day `today`: yesterday, and yesterday's month up to yesterday ("เดือนนี้"; on the 1st it
+   * is the whole month before: "เดือนที่แล้ว").
+   */
   async message(today) {
     const day = addDays(today, -1);
     const monthFrom = `${day.slice(0, 7)}-01`;
     const [daily, monthly] = await Promise.all([this.#sums(day, day), this.#sums(monthFrom, day)]);
-    const lines = [
-      `📊 รายงานค่าธรรมเนียม ${thaiDay(today)}`, '',
-      `รายวัน ${thaiDay(day)}`, ...this.#section(daily), '',
-      `รายเดือน ${monthFrom === day ? thaiDay(day) : `${thaiDay(monthFrom)} ถึง ${thaiDay(day)}`}`, ...this.#section(monthly),
-    ];
-    const missing = monthly.reduce((n, d) => n + d.totals.no_fee_count, 0);
-    if (missing) lines.push('', `⚠️ เงินเข้าช่วงนี้ ${int(missing)} รายการยังไม่มีค่าธรรมเนียม (กด "คำนวณย้อนหลัง" ในหน้าค่าธรรมเนียม)`);
+    const monthLabel = `${day.slice(0, 7) === today.slice(0, 7) ? 'เดือนนี้' : 'เดือนที่แล้ว'} ${monthFrom === day ? shortDay(day) : `1–${shortDay(day)}`}`;
+    const lines = ['📊 ค่าธรรมเนียม', '', ...this.#part(`เมื่อวาน ${shortDay(day)}`, daily), '', ...this.#part(monthLabel, monthly)];
+    if (monthly.some((d) => d.totals.no_fee_count > 0)) lines.push('', '⚠️ มีเงินเข้าที่ยังไม่คิดค่าธรรมเนียม กด "คำนวณย้อนหลัง" ในหน้าค่าธรรมเนียม');
     return lines.join('\n');
   }
 

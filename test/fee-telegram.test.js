@@ -69,35 +69,42 @@ after(async () => {
   if (dbOk) await P.close();
 });
 
-test('the report: yesterday, and the month up to yesterday, per currency with each shop', async (t) => {
+test('the report: fees only, yesterday and the month up to yesterday, in total and per shop', async (t) => {
   if (!dbOk) return t.skip();
   assert.equal(await P.feeTelegram.message('2026-11-15'), [
-    '📊 รายงานค่าธรรมเนียม 15 พ.ย. 2026',
+    '📊 ค่าธรรมเนียม',
     '',
-    'รายวัน 14 พ.ย. 2026',
-    'USD: ค่าธรรมเนียม $0.28 · เงินเข้า $35.00 (3 รายการ)',
-    '• Shop A $0.24 (2 รายการ)',
-    '• Shop B $0.04 (1 รายการ)',
-    'KHR: ค่าธรรมเนียม ៛200 · เงินเข้า ៛25,000 (1 รายการ)',
-    '• Shop A ៛200 (1 รายการ)',
+    'เมื่อวาน 14 พ.ย.: $0.28 · ៛200',
+    '• Shop A $0.24 · ៛200',
+    '• Shop B $0.04',
     '',
-    'รายเดือน 1 พ.ย. 2026 ถึง 14 พ.ย. 2026',
-    'USD: ค่าธรรมเนียม $0.68 · เงินเข้า $85.00 (4 รายการ)',
-    '• Shop A $0.64 (3 รายการ)',
-    '• Shop B $0.04 (1 รายการ)',
-    'KHR: ค่าธรรมเนียม ៛200 · เงินเข้า ៛25,000 (1 รายการ)',
-    '• Shop A ៛200 (1 รายการ)',
+    'เดือนนี้ 1–14 พ.ย.: $0.68 · ៛200',
+    '• Shop A $0.64 · ៛200',
+    '• Shop B $0.04',
   ].join('\n'));
   // on the 1st: the last day and the whole month before
-  const first = await P.feeTelegram.message('2026-12-01');
-  assert.match(first, /^รายวัน 30 พ\.ย\. 2026\nไม่มีเงินเข้า$/m);
-  assert.match(first, /^รายเดือน 1 พ\.ย\. 2026 ถึง 30 พ\.ย\. 2026\nUSD: ค่าธรรมเนียม \$0\.74 · เงินเข้า \$92\.00 \(5 รายการ\)$/m);
+  assert.equal(await P.feeTelegram.message('2026-12-01'), [
+    '📊 ค่าธรรมเนียม',
+    '',
+    'เมื่อวาน 30 พ.ย.: ไม่มีเงินเข้า',
+    '',
+    'เดือนที่แล้ว 1–30 พ.ย.: $0.74 · ៛200',
+    '• Shop A $0.70 · ៛200',
+    '• Shop B $0.04',
+  ].join('\n'));
+  // the 2nd: the month so far is one day
+  assert.match(await P.feeTelegram.message('2026-11-02'), /^เดือนนี้ 1 พ\.ย\.: ไม่มีเงินเข้า$/m);
   // a day without money
-  assert.match(await P.feeTelegram.message('2026-09-10'), /รายวัน 9 ก\.ย\. 2026\nไม่มีเงินเข้า\n\nรายเดือน 1 ก\.ย\. 2026 ถึง 9 ก\.ย\. 2026\nไม่มีเงินเข้า$/);
+  assert.match(await P.feeTelegram.message('2026-09-10'), /เมื่อวาน 9 ก\.ย\.: ไม่มีเงินเข้า\n\nเดือนนี้ 1–9 ก\.ย\.: ไม่มีเงินเข้า$/);
+  // a shop at 0% is left out of the list
+  await P.pool.query(`UPDATE ${P.tables.tx} SET fee = 0 WHERE merchant_id = ? AND received_at >= '2026-11-14' AND received_at < '2026-11-15'`, [B.m.id]);
+  assert.doesNotMatch(await P.feeTelegram.message('2026-11-15'), /Shop B/);
   // payments without a fee are pointed out
   await P.pool.query(`UPDATE ${P.tables.tx} SET fee = NULL WHERE received_at >= '2026-11-10' AND received_at < '2026-11-11'`);
-  assert.match(await P.feeTelegram.message('2026-11-15'), /⚠️ เงินเข้าช่วงนี้ 1 รายการยังไม่มีค่าธรรมเนียม/);
-  await P.txAdmin.backfillFees({ from: '2026-11-10', to: '2026-11-10', dryRun: false });
+  assert.match(await P.feeTelegram.message('2026-11-15'), /\n\n⚠️ มีเงินเข้าที่ยังไม่คิดค่าธรรมเนียม กด "คำนวณย้อนหลัง" ในหน้าค่าธรรมเนียม$/);
+  await P.pool.query(`UPDATE ${P.tables.tx} SET fee = NULL WHERE merchant_id = ? AND received_at >= '2026-11-14' AND received_at < '2026-11-15'`, [B.m.id]);
+  await P.txAdmin.backfillFees({ from: '2026-11-10', to: '2026-11-14', dryRun: false });
+  assert.match(await P.feeTelegram.message('2026-11-15'), /^• Shop B \$0\.04$/m, 'back as it was');
 });
 
 test('only the superadmin sees and changes the Telegram report', async (t) => {
@@ -161,7 +168,7 @@ test('the console sends the report now and unlinks the chat', async (t) => {
   const before = sent().length;
   assert.equal((await root.send('POST', '/fees/telegram/test')).statusCode, 200);
   assert.equal(sent().length, before + 1);
-  assert.match(sent().at(-1).params.text, /^📊 รายงานค่าธรรมเนียม /);
+  assert.match(sent().at(-1).params.text, /^📊 ค่าธรรมเนียม\n/);
   P.tgApi.fail = 'Forbidden: bot was blocked by the user';
   const failed = await root.send('POST', '/fees/telegram/test');
   P.tgApi.fail = null;
