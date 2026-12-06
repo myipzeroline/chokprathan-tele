@@ -500,6 +500,10 @@ textarea.inp[name="reason"]{font-family:inherit;font-size:14px}
 .section.flush .rpt th:last-child,.section.flush .rpt td:last-child{padding-right:18px}
 .rpt tr.future td{color:var(--ink-2)}
 .rpt td.pos{color:var(--ok)}
+/* platform fees (superadmin): lighter than the money they are charged on */
+.rpt td.m.fee{font-weight:500;color:var(--ink-2)}
+.rpt tfoot td.m.fee{font-weight:700;color:var(--ink)}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 .rpt td.c-trx .mono,.rpt td.c-order .mono{font-size:13px}
 .rpt td.c-order,.rpt td.c-status{white-space:normal}
 .rpt .line{display:flex;align-items:center;gap:4px}

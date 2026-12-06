@@ -159,10 +159,11 @@ export class RequestLog {
 
   /**
    * status: ok (<400) | rejected (4xx) | error (5xx or no answer). excludeActorIds hides those users' rows
-   * (the platform's people: superadmin and staff, in shop views). Background refreshes are hidden unless includeBackground.
+   * (the platform's people: superadmin and staff, in shop views); hiddenPaths: requests under these paths are left
+   * out (the viewer may not see them). Background refreshes are hidden unless includeBackground.
    */
   async list({
-    merchantId, kinds = null, actorType, actorId, excludeActorIds = [], status = null, from, to, q,
+    merchantId, kinds = null, actorType, actorId, excludeActorIds = [], hiddenPaths = [], status = null, from, to, q,
     includeBackground = false, beforeId, limit = 100,
   } = {}) {
     const where = [];
@@ -170,6 +171,10 @@ export class RequestLog {
     if (merchantId != null) {
       where.push('merchant_id = ?');
       params.push(merchantId);
+    }
+    for (const prefix of hiddenPaths ?? []) {
+      where.push('path NOT LIKE ?');
+      params.push(`${escapeLike(prefix)}%`);
     }
     if (kinds?.length) {
       where.push(`kind IN (${kinds.map(() => '?').join(', ')})`);

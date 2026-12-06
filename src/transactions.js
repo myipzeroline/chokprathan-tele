@@ -1,4 +1,5 @@
 import { toDbTime, dbTimeToIso } from './time.js';
+import { feeOf } from './fees.js';
 
 export class TxAdminError extends Error {
   constructor(statusCode, code, message) {
@@ -52,9 +53,14 @@ export class TransactionAdmin {
     if (x.intent_id != null) throw new TxAdminError(409, 'linked', 'รายการนี้ผูกกับ order แล้ว ยกเลิกการผูกก่อน');
     const [a] = await this.pool.query(`SELECT id FROM ${this.t.accounts} WHERE id = ? AND merchant_id = ?`, [accountId, merchantId]);
     if (!a) throw new TxAdminError(404, 'account_not_found', 'ไม่พบบัญชีนี้ในร้านที่เลือก');
+    // a payment that changes shop takes the new shop's fee as it is now; a move inside its shop keeps its fee
+    // (the fee is set first, while merchant_id still holds the shop it comes from)
     const res = await this.pool.query(
-      `UPDATE ${this.t.tx} SET merchant_id = ?, account_id = ? WHERE id = ? AND intent_id IS NULL${onlyUnrouted ? ' AND merchant_id IS NULL' : ''}`,
-      [merchantId, accountId, x.id]);
+      `UPDATE ${this.t.tx} x
+          SET x.fee = IF(x.merchant_id <=> ?, x.fee, (SELECT ${feeOf('x', 'm')} FROM ${this.t.merchants} m WHERE m.id = ?)),
+              x.merchant_id = ?, x.account_id = ?
+        WHERE x.id = ? AND x.intent_id IS NULL${onlyUnrouted ? ' AND x.merchant_id IS NULL' : ''}`,
+      [merchantId, merchantId, merchantId, accountId, x.id]);
     if (!res.affectedRows && onlyUnrouted) throw new TxAdminError(409, 'changed', 'รายการนี้เพิ่งถูกเปลี่ยน โหลดใหม่แล้วลองอีกครั้ง');
     if (!res.affectedRows) throw new TxAdminError(409, 'linked', 'รายการนี้ผูกกับ order แล้ว ยกเลิกการผูกก่อน');
     this.log.info({ trxId, from: x.merchant_id, to: merchantId, accountId }, 'payment moved');

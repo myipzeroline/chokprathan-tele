@@ -36,6 +36,8 @@ const REQUEST_COLUMNS = [
 ];
 const EXPORT_MAX = 50_000;
 const SHOP_API_KINDS = ['api', 'webhook_out'];
+/** Platform fees are the superadmin's alone: their change-log rows and requests are left out for everyone else. */
+const feesHidden = (req) => (req.user?.is_superadmin ? {} : { hiddenActions: ['fee.'], hiddenPaths: ['/admin/api/fees'] });
 
 /**
  * Log viewer endpoints. The superadmin and platform staff with the logs right: every shop, both logs, CSV,
@@ -46,13 +48,14 @@ export function registerLogRoutes(h, { audit, requestLog, users }) {
   const { route, authed, needPlatform, session, merchantScope, needAny, csv, actor, idParam } = h;
   const canReadLogs = needPlatform('platform.logs.view');
 
-  const changeFilters = (q) => ({
-    merchantId: q.merchant_id, actorType: q.actor_type, actorId: q.actor_id, action: q.action, from: q.from, to: q.to,
-    q: q.q, beforeId: q.before_id, limit: q.limit,
+  const changeFilters = (req) => ({
+    merchantId: req.query.merchant_id, actorType: req.query.actor_type, actorId: req.query.actor_id, action: req.query.action, from: req.query.from,
+    to: req.query.to, q: req.query.q, beforeId: req.query.before_id, limit: req.query.limit, hiddenActions: feesHidden(req).hiddenActions,
   });
-  const requestFilters = (q) => ({
-    merchantId: q.merchant_id, kinds: q.kind ? [q.kind] : null, actorType: q.actor_type, actorId: q.actor_id, status: q.status,
-    from: q.from, to: q.to, q: q.q, includeBackground: Boolean(q.background), beforeId: q.before_id, limit: q.limit,
+  const requestFilters = (req) => ({
+    merchantId: req.query.merchant_id, kinds: req.query.kind ? [req.query.kind] : null, actorType: req.query.actor_type, actorId: req.query.actor_id,
+    status: req.query.status, from: req.query.from, to: req.query.to, q: req.query.q, includeBackground: Boolean(req.query.background),
+    beforeId: req.query.before_id, limit: req.query.limit, hiddenPaths: feesHidden(req).hiddenPaths,
   });
   /** The platform side looking at a shop sees everything; shop staff do not see the platform's own people. */
   const hiddenActors = async (req) => (isPlatformSide(req.user) ? [] : users.platformUserIds());
@@ -87,18 +90,18 @@ export function registerLogRoutes(h, { audit, requestLog, users }) {
   // ---------- platform (superadmin and staff with platform.logs.view) ----------
 
   route('GET', '/logs/changes', { ...authed(canReadLogs), schema: { querystring: query(changeProps, true) } },
-    async (req) => ({ ok: true, data: await audit.list(changeFilters(req.query)) }));
+    async (req) => ({ ok: true, data: await audit.list(changeFilters(req)) }));
 
   route('GET', '/logs/changes.csv', { ...authed(canReadLogs), schema: { querystring: query(changeProps, true) } },
-    (req, reply) => sendChanges(req, reply, changeFilters(req.query), null));
+    (req, reply) => sendChanges(req, reply, changeFilters(req), null));
 
   route('GET', '/logs/requests', { ...authed(canReadLogs), schema: { querystring: query(requestProps, true) } }, async (req) => {
     await requestLog.flush();
-    return { ok: true, data: await requestLog.list(requestFilters(req.query)) };
+    return { ok: true, data: await requestLog.list(requestFilters(req)) };
   });
 
   route('GET', '/logs/requests.csv', { ...authed(canReadLogs), schema: { querystring: query(requestProps, true) } },
-    (req, reply) => sendRequests(req, reply, requestFilters(req.query), null));
+    (req, reply) => sendRequests(req, reply, requestFilters(req), null));
 
   route('POST', '/logs/verify', authed(canReadLogs), async (req) => {
     const result = await audit.verify();
@@ -113,9 +116,9 @@ export function registerLogRoutes(h, { audit, requestLog, users }) {
 
   const shopChanges = { preHandler: [session, merchantScope, needAny('audit.view')], schema: { params: idParam('mid'), querystring: query(changeProps, false) } };
   const shopRequests = { preHandler: [session, merchantScope, needAny('audit.view', 'api_logs.view')], schema: { params: idParam('mid'), querystring: query(requestProps, false) } };
-  const shopChangeFilters = async (req) => ({ ...changeFilters(req.query), merchantId: req.mid, platformActorIds: await hiddenActors(req) });
+  const shopChangeFilters = async (req) => ({ ...changeFilters(req), merchantId: req.mid, platformActorIds: await hiddenActors(req) });
   const shopRequestFilters = async (req) => {
-    const f = { ...requestFilters(req.query), merchantId: req.mid, excludeActorIds: await hiddenActors(req) };
+    const f = { ...requestFilters(req), merchantId: req.mid, excludeActorIds: await hiddenActors(req) };
     if (!can(req.user, 'audit.view')) {
       // developers: their API calls and webhooks only, not what other staff did in the console
       f.kinds = req.query.kind ? (SHOP_API_KINDS.includes(req.query.kind) ? [req.query.kind] : ['none']) : SHOP_API_KINDS;

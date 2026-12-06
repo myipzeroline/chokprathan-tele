@@ -3,6 +3,8 @@ import { validateTemplate, decodeKhqr } from './khqr.js';
 import { randomToken, sha256hex } from './security.js';
 import { userActor, diffChanges } from './audit.js';
 import { dbTimeToIso, toDbTime } from './time.js';
+import { feeOf, FEE_MAX } from './fees.js';
+import { toCents, fromCents } from './money.js';
 
 export class MerchantError extends Error {
   constructor(statusCode, code, message, data) {
@@ -29,6 +31,18 @@ const destinationOf = (khqr) => decodeKhqr(khqr).fields.filter((f) => f.tag === 
 const cityOf = (khqr) => decodeKhqr(khqr).merchantCity ?? null;
 
 export const normalizePairingCode = (code) => String(code ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+/** A fee per payment as an exact string ('0.10', '400.00'): USD in cents, KHR in whole riel, 0 up to FEE_MAX. */
+export function feeAmount(value, currency) {
+  const text = typeof value === 'number' && Number.isFinite(value) ? String(value) : typeof value === 'string' ? value.trim() : '';
+  const ok = currency === 'KHR' ? /^\d{1,6}(\.0{1,2})?$/.test(text) : /^\d{1,3}(\.\d{1,2})?$/.test(text);
+  if (!ok || toCents(text) > FEE_MAX[currency] * 100) {
+    throw currency === 'KHR'
+      ? bad('ค่าธรรมเนียม KHR ต้องเป็นจำนวนเต็ม 0 ถึง 400,000 เรียล')
+      : bad('ค่าธรรมเนียม USD ต้องเป็น 0 ถึง 100.00 (ทศนิยมไม่เกิน 2 ตำแหน่ง)');
+  }
+  return fromCents(toCents(text));
+}
 
 function pairingCode() {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -149,6 +163,30 @@ export class MerchantService {
     const changes = diffChanges(before, after, ['name', 'status']);
     if (changes) await this.audit?.record({ actor: userActor(actor), merchantId: id, action: 'merchant.update', target: after.code, ip, changes });
     return after;
+  }
+
+  // ---------- platform fees (superadmin only) ----------
+
+  /** Every shop's fee per received payment ({ merchant_id, fee_usd, fee_khr }; null = not set). */
+  async fees() {
+    const rows = await this.pool.query(`SELECT id, fee_usd, fee_khr FROM ${this.t.merchants} ORDER BY id`);
+    return rows.map((m) => ({ merchant_id: m.id, fee_usd: m.fee_usd ?? null, fee_khr: m.fee_khr ?? null }));
+  }
+
+  /**
+   * Superadmin only: the shop's fee per received payment in each currency (0 = free). Payments keep the fee they
+   * got when they reached the shop, so the change applies to later payments only.
+   */
+  async setFees(id, { usd, khr }, actor, ip = null) {
+    if (!actor?.is_superadmin) throw new MerchantError(403, 'forbidden', 'เฉพาะ superadmin');
+    const m = await this.getRow(id);
+    if (!m) throw notFound();
+    const next = { fee_usd: feeAmount(usd, 'USD'), fee_khr: feeAmount(khr, 'KHR') };
+    await this.pool.query(`UPDATE ${this.t.merchants} SET fee_usd = ?, fee_khr = ? WHERE id = ?`, [next.fee_usd, next.fee_khr, id]);
+    const changes = diffChanges({ fee_usd: m.fee_usd ?? null, fee_khr: m.fee_khr ?? null }, next, ['fee_usd', 'fee_khr']);
+    // fee.* rows are shown to the superadmin only (console-logs.js)
+    if (changes) await this.audit?.record({ actor: userActor(actor), merchantId: id, action: 'fee.set', target: m.code, ip, changes });
+    return { merchant_id: id, ...next };
   }
 
   // ---------- webhook ----------
@@ -370,10 +408,14 @@ export class MerchantService {
       if (err.errno === 1062) throw new MerchantError(409, 'chat_in_use', 'กลุ่มนี้ผูกกับบัญชีอื่นอยู่แล้ว (1 กลุ่มใช้ได้กับ 1 บัญชี)');
       throw err;
     }
-    // Payments that arrived in this group before it was linked now belong to the account.
+    // Payments that arrived in this group before it was linked now belong to the account; those new to the shop
+    // take its fee as it is now (set first, while merchant_id still holds where they were)
     const claimed = await this.pool.query(
-      `UPDATE ${this.t.tx} SET merchant_id = ?, account_id = ? WHERE tg_chat_id = ? AND account_id IS NULL`,
-      [a.merchant_id, a.id, Number(chatId)],
+      `UPDATE ${this.t.tx} x
+          SET x.fee = IF(x.merchant_id <=> ?, x.fee, (SELECT ${feeOf('x', 'm')} FROM ${this.t.merchants} m WHERE m.id = ?)),
+              x.merchant_id = ?, x.account_id = ?
+        WHERE x.tg_chat_id = ? AND x.account_id IS NULL`,
+      [a.merchant_id, a.merchant_id, a.merchant_id, a.id, Number(chatId)],
     );
     this.invalidate();
     await this.audit?.record({

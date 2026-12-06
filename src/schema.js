@@ -14,6 +14,8 @@ export function schemaStatements(t) {
       webhook_url   VARCHAR(500) NULL,
       webhook_secret_enc VARCHAR(400) NULL COMMENT 'AES-GCM encrypted',
       created_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+      fee_usd       DECIMAL(18,2) NULL COMMENT 'platform fee per received USD payment (superadmin only); NULL = not set',
+      fee_khr       DECIMAL(18,2) NULL COMMENT 'platform fee per received KHR payment (superadmin only); NULL = not set',
       PRIMARY KEY (id),
       UNIQUE KEY uq_code (code)
     ) ${TABLE_OPTIONS}`,
@@ -191,6 +193,7 @@ export function schemaStatements(t) {
       claimed_ref    VARCHAR(191)  NULL,
       intent_id      BIGINT UNSIGNED NULL,
       created_at     DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+      fee            DECIMAL(18,2) NULL COMMENT 'platform fee, locked when the payment reached its shop (superadmin only); NULL = none',
       PRIMARY KEY (id),
       UNIQUE KEY uq_trx_id (trx_id),
       UNIQUE KEY uq_intent (intent_id),
@@ -303,6 +306,13 @@ export function upgradeStatements(t) {
     `ALTER TABLE ${t.intents} ADD COLUMN IF NOT EXISTS webhook_seq INT UNSIGNED NOT NULL DEFAULT 0 AFTER webhook_event`,
     // all-shops request counts by creation time (idx_merchant_created starts with the shop)
     `ALTER TABLE ${t.intents} ADD KEY IF NOT EXISTS idx_created (created_at)`,
+    // platform fees (superadmin only): each shop's fee per payment, and the fee locked on each payment. Payments
+    // stored before fees existed keep NULL (no fee).
+    `ALTER TABLE ${t.merchants}
+       ADD COLUMN IF NOT EXISTS fee_usd DECIMAL(18,2) NULL COMMENT 'platform fee per received USD payment (superadmin only); NULL = not set' AFTER created_at,
+       ADD COLUMN IF NOT EXISTS fee_khr DECIMAL(18,2) NULL COMMENT 'platform fee per received KHR payment (superadmin only); NULL = not set' AFTER fee_usd`,
+    `ALTER TABLE ${t.tx}
+       ADD COLUMN IF NOT EXISTS fee DECIMAL(18,2) NULL COMMENT 'platform fee, locked when the payment reached its shop (superadmin only); NULL = none' AFTER created_at`,
   ];
 }
 

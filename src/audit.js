@@ -114,15 +114,22 @@ export class AuditLog {
     return null;
   }
 
-  /** merchantId undefined/null = every shop; action ending in "." = a group; platformActorIds = anonymise those users. */
+  /**
+   * merchantId undefined/null = every shop; action ending in "." = a group; platformActorIds = anonymise those users;
+   * hiddenActions: groups ("fee.") left out entirely (the viewer may not see them).
+   */
   async list({
-    merchantId, actorType, actorId, action, from, to, q, beforeId, limit = 100, platformActorIds = [],
+    merchantId, actorType, actorId, action, from, to, q, beforeId, limit = 100, platformActorIds = [], hiddenActions = [],
   } = {}) {
     const where = [];
     const params = [];
     if (merchantId != null) {
       where.push('merchant_id = ?');
       params.push(merchantId);
+    }
+    for (const group of hiddenActions ?? []) {
+      where.push('action NOT LIKE ?');
+      params.push(`${escapeLike(group)}%`);
     }
     if (actorType) {
       where.push('actor_type = ?');

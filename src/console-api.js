@@ -88,6 +88,8 @@ export function registerConsoleApi(app, deps) {
   const superadmin = async (req) => {
     if (!req.user.is_superadmin) throw new ConsoleError(403, 'forbidden', 'เฉพาะ superadmin');
   };
+  /** Platform fees are the superadmin's alone: no permission grants them, so no other role ever gets fee data. */
+  const seesFees = (req) => Boolean(req.user?.is_superadmin);
   /** Platform menus: the user needs one of these platform rights (the superadmin has all of them). */
   const needPlatform = (...keys) => async (req) => {
     if (!keys.some((k) => can(req.user, k))) throw new ConsoleError(403, 'forbidden', 'ไม่มีสิทธิ์ทำรายการนี้');
@@ -294,7 +296,9 @@ export function registerConsoleApi(app, deps) {
   }, async (req) => ({
     ok: true,
     // per-shop totals are the all-shops report
-    ...(await reports.dashboard({ merchantId: null, from: req.query.from, to: req.query.to, topShops: can(req.user, 'platform.reports.view') })),
+    ...(await reports.dashboard({
+      merchantId: null, from: req.query.from, to: req.query.to, topShops: can(req.user, 'platform.reports.view'), withFees: seesFees(req),
+    })),
   }));
 
   // per-shop daily rows: the all-shops report
@@ -305,6 +309,11 @@ export function registerConsoleApi(app, deps) {
 
   route('GET', '/merchants', authed(platformSide), async (req) => {
     const list = await merchants.list();
+    if (seesFees(req)) {
+      // the superadmin: each shop's fee per payment (null = not set)
+      const fees = new Map((await merchants.fees()).map((f) => [f.merchant_id, f]));
+      return { ok: true, data: list.map((m) => ({ ...m, fee_usd: fees.get(m.id)?.fee_usd ?? null, fee_khr: fees.get(m.id)?.fee_khr ?? null })) };
+    }
     if (can(req.user, 'platform.merchants.view')) return { ok: true, data: list };
     // everyone else on the platform side needs names for filters and shop pages, nothing more
     return { ok: true, data: list.map(({ id, code, name, status }) => ({ id, code, name, status })) };
@@ -463,7 +472,7 @@ export function registerConsoleApi(app, deps) {
       to = to && to < last.to ? to : last.to;
       if (from > to) ({ from, to } = last);
     }
-    return { ok: true, ...(await reports.dashboard({ merchantId: req.mid, from, to, daily: reportsOk })) };
+    return { ok: true, ...(await reports.dashboard({ merchantId: req.mid, from, to, daily: reportsOk, withFees: seesFees(req) })) };
   });
 
   // ---------- report pages: daily, monthly, statement, amounts (shop: /m/:mid/reports/*, platform: /global/reports/*) ----------
@@ -479,39 +488,50 @@ export function registerConsoleApi(app, deps) {
   const rangeArgs = (req) => ({ from: req.query.from, to: req.query.to, currency: req.query.currency });
   const monthArgs = (req) => ({ month: req.query.month, currency: req.query.currency });
   const amountArgs = (req) => ({ ...rangeArgs(req), kind: req.query.kind });
+  // daily and monthly: the superadmin also gets the platform fees of received, matched and not matched money
+  const dailyArgs = (req) => ({ ...rangeArgs(req), withFees: seesFees(req) });
+  const monthlyArgs = (req) => ({ ...monthArgs(req), withFees: seesFees(req) });
   const flat = (r) => ({
     received_count: r.received.count, received_total: r.received.total, matched_count: r.matched.count, matched_total: r.matched.total,
     unmatched_count: r.unmatched.count, unmatched_total: r.unmatched.total, requests_created: r.requests.created, requests_paid: r.requests.paid,
+    ...(r.received.fee === undefined ? {} : { received_fee: r.received.fee, matched_fee: r.matched.fee, unmatched_fee: r.unmatched.fee }),
   });
-  const MONEY_COLUMNS = [
-    ['received_count', 'received'], ['received_total', 'received amount'], ['matched_count', 'matched'], ['matched_total', 'matched amount'],
-    ['unmatched_count', 'not matched'], ['unmatched_total', 'not matched amount'], ['requests_created', 'requests created'], ['requests_paid', 'requests paid'],
-  ];
+  /** The money columns of the daily and monthly CSV; fees (the superadmin's report only) after each part. */
+  const moneyColumns = (d) => {
+    const fee = (key, label) => (d.totals.received.fee === undefined ? [] : [[key, label]]);
+    return [
+      ['received_count', 'received'], ['received_total', 'received amount'], ...fee('received_fee', 'fees'),
+      ['matched_count', 'matched'], ['matched_total', 'matched amount'], ...fee('matched_fee', 'matched fees'),
+      ['unmatched_count', 'not matched'], ['unmatched_total', 'not matched amount'], ...fee('unmatched_fee', 'not matched fees'),
+      ['requests_created', 'requests created'], ['requests_paid', 'requests paid'],
+    ];
+  };
   const dailyCsv = (d) => Reports.csv(d.rows.map((r) => ({ name: r.name, currency: d.currency, ...flat(r), prev: r.prev_received_total })),
-    [['name', 'name'], ['currency', 'currency'], ...MONEY_COLUMNS, ['prev', `received ${d.previous.from}..${d.previous.to}`]]);
-  const monthlyCsv = (d) => Reports.csv(d.days.map((x) => ({ day: x.day, currency: d.currency, ...flat(x) })), [['day', 'day'], ['currency', 'currency'], ...MONEY_COLUMNS]);
+    [['name', 'name'], ['currency', 'currency'], ...moneyColumns(d), ['prev', `received ${d.previous.from}..${d.previous.to}`]]);
+  const monthlyCsv = (d) => Reports.csv(d.days.map((x) => ({ day: x.day, currency: d.currency, ...flat(x) })), [['day', 'day'], ['currency', 'currency'], ...moneyColumns(d)]);
   const exported = (req, report, range, global = false) => audit.record({
     actor: userActor(actor(req)), ...(global ? {} : { merchantId: req.mid }), action: global ? 'report.export_global' : 'report.export', ip: req.ip, details: { report, ...range },
   });
 
   // shop
   route('GET', '/m/:mid/reports/daily', scoped('reports.view', { schema: { params: idParam('mid'), querystring: qs(rangeQ) } }),
-    async (req) => ({ ok: true, ...(await reports.reportDaily({ merchantId: req.mid, ...rangeArgs(req) })) }));
+    async (req) => ({ ok: true, ...(await reports.reportDaily({ merchantId: req.mid, ...dailyArgs(req) })) }));
   route('GET', '/m/:mid/reports/daily.csv', scoped('reports.export', { schema: { params: idParam('mid'), querystring: qs(rangeQ) } }), async (req, reply) => {
-    const d = await reports.reportDaily({ merchantId: req.mid, ...rangeArgs(req) });
+    const d = await reports.reportDaily({ merchantId: req.mid, ...dailyArgs(req) });
     await exported(req, 'daily', d.range);
     return csv(reply, `daily-${req.mid}-${d.range.from}-${d.range.to}.csv`, dailyCsv(d));
   });
   route('GET', '/m/:mid/reports/monthly', scoped('reports.view', { schema: { params: idParam('mid'), querystring: qs(monthQ) } }),
-    async (req) => ({ ok: true, ...(await reports.reportMonthly({ merchantId: req.mid, ...monthArgs(req) })) }));
+    async (req) => ({ ok: true, ...(await reports.reportMonthly({ merchantId: req.mid, ...monthlyArgs(req) })) }));
   route('GET', '/m/:mid/reports/monthly.csv', scoped('reports.export', { schema: { params: idParam('mid'), querystring: qs(monthQ) } }), async (req, reply) => {
-    const d = await reports.reportMonthly({ merchantId: req.mid, ...monthArgs(req) });
+    const d = await reports.reportMonthly({ merchantId: req.mid, ...monthlyArgs(req) });
     await exported(req, 'monthly', d.range);
     return csv(reply, `monthly-${req.mid}-${d.month}.csv`, monthlyCsv(d));
   });
   const statementArgs = (req) => ({
     from: req.query.from, to: req.query.to, currency: req.query.currency, accountId: req.query.account_id, page: req.query.page, pageSize: req.query.page_size,
     withOrders: can(req.user, 'payments.view'), // the customer ref and request id are payment-request data (platform: the shops right)
+    withFees: seesFees(req), // each payment's platform fee: the superadmin only
   });
   // single payments: the report right and the received-payments right
   route('GET', '/m/:mid/reports/statement', {
@@ -534,16 +554,16 @@ export function registerConsoleApi(app, deps) {
   // platform (every shop; statement and amounts can narrow to one)
   const platformReports = (extra = {}) => ({ ...authed(needPlatform('platform.reports.view')), ...extra });
   route('GET', '/global/reports/daily', platformReports({ schema: { querystring: qs(rangeQ) } }),
-    async (req) => ({ ok: true, ...(await reports.reportDaily({ merchantId: null, ...rangeArgs(req) })) }));
+    async (req) => ({ ok: true, ...(await reports.reportDaily({ merchantId: null, ...dailyArgs(req) })) }));
   route('GET', '/global/reports/daily.csv', platformReports({ schema: { querystring: qs(rangeQ) } }), async (req, reply) => {
-    const d = await reports.reportDaily({ merchantId: null, ...rangeArgs(req) });
+    const d = await reports.reportDaily({ merchantId: null, ...dailyArgs(req) });
     await exported(req, 'daily', d.range, true);
     return csv(reply, `daily-all-${d.range.from}-${d.range.to}.csv`, dailyCsv(d));
   });
   route('GET', '/global/reports/monthly', platformReports({ schema: { querystring: qs(monthQ) } }),
-    async (req) => ({ ok: true, ...(await reports.reportMonthly({ merchantId: null, ...monthArgs(req) })) }));
+    async (req) => ({ ok: true, ...(await reports.reportMonthly({ merchantId: null, ...monthlyArgs(req) })) }));
   route('GET', '/global/reports/monthly.csv', platformReports({ schema: { querystring: qs(monthQ) } }), async (req, reply) => {
-    const d = await reports.reportMonthly({ merchantId: null, ...monthArgs(req) });
+    const d = await reports.reportMonthly({ merchantId: null, ...monthlyArgs(req) });
     await exported(req, 'monthly', d.range, true);
     return csv(reply, `monthly-all-${d.month}.csv`, monthlyCsv(d));
   });
@@ -559,6 +579,34 @@ export function registerConsoleApi(app, deps) {
   });
   route('GET', '/global/reports/amounts', platformReports({ schema: { querystring: qs({ ...amountsQ, ...shopFilter }) } }),
     async (req) => ({ ok: true, ...(await reports.reportAmounts({ shopId: req.query.merchant_id, ...amountArgs(req) })) }));
+
+  // ---------- platform fees: the superadmin only (its fee.* log rows and /fees requests are hidden from everyone else) ----------
+
+  const feeValue = { type: ['string', 'number'], maxLength: 20 };
+  route('PUT', '/fees/merchants/:id', {
+    ...authed(superadmin),
+    schema: { params: idParam('id'), body: { type: 'object', required: ['usd', 'khr'], additionalProperties: false, properties: { usd: feeValue, khr: feeValue } } },
+  }, async (req) => ({ ok: true, data: await merchants.setFees(req.params.id, req.body, actor(req), req.ip) }));
+  route('GET', '/fees/report', { ...authed(superadmin), schema: { querystring: qs(rangeQ) } },
+    async (req) => ({ ok: true, ...(await reports.reportFees(rangeArgs(req))) }));
+  const feesCsv = (d) => {
+    const line = (r) => ({
+      code: r.code, name: r.name, currency: d.currency, fee: r.code ? ((d.currency === 'KHR' ? r.fee_khr : r.fee_usd) ?? 'not set') : '',
+      received_count: r.received.count, received_total: r.received.total, received_fee: r.received.fee,
+      matched_count: r.matched.count, matched_fee: r.matched.fee, unmatched_count: r.unmatched.count, unmatched_fee: r.unmatched.fee, no_fee: r.no_fee_count,
+    });
+    return Reports.csv([...d.rows.map(line), line({ ...d.totals, code: '', name: 'all shops' })], [
+      ['code', 'merchant code'], ['name', 'merchant'], ['currency', 'currency'], ['fee', 'fee per payment now'],
+      ['received_count', 'received'], ['received_total', 'received amount'], ['received_fee', 'fees'],
+      ['matched_count', 'matched'], ['matched_fee', 'matched fees'], ['unmatched_count', 'not matched'], ['unmatched_fee', 'not matched fees'],
+      ['no_fee', 'payments without a fee'],
+    ]);
+  };
+  route('GET', '/fees/report.csv', { ...authed(superadmin), schema: { querystring: qs(rangeQ) } }, async (req, reply) => {
+    const d = await reports.reportFees(rangeArgs(req));
+    await audit.record({ actor: userActor(actor(req)), action: 'fee.export', ip: req.ip, details: { report: 'fees', ...d.range, currency: d.currency } });
+    return csv(reply, `fees-${d.currency}-${d.range.from}-${d.range.to}.csv`, feesCsv(d));
+  });
 
   route('GET', '/m/:mid/daily', scoped('reports.view', { schema: { params: idParam('mid'), querystring: { type: 'object', additionalProperties: false, properties: { from: day, to: day } } } }),
     async (req) => ({ ok: true, ...(await reports.daily({ merchantId: req.mid, from: req.query.from, to: req.query.to })) }));

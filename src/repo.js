@@ -1,4 +1,5 @@
 import { toDbTime } from './time.js';
+import { feeOf } from './fees.js';
 
 const TX_INSERT_COLUMNS = 'trx_id, apv, amount, currency, payer_name, payer_account, method, merchant, '
   + 'paid_at, received_at, source, tg_chat_id, tg_message_id, raw_text, merchant_id, account_id, review_flag';
@@ -44,6 +45,16 @@ export class Repo {
           `INSERT IGNORE INTO ${this.t.tx} (${TX_INSERT_COLUMNS}) VALUES ${placeholders(txRows, 17)} RETURNING id, trx_id`,
           params,
         );
+        // each new payment of a shop keeps that shop's fee as it is now (later fee changes leave it alone)
+        const ofShops = new Set(txRows.filter((r) => r.merchantId != null).map((r) => String(r.trxId)));
+        const ids = [...insertedTx].filter((r) => ofShops.has(String(r.trx_id))).map((r) => r.id);
+        if (ids.length) {
+          await conn.query(
+            `UPDATE ${this.t.tx} x JOIN ${this.t.merchants} m ON m.id = x.merchant_id SET x.fee = ${feeOf('x', 'm')}
+              WHERE x.id IN (${ids.map(() => '?').join(',')})`,
+            ids,
+          );
+        }
       }
       let insertedUnparsed = [];
       if (unparsedRows.length) {

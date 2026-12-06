@@ -91,7 +91,7 @@ const S = {
   range: { preset: '30d', from: null, to: null }, recentRange: { preset: '30d' }, dashCurrency: null,
   pageSize: PAGE_SIZES.includes(storedPageSize) ? storedPageSize : 50,
   // each report page keeps its own range; the currency choice is shared by them
-  reportRanges: { daily: { preset: 'today' }, statement: { preset: '7d' }, amounts: { preset: '30d' } }, reportCurrency: null, reportMonth: null,
+  reportRanges: { daily: { preset: 'today' }, statement: { preset: '7d' }, amounts: { preset: '30d' }, fees: { preset: 'month' } }, reportCurrency: null, reportMonth: null,
   sound: localStorage.getItem('console.sound') !== 'off',
 };
 const isSuper = () => Boolean(S.me?.user?.is_superadmin);
@@ -100,6 +100,8 @@ const isPlatformSide = () => Boolean(S.me?.user?.is_superadmin || S.me?.user?.ki
 const can = (perm) => Boolean(S.me?.user?.permissions?.includes(perm));
 /** A right, or rights joined by "+" that are all needed (a menu entry / page that needs two rights). */
 const allowed = (perm) => perm.split('+').every(can);
+/** A platform menu entry: its right, or the superadmin alone for SUPERADMIN entries. */
+const navAllowed = (perm) => (perm === SUPERADMIN ? isSuper() : can(perm));
 
 class ApiError extends Error {
   constructor(status, code, message, data) {
@@ -490,6 +492,8 @@ function renderForceMfa() {
 
 // ---------- shell + navigation ----------
 
+/** Not a permission: platform fees are the superadmin's alone (no role or right opens them). */
+const SUPERADMIN = 'superadmin';
 // [path, label, permission(s), icon, section]
 const MERCHANT_NAV = [
   ['', tk('ภาพรวม'), ['overview.view'], 'dashboard', 'main'],
@@ -510,6 +514,7 @@ const PLATFORM_NAV = [
   ['/reports/monthly', tk('รายเดือน'), 'platform.reports.view', 'month', 'reports'],
   ['/reports/statement', tk('รายการเดินบัญชี'), 'platform.reports.view', 'list', 'reports'],
   ['/reports/amounts', tk('จำนวนเงิน'), 'platform.reports.view', 'coins', 'reports'],
+  ['/reports/fees', tk('ค่าธรรมเนียม'), SUPERADMIN, 'fee', 'reports'],
   ['/merchants', tk('ร้านค้า'), 'platform.merchants.view', 'store', 'people'],
   ['/users', tk('ผู้ใช้ทั้งหมด'), 'platform.users.view', 'users', 'people'],
   ['/unrouted', tk('เงินเข้าที่ยังไม่ระบุร้าน'), 'platform.unrouted.view', 'inbox', 'money'],
@@ -542,6 +547,7 @@ const ICONS = {
   activity: [['path', { d: 'M22 12h-4l-3 9L9 3l-3 9H2' }]],
   search: [['circle', { cx: 11, cy: 11, r: 7 }], ['path', { d: 'm20 20-3.6-3.6' }]],
   back: [['path', { d: 'm12 19-7-7 7-7M19 12H5' }]],
+  fee: [['path', { d: 'M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L2 12V2h10l8.6 8.6a2 2 0 0 1 0 2.8z' }], ['path', { d: 'M7 7h.01' }]],
 };
 function icon(name) {
   return s('svg', { class: 'icon', viewBox: '0 0 24 24', width: 18, height: 18, fill: 'none', stroke: 'currentColor', 'stroke-width': 2,
@@ -561,7 +567,7 @@ function merchantHome(mid) {
 }
 function home() {
   if (!isPlatformSide()) return merchantHome(S.me.user.merchant_id);
-  const first = PLATFORM_NAV.find(([, , perm]) => can(perm));
+  const first = PLATFORM_NAV.find(([, , perm]) => navAllowed(perm));
   return first ? first[0] : '/account';
 }
 
@@ -594,7 +600,7 @@ function navLinks(ctx) {
     ];
   }
   const unrouted = S.platform?.unrouted_month ?? 0;
-  return navSections(PLATFORM_NAV.filter(([, , perm]) => can(perm)), '', ctx,
+  return navSections(PLATFORM_NAV.filter(([, , perm]) => navAllowed(perm)), '', ctx,
     (p) => (p === '/unrouted' && unrouted ? h('span', { class: 'count', text: int(unrouted) }) : null));
 }
 
@@ -865,6 +871,7 @@ const ROUTES = [
   ['/reports/monthly', platformPage('platform.reports.view', reportMonthlyPage)],
   ['/reports/statement', platformPage('platform.reports.view', reportStatementPage)],
   ['/reports/amounts', platformPage('platform.reports.view', reportAmountsPage)],
+  ['/reports/fees', (ctx) => (isSuper() ? reportFeesPage(ctx) : go(home()))],
   ['/merchants', platformPage('platform.merchants.view', merchantsPage)],
   ['/users', platformPage('platform.users.view', usersPage)],
   ['/unrouted', platformPage('platform.unrouted.view', unroutedPage)],
@@ -1376,8 +1383,13 @@ function kpiTiles(m) {
     tile('matched', t('จับคู่สำเร็จ'), m.matched, share(m.matched), 's-matched'),
     tile('unmatched', t('ยังไม่จับคู่'), m.unmatched, share(m.unmatched), 's-unmatched'),
     tile('review', t('ต้องตรวจ'), m.review, m.review.count ? t('{int} รายการ ชื่อร้านไม่ตรงกับบัญชี', { int: int(m.review.count) }) : t('ไม่มีรายการที่ต้องตรวจ'),
-      null, m.review.count ? 'err' : ''));
+      null, m.review.count ? 'err' : ''),
+    // the superadmin's answer only carries fees
+    m.received.fee === undefined ? null : tile('fee', t('ค่าธรรมเนียม'), { total: m.received.fee }, feeSplit(m, cur)));
 }
+
+/** "จับคู่สำเร็จ $x · ยังไม่จับคู่ $y": how the fees of received money split (superadmin). */
+const feeSplit = (x, cur) => t('จับคู่สำเร็จ {a} · ยังไม่จับคู่ {b}', { a: money(x.matched.fee, cur), b: money(x.unmatched.fee, cur) });
 
 /** Matched against not matched, by number of payments and by money. */
 function matchShare(m) {
@@ -1549,7 +1561,7 @@ function reportTable({ head, rows, foot = null, cols, emptyText, cls = '' }) {
 }
 /** Numeric cells: a "—" for zero in body rows (the total row shows the number). */
 const numCell = (v, { zero = '—', cls = 'n' } = {}) => h('td', { class: cls, text: Number(v) ? int(v) : zero });
-const moneyCell = (v, cur, { zero = '—' } = {}) => h('td', { class: 'm', text: Number(v) ? money(v, cur) : zero });
+const moneyCell = (v, cur, { zero = '—', cls = 'm' } = {}) => h('td', { class: cls, text: Number(v) ? money(v, cur) : zero });
 const toneCell = ({ text, tone }, cls) => h('td', { class: `n ${cls}${tone ? ` ${tone}` : ''}`, text });
 
 /** Loads a report into slot (dimmed on reload); the switch shows the currencies with data. */
@@ -1615,30 +1627,41 @@ function dailyTiles(d) {
     ['matched', t('จับคู่สำเร็จ'), money(tt.matched.total, cur), t('{int} รายการ · {pct} ของทั้งหมด', { int: int(tt.matched.count), pct: pct(tt.matched.count, tt.received.count) }), 's-matched'],
     ['unmatched', t('ยังไม่จับคู่'), money(tt.unmatched.total, cur), t('{int} รายการ', { int: int(tt.unmatched.count) }), 's-unmatched'],
     ['requests', t('คำขอที่ชำระแล้ว'), `${int(tt.requests.paid)}/${int(tt.requests.created)}`, t('อัตราสำเร็จ {pct}', { pct: pct(tt.requests.paid, tt.requests.created) })],
+    ...feeTiles(tt, cur),
   ]);
 }
+
+/** The superadmin's fee tile of a report (the answer of everyone else has no fees). */
+const feeTiles = (tt, cur) => (tt.received.fee === undefined ? [] : [['fee', t('ค่าธรรมเนียม'), money(tt.received.fee, cur), feeSplit(tt, cur)]]);
 
 /** The money and request columns shared by the daily and monthly tables (after the name / date); total: the total
  *  row, which shows its zeros ($0.00, 0) where body rows show "—". */
 const moneyCells = (x, cur, total = false) => {
   const nz = total ? { zero: '0' } : {};
   const mz = total ? { zero: money(0, cur) } : {};
+  // the superadmin's report: each part's platform fee after its count
+  const fee = (part) => (part.fee === undefined ? [] : [moneyCell(part.fee, cur, { ...mz, cls: 'm fee' })]);
   return [
-    moneyCell(x.received.total, cur, mz), numCell(x.received.count, nz),
+    moneyCell(x.received.total, cur, mz), numCell(x.received.count, nz), ...fee(x.received),
     ...(x.change ? [toneCell(x.change, 'chg')] : []),
-    moneyCell(x.matched.total, cur, mz), numCell(x.matched.count, nz),
-    moneyCell(x.unmatched.total, cur, mz), numCell(x.unmatched.count, nz),
+    moneyCell(x.matched.total, cur, mz), numCell(x.matched.count, nz), ...fee(x.matched),
+    moneyCell(x.unmatched.total, cur, mz), numCell(x.unmatched.count, nz), ...fee(x.unmatched),
     numCell(x.requests.created, nz), numCell(x.requests.paid, nz), toneCell(rate(x.requests.paid, x.requests.created), 'rate'),
   ];
 };
-/** The two header rows of those columns (withChange: the "vs previous" column of the daily report). */
-const moneyHead = (first, withChange) => [
-  h('tr', null, h('th', { class: 'rank', rowspan: 2, text: '#' }), h('th', { class: 'l', rowspan: 2, text: first }),
-    h('th', { class: 'grp', colspan: 2, text: t('เงินเข้า') }), withChange ? h('th', { rowspan: 2, text: t('เทียบช่วงก่อน') }) : null,
-    h('th', { class: 'grp', colspan: 2, text: t('จับคู่สำเร็จ') }), h('th', { class: 'grp', colspan: 2, text: t('ยังไม่จับคู่') }),
-    h('th', { class: 'grp', colspan: 3, text: t('คำขอชำระเงิน') })),
-  h('tr', null, [t('ยอด'), t('รายการ'), t('ยอด'), t('รายการ'), t('ยอด'), t('รายการ'), t('สร้าง'), t('ชำระแล้ว'), t('อัตรา')].map((x) => h('th', { text: x }))),
-];
+/** The two header rows of those columns (withChange: the "vs previous" column of the daily report; fees: a fee
+ *  column in each money group, for the superadmin). */
+const moneyHead = (first, withChange, fees = false) => {
+  const span = fees ? 3 : 2;
+  const part = fees ? [t('ยอด'), t('รายการ'), t('ค่าธรรมเนียม')] : [t('ยอด'), t('รายการ')];
+  return [
+    h('tr', null, h('th', { class: 'rank', rowspan: 2, text: '#' }), h('th', { class: 'l', rowspan: 2, text: first }),
+      h('th', { class: 'grp', colspan: span, text: t('เงินเข้า') }), withChange ? h('th', { rowspan: 2, text: t('เทียบช่วงก่อน') }) : null,
+      h('th', { class: 'grp', colspan: span, text: t('จับคู่สำเร็จ') }), h('th', { class: 'grp', colspan: span, text: t('ยังไม่จับคู่') }),
+      h('th', { class: 'grp', colspan: 3, text: t('คำขอชำระเงิน') })),
+    h('tr', null, [...part, ...part, ...part, t('สร้าง'), t('ชำระแล้ว'), t('อัตรา')].map((x) => h('th', { text: x }))),
+  ];
+};
 
 function dailyReportTable(ctx, d) {
   const cur = d.currency;
@@ -1650,9 +1673,10 @@ function dailyReportTable(ctx, d) {
       r.code ? h('small', { class: 'mono', text: r.code }) : null),
     moneyCells({ ...r, change: change(r.received.total, r.prev_received_total) }, cur)));
   const tt = d.totals;
+  const fees = tt.received.fee !== undefined;
   return reportTable({
-    cols: 12, emptyText: t('ยังไม่มีข้อมูลในช่วงนี้'),
-    head: moneyHead(ctx.mid ? t('บัญชี ABA') : t('ร้านค้า'), true),
+    cols: fees ? 15 : 12, emptyText: t('ยังไม่มีข้อมูลในช่วงนี้'),
+    head: moneyHead(ctx.mid ? t('บัญชี ABA') : t('ร้านค้า'), true, fees),
     rows,
     foot: h('tr', null, h('td', null), h('td', { class: 'name', text: t('รวมทั้งหมด') }),
       moneyCells({ ...tt, change: change(tt.received.total, tt.prev_received_total) }, cur, true)),
@@ -1704,6 +1728,7 @@ function monthlyTiles(d) {
     ['matched', t('จับคู่สำเร็จ'), money(tt.matched.total, cur), t('{int} รายการ · {pct} ของทั้งหมด', { int: int(tt.matched.count), pct: pct(tt.matched.count, tt.received.count) }), 's-matched'],
     ['unmatched', t('ยังไม่จับคู่'), money(tt.unmatched.total, cur), t('{int} รายการ', { int: int(tt.unmatched.count) }), 's-unmatched'],
     ['requests', t('คำขอที่ชำระแล้ว'), `${int(tt.requests.paid)}/${int(tt.requests.created)}`, t('อัตราสำเร็จ {pct}', { pct: pct(tt.requests.paid, tt.requests.created) })],
+    ...feeTiles(tt, cur),
   ]);
 }
 
@@ -1719,9 +1744,10 @@ function monthlyReportTable(ctx, d) {
       h('td', { class: 'name' }, future ? h('span', { text: label }) : h('a', { href: reportHref(ctx, 'daily', `?from=${x.day}&to=${x.day}`), text: label })),
       moneyCells(x, cur));
   });
+  const fees = d.totals.received.fee !== undefined;
   return reportTable({
-    cols: 11, emptyText: t('ยังไม่มีข้อมูลในช่วงนี้'),
-    head: moneyHead(t('วันที่'), false),
+    cols: fees ? 14 : 11, emptyText: t('ยังไม่มีข้อมูลในช่วงนี้'),
+    head: moneyHead(t('วันที่'), false, fees),
     rows,
     foot: h('tr', null, h('td', null), h('td', { class: 'name', text: t('รวมทั้งหมด') }), moneyCells(d.totals, cur, true)),
   });
@@ -1763,7 +1789,9 @@ async function reportStatementPage(ctx) {
         S.reportCurrency = c;
         reload();
       }) ?? '');
-      sumLine.textContent = t('รวมในช่วงนี้ {money} · {int} รายการ', { money: money(d.sum, d.currency), int: int(d.total) });
+      sumLine.textContent = d.fee_sum === undefined
+        ? t('รวมในช่วงนี้ {money} · {int} รายการ', { money: money(d.sum, d.currency), int: int(d.total) })
+        : t('รวมในช่วงนี้ {money} · {int} รายการ · ค่าธรรมเนียม {fee}', { money: money(d.sum, d.currency), int: int(d.total), fee: money(d.fee_sum, d.currency) });
     },
     renderRows: (rows) => statementTable(ctx, rows, (query.state.page - 1) * S.pageSize),
     emptyView: () => empty(t('ไม่มีรายการในช่วงนี้'), t('ลองเปลี่ยนช่วงวันที่หรือตัวกรอง')),
@@ -1791,8 +1819,11 @@ async function reportStatementPage(ctx) {
 
 function statementTable(ctx, rows, offset) {
   const withShop = !ctx.mid;
-  const label = { shop: t('ร้านค้า'), order: t('เลข order'), status: t('สถานะ'), amt: t('ยอดเงิน'), before: t('ยอดสะสมก่อน'), after: t('ยอดสะสมหลัง'), time: t('เวลา') };
-  const head = [label.order, label.status, label.amt, label.before, label.after, label.time];
+  const fees = rows.some((x) => 'fee' in x); // the superadmin's answer only
+  const label = {
+    shop: t('ร้านค้า'), order: t('เลข order'), status: t('สถานะ'), amt: t('ยอดเงิน'), fee: t('ค่าธรรมเนียม'), before: t('ยอดสะสมก่อน'), after: t('ยอดสะสมหลัง'), time: t('เวลา'),
+  };
+  const head = [label.order, label.status, label.amt, ...(fees ? [label.fee] : []), label.before, label.after, label.time];
   const body = rows.map((x, i) => {
     // short states keep the column narrow ("not matched" rather than "not linked to an order")
     const [stateText, stateCls, stateTitle] = x.intent_id || x.review_flag || x.reviewed_at ? txState(x, { short: true }) : [t('ยังไม่จับคู่'), ''];
@@ -1809,13 +1840,14 @@ function statementTable(ctx, rows, offset) {
       h('td', { class: 'c-status', 'data-label': label.status }, badge([stateText, stateCls], stateTitle || null),
         h('span', { class: 'sub', text: x.intent_id ? t('จ่ายคำขอ') : t('เงินเข้าตรง') })),
       h('td', { class: 'm c-amt pos', 'data-label': label.amt, text: `+${money(x.amount, x.currency)}` }),
+      fees ? h('td', { class: 'n c-fee', 'data-label': label.fee, text: x.fee == null ? '—' : money(x.fee, x.currency) }) : null,
       h('td', { class: 'n c-before', 'data-label': label.before, text: money(x.balance_before, x.currency) }),
       h('td', { class: 'm c-after', 'data-label': label.after, text: money(x.balance_after, x.currency) }),
       h('td', { class: 'n c-time', 'data-label': label.time, text: stamp(x.received_at) }));
   });
-  const colCls = ['c-order', 'c-status', 'c-amt', 'c-before', 'c-after', 'c-time'];
+  const colCls = ['c-order', 'c-status', 'c-amt', ...(fees ? ['c-fee'] : []), 'c-before', 'c-after', 'c-time'];
   return reportTable({
-    cls: 'stm', cols: withShop ? 10 : 9, emptyText: t('ไม่มีรายการในช่วงนี้'),
+    cls: 'stm', cols: (withShop ? 10 : 9) + (fees ? 1 : 0), emptyText: t('ไม่มีรายการในช่วงนี้'),
     head: h('tr', null, h('th', { class: 'rank', text: '#' }), withShop ? h('th', { class: 'l c-shop', text: label.shop }) : null, h('th', { class: 'l c-trx', text: 'Trx ID' }),
       head.map((x, i) => h('th', { class: `${i < 2 ? 'l ' : ''}${colCls[i]}`, text: x }))),
     rows: body,
@@ -1940,6 +1972,114 @@ function amountsView(d) {
   ];
 }
 
+// ---------- platform fees (the superadmin only) ----------
+
+/** A shop's fee per payment in one currency (null = not set). */
+const feePer = (m, cur) => (cur === 'KHR' ? m.fee_khr : m.fee_usd);
+/** Both of a shop's fees, "$0.10 · ៛400"; "not set" before the superadmin sets them, "free" at 0 / 0. */
+function feeSetting(m) {
+  if (m.fee_usd == null && m.fee_khr == null) return badge([t('ยังไม่ตั้ง'), 'b-wait']);
+  if (!Number(m.fee_usd) && !Number(m.fee_khr)) return h('span', { class: 'muted', text: t('ไม่คิดค่าธรรมเนียม') });
+  const one = (v, cur) => (v == null ? '—' : money(v, cur));
+  return h('span', { class: 'nowrap', text: `${one(m.fee_usd, 'USD')} · ${one(m.fee_khr, 'KHR')}` });
+}
+
+/** The superadmin sets a shop's fee per received payment in each currency (0 = free); later payments only. */
+function feeDialog(m, onDone) {
+  const usd = input({ name: 'usd', type: 'number', inputmode: 'decimal', min: 0, max: 100, step: '0.01', required: true, value: m.fee_usd ?? '' });
+  const khr = input({
+    name: 'khr', type: 'number', inputmode: 'numeric', min: 0, max: 400000, step: 1, required: true, value: m.fee_khr == null ? '' : String(Math.round(Number(m.fee_khr))),
+  });
+  const form = h('form', { class: 'form', novalidate: true },
+    h('p', { class: 'note', text: t('คิดกับทุกรายการเงินเข้าของร้านนี้ ทั้งที่จับคู่สำเร็จและยังไม่จับคู่ ใช้กับเงินที่เข้าหลังจากบันทึก รายการเดิมไม่เปลี่ยน ใส่ 0 ถ้าไม่คิดค่าธรรมเนียม') }),
+    field(t('ต่อรายการ USD ($)'), usd, t('0 ถึง 100.00')),
+    field(t('ต่อรายการ KHR (៛)'), khr, t('จำนวนเต็ม 0 ถึง 400,000')),
+    formMsg(),
+    h('div', { class: 'modal-foot' }, h('button', { class: 'btn primary', type: 'submit' }, t('บันทึก'))));
+  const dlg = modal({ title: t('ค่าธรรมเนียมของ {name}', { name: m.name }), content: form });
+  onSubmit(form, async (fd) => {
+    await api(`/fees/merchants/${m.id}`, { method: 'PUT', body: { usd: String(fd.get('usd') ?? '').trim(), khr: String(fd.get('khr') ?? '').trim() } });
+    dlg.close();
+    toast(t('บันทึกค่าธรรมเนียมแล้ว'));
+    onDone?.();
+  });
+  usd.focus();
+}
+
+/** Fees: per shop its fee per payment and the fees locked on the range's received payments, with the total. */
+function reportFeesPage(ctx) {
+  const state = S.reportRanges.fees;
+  const given = rangeFromAddress(ctx);
+  if (given) Object.assign(state, { preset: 'custom', ...given });
+  const slot = h('div', { class: 'stack' });
+  const curSlot = h('div', { class: 'dash-switch' });
+  const csv = h('a', { class: 'btn', href: '#', download: '' }, t('ส่งออก CSV'));
+  const load = reportLoader(ctx, {
+    slot, curSlot, csv, url: '/fees/report',
+    query: () => {
+      const r = currentRange(state);
+      return new URLSearchParams({ from: r.from, to: r.to });
+    },
+    draw: (d) => [feeReportTiles(d), section({ flush: true }, feeReportTable(d, () => {
+      loadMerchants(true).catch(() => {});
+      load();
+    }))],
+  });
+  renderShell(ctx, pageFrame({ title: t('ค่าธรรมเนียม'), en: 'Fees', actions: csv },
+    h('p', { class: 'note', text: t('ค่าธรรมเนียมต่อรายการเงินเข้าของแต่ละร้าน แต่ละรายการใช้ค่าธรรมเนียมตอนที่เงินเข้า เปลี่ยนแล้วมีผลกับเงินที่เข้าหลังจากนั้น เห็นเฉพาะ superadmin') }),
+    h('div', { class: 'dash-tools' }, rangePicker(() => load(), state), curSlot),
+    slot));
+  load();
+}
+
+function feeReportTiles(d) {
+  const tt = d.totals;
+  const cur = d.currency;
+  const notSet = d.rows.filter((m) => feePer(m, cur) == null).length;
+  return reportTiles([
+    ['fee', t('ค่าธรรมเนียม'), money(tt.received.fee, cur), t('จาก {int} รายการเงินเข้า', { int: int(tt.received.count) })],
+    ['matched', t('จับคู่สำเร็จ'), money(tt.matched.fee, cur), t('{int} รายการ', { int: int(tt.matched.count) }), 's-matched'],
+    ['unmatched', t('ยังไม่จับคู่'), money(tt.unmatched.fee, cur), t('{int} รายการ', { int: int(tt.unmatched.count) }), 's-unmatched'],
+    ['no-fee', t('รายการที่ไม่มีค่าธรรมเนียม'), int(tt.no_fee_count),
+      notSet ? t('{int} ร้านยังไม่ตั้งค่าธรรมเนียม {cur}', { int: int(notSet), cur }) : t('ทุกร้านตั้งค่าธรรมเนียมแล้ว')],
+  ]);
+}
+
+function feeReportTable(d, reload) {
+  const cur = d.currency;
+  const q = `?from=${d.range.from}&to=${d.range.to}`;
+  const cells = (x, total = false) => {
+    const nz = total ? { zero: '0' } : {};
+    const mz = total ? { zero: money(0, cur) } : {};
+    const fz = { ...mz, cls: 'm fee' };
+    return [
+      moneyCell(x.received.total, cur, mz), numCell(x.received.count, nz), moneyCell(x.received.fee, cur, fz),
+      numCell(x.matched.count, nz), moneyCell(x.matched.fee, cur, fz),
+      numCell(x.unmatched.count, nz), moneyCell(x.unmatched.fee, cur, fz),
+      numCell(x.no_fee_count, nz),
+    ];
+  };
+  const rows = d.rows.map((m, i) => h('tr', { 'data-shop': m.id },
+    h('td', { class: 'rank', text: String(i + 1) }),
+    h('td', { class: 'name' }, h('a', { href: `#/m/${m.id}/reports/daily${q}`, text: m.name }), h('small', { class: 'mono', text: m.code })),
+    h('td', { class: 'n c-per' }, feePer(m, cur) == null ? badge([t('ยังไม่ตั้ง'), 'b-wait']) : money(feePer(m, cur), cur)),
+    cells(m),
+    h('td', null, h('button', { class: 'btn sm', type: 'button', on: { click: () => feeDialog(m, reload) } }, t('ตั้งค่าธรรมเนียม')))));
+  return reportTable({
+    cols: 12, emptyText: t('ยังไม่มีร้านค้า'),
+    head: [
+      h('tr', null, h('th', { class: 'rank', rowspan: 2, text: '#' }), h('th', { class: 'l', rowspan: 2, text: t('ร้านค้า') }),
+        h('th', { rowspan: 2, text: t('ต่อรายการ (ตอนนี้)') }),
+        h('th', { class: 'grp', colspan: 3, text: t('เงินเข้า') }), h('th', { class: 'grp', colspan: 2, text: t('จับคู่สำเร็จ') }),
+        h('th', { class: 'grp', colspan: 2, text: t('ยังไม่จับคู่') }), h('th', { rowspan: 2, text: t('ไม่มีค่าธรรมเนียม') }),
+        h('th', { rowspan: 2 }, h('span', { class: 'sr-only', text: t('ตั้งค่าธรรมเนียม') }))),
+      h('tr', null, [t('ยอด'), t('รายการ'), t('ค่าธรรมเนียม'), t('รายการ'), t('ค่าธรรมเนียม'), t('รายการ'), t('ค่าธรรมเนียม')].map((x) => h('th', { text: x }))),
+    ],
+    rows,
+    foot: h('tr', null, h('td', null), h('td', { class: 'name', text: t('รวมทั้งหมด') }), h('td', null), cells(d.totals, true), h('td', null)),
+  });
+}
+
 // ---------- platform pages ----------
 
 async function platformOverview(ctx) {
@@ -1985,16 +2125,20 @@ function merchantsPage(ctx) {
     const found = shops.filter((m) => (!state.status || m.status === state.status) && matches(state.q, m.name, m.code));
     if (!found.length) return state.q ? noMatch(state.q) : empty(t('ไม่มีร้านค้าในสถานะนี้'));
     const { rows, pager: nav } = localPage(found, { state, save, redraw });
+    const fees = isSuper(); // the server sends fee settings to the superadmin only
     return h('div', null, h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
-      h('thead', null, h('tr', null, [t('ร้านค้า'), t('รหัส'), t('สถานะ'), t('บัญชี ABA'), t('ผู้ใช้'), t('สร้างเมื่อ'), ''].map((label, i) => h('th', { class: i >= 3 && i <= 4 ? 'r' : null, text: label })))),
+      h('thead', null, h('tr', null, [t('ร้านค้า'), t('รหัส'), t('สถานะ'), t('บัญชี ABA'), t('ผู้ใช้'), ...(fees ? [t('ค่าธรรมเนียมต่อรายการ')] : []), t('สร้างเมื่อ'), '']
+        .map((label, i) => h('th', { class: i >= 3 && i <= 4 ? 'r' : null, text: label })))),
       h('tbody', null, rows.map((m) => h('tr', null,
         h('td', null, canOpenShops() ? h('a', { href: `#/m/${m.id}`, text: m.name }) : m.name),
         h('td', { class: 'mono nowrap', text: m.code }),
         h('td', null, badge(m.status === 'active' ? [t('ใช้งาน'), 'b-ok'] : [t('ระงับ@@status'), 'b-err'])),
         h('td', { class: 'r num', text: int(m.accounts) }),
         h('td', { class: 'r num', text: int(m.users) }),
+        fees ? h('td', { class: 'c-fee' }, feeSetting(m)) : null,
         h('td', { class: 'nowrap', text: whenFull(m.created_at) }),
         h('td', null, h('div', { class: 'actions' },
+          fees ? h('button', { class: 'btn sm', type: 'button', on: { click: () => feeDialog(m, reload) } }, t('ตั้งค่าธรรมเนียม')) : null,
           m.users === 0 && can('platform.merchants.edit') ? h('button', {
             class: 'btn sm primary', type: 'button',
             on: { click: () => ownerDialog(m, reload) },
@@ -2390,11 +2534,13 @@ const ACTIONS = {
   'telegram.bot_added': tk('บอทถูกเพิ่มเข้ากลุ่ม@@event'), 'telegram.bot_removed': tk('บอทถูกนำออกจากกลุ่ม@@event'), 'telegram.pairing_failed': tk('ผูกกลุ่มไม่สำเร็จ (รหัสผิด)@@event'),
   'system.start': tk('ระบบเริ่มทำงาน@@event'), 'system.stop': tk('ระบบหยุดทำงาน@@event'), 'audit.verified': tk('ตรวจ log: ถูกต้อง@@event'), 'audit.broken': tk('ตรวจ log: พบความผิดปกติ@@event'),
   'logs.export': tk('ส่งออก log@@event'),
+  'fee.set': tk('ตั้งค่าธรรมเนียมร้าน@@event'), 'fee.export': tk('ส่งออกรายงานค่าธรรมเนียม@@event'),
 };
 const ACTION_GROUPS = [
   ['', tk('ทุกประเภท')], ['login.', tk('การเข้าสู่ระบบ (รวมที่ไม่สำเร็จ)')], ['user.', tk('ผู้ใช้')], ['merchant.', tk('ร้านค้า')], ['account.', tk('บัญชี ABA')],
   ['api_key.', 'API key'], ['webhook.', 'Webhook'], ['payment.', tk('คำขอชำระเงิน')], ['transaction.', tk('รายการเงินเข้า')],
   ['telegram.', 'Telegram'], ['report.', tk('รายงาน')], ['audit.', tk('การตรวจ log')], ['logs.', tk('ส่งออก log')], ['system.', tk('ระบบ')],
+  ['fee.', tk('ค่าธรรมเนียม')],
 ];
 const KIND_LABELS = { console: 'Console', api: 'API', pay: tk('หน้าจ่ายเงิน'), public: tk('อื่นๆ'), webhook_out: tk('Webhook ขาออก') };
 const ACTOR_TYPES = { user: tk('คน'), api_key: 'API key', system: tk('ระบบ') };
@@ -2402,6 +2548,7 @@ const FIELD_LABELS = {
   name: tk('ชื่อ'), email: tk('อีเมล'), role: tk('บทบาท'), permissions: tk('สิทธิ์'), status: tk('สถานะ'), webhook_url: 'Webhook URL', khqr_name: tk('ชื่อใน QR'),
   label: tk('ชื่อบัญชี'), tg_alerts: tk('แจ้งเตือนในกลุ่ม'), tg_chat_id: tk('กลุ่ม Telegram'), ip_allowlist: tk('IP ที่อนุญาต'), trx_id: 'Trx ID',
   matched_by: tk('ผูกโดย'), merchant_id: tk('ร้าน'), account_id: tk('บัญชี'), totp_enabled: '2FA',
+  fee_usd: tk('ค่าธรรมเนียม USD'), fee_khr: tk('ค่าธรรมเนียม KHR'),
 };
 const showValue = (v) => {
   if (v == null || v === '') return '—';
@@ -2559,7 +2706,7 @@ function logsPage(ctx, mid) {
   if (merchantSel) loadMerchants().then((ms) => merchantSel.append(...ms.map((m) => h('option', { value: m.id, text: m.name })))).catch(() => {});
   const fillTypes = () => {
     const opts = tab === 'changes'
-      ? ACTION_GROUPS.map(([v, label]) => [v, t(label)])
+      ? ACTION_GROUPS.filter(([v]) => v !== 'fee.' || isSuper()).map(([v, label]) => [v, t(label)])
       : [['', t('ทุกประเภท')], ...Object.entries(KIND_LABELS).filter(([k]) => !mid || can('audit.view') || ['api', 'webhook_out'].includes(k)).map(([k, label]) => [k, t(label)])];
     typeSel.replaceChildren(...opts.map(([v, label]) => h('option', { value: v, text: label })));
     f.type = '';
