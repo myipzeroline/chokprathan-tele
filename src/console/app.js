@@ -2044,14 +2044,18 @@ function backfillDialog(range, shops, onDone) {
   const shop = h('select', { class: 'inp', name: 'shop' }, h('option', { value: '', text: t('ทุกร้าน') }),
     shops.map((m) => h('option', { value: m.id, text: m.name })));
   const preview = h('p', { class: 'callout', 'data-backfill-preview': '', 'aria-live': 'polite' });
+  const recalc = h('input', { type: 'checkbox', name: 'recalc', 'data-recalc': '' });
   const submit = h('button', { class: 'btn primary', type: 'submit', disabled: true }, t('คำนวณ'));
   const form = h('form', { class: 'form', novalidate: true },
     h('p', { class: 'note', text: t('คิดค่าธรรมเนียมให้เงินเข้าที่ยังไม่มีค่าธรรมเนียม (เข้ามาก่อนเริ่มคิดค่าธรรมเนียม) ด้วยอัตราตอนนี้ของแต่ละร้าน รายการที่มีค่าธรรมเนียมแล้วไม่เปลี่ยน') }),
     field(t('ตั้งแต่วันที่'), from), field(t('ถึงวันที่'), to), field(t('ร้านค้า'), shop),
+    h('label', { class: 'check' }, recalc, h('span', null,
+      h('span', { text: t('คิดใหม่ทั้งหมด รวมรายการที่มีค่าธรรมเนียมแล้ว') }),
+      h('span', { class: 'hint', text: t('ใช้อัตราตอนนี้กับทุกรายการในช่วงนี้ เช่น ร้านที่ตั้งอัตราเป็น 0 แล้วต้องการล้างค่าธรรมเนียมที่คิดไปแล้ว') }))),
     preview, formMsg(),
     h('div', { class: 'modal-foot' }, submit));
   const dlg = modal({ title: t('คำนวณค่าธรรมเนียมย้อนหลัง'), content: form });
-  const body = () => ({ from: from.value, to: to.value, ...(shop.value ? { merchant_id: Number(shop.value) } : {}) });
+  const body = () => ({ from: from.value, to: to.value, ...(shop.value ? { merchant_id: Number(shop.value) } : {}), ...(recalc.checked ? { recalc: true } : {}) });
   let seq = 0;
   const check = async () => {
     const mine = ++seq;
@@ -2064,15 +2068,16 @@ function backfillDialog(range, shops, onDone) {
     try {
       const d = await api(`/fees/backfill?${new URLSearchParams(body())}`);
       if (mine !== seq) return;
-      preview.textContent = d.count
-        ? t('พบ {int} รายการที่ยังไม่มีค่าธรรมเนียม จะคิดเป็น {fees}', { int: int(d.count), fees: d.currencies.map((c) => money(c.fee, c.currency)).join(' · ') })
-        : t('ไม่มีรายการที่ต้องคำนวณในช่วงนี้');
+      const change = (c) => `${money(c.fee_before, c.currency)} → ${money(c.fee, c.currency)}`;
+      preview.textContent = !d.count ? t('ไม่มีรายการที่ต้องคำนวณในช่วงนี้')
+        : d.recalc ? t('จะเปลี่ยนค่าธรรมเนียม {int} รายการ: {fees}', { int: int(d.count), fees: d.currencies.map(change).join(' · ') })
+          : t('พบ {int} รายการที่ยังไม่มีค่าธรรมเนียม จะคิดเป็น {fees}', { int: int(d.count), fees: d.currencies.map((c) => money(c.fee, c.currency)).join(' · ') });
       submit.disabled = !d.count;
     } catch (err) {
       if (mine === seq && !err.handled) preview.textContent = err.message;
     }
   };
-  for (const el of [from, to, shop]) el.addEventListener('change', check);
+  for (const el of [from, to, shop, recalc]) el.addEventListener('change', check);
   onSubmit(form, async () => {
     const r = await api('/fees/backfill', { method: 'POST', body: body() });
     dlg.close();
@@ -2237,7 +2242,8 @@ function feeReportTable(d, reload) {
   };
   const rows = d.rows.map((m, i) => h('tr', { 'data-shop': m.id },
     h('td', { class: 'rank', text: String(i + 1) }),
-    h('td', { class: 'name' }, h('a', { href: `#/m/${m.id}/reports/daily${q}`, text: m.name }), h('small', { class: 'mono', text: m.code })),
+    h('td', { class: 'name' }, h('a', { href: `#/m/${m.id}/reports/daily${q}`, text: m.name }), h('small', { class: 'mono', text: m.code }),
+      m.status === 'suspended' ? badge([t('ระงับ@@status'), 'b-err'], t('ร้านที่ระงับไม่อยู่ในรายงานทาง Telegram')) : null),
     h('td', { class: 'n c-per' }, feeSetting(m)),
     cells(m),
     h('td', null, h('button', { class: 'btn sm', type: 'button', on: { click: () => feeDialog(m, d.default_rate, reload) } }, t('ตั้งค่าธรรมเนียม')))));

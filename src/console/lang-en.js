@@ -919,4 +919,8 @@ export default {
   'เชื่อม Telegram แล้ว': 'Telegram linked',
   'เชื่อม Telegram': 'Link Telegram',
   'เปิด Telegram': 'Open Telegram',
+  'คิดใหม่ทั้งหมด รวมรายการที่มีค่าธรรมเนียมแล้ว': 'Recalculate all, including payments that already have a fee',
+  'จะเปลี่ยนค่าธรรมเนียม {int} รายการ: {fees}': 'The fee of {int} payments will change: {fees}',
+  'ร้านที่ระงับไม่อยู่ในรายงานทาง Telegram': 'Suspended shops are left out of the Telegram report',
+  'ใช้อัตราตอนนี้กับทุกรายการในช่วงนี้ เช่น ร้านที่ตั้งอัตราเป็น 0 แล้วต้องการล้างค่าธรรมเนียมที่คิดไปแล้ว': 'Applies the current rate to every payment in this period, e.g. to clear the fees of a shop now set to 0.',
 };

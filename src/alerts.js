@@ -16,13 +16,16 @@ const REASONS = {
  * Telegram messages: "paid" notices go to each account's own group (merchant staff), everything that needs
  * a decision goes to the platform admin chat (TG_ALERT_CHAT_ID). One queue per chat; Telegram lets a bot
  * post ~20 messages/minute in a group, so paid notices close together are merged and 429s are retried.
+ * isMuted(merchantId): a shop whose messages are not sent at all (a suspended shop).
  */
 export class TelegramAlerts {
   #queues = new Map();
   #paid = new Map();
   #throttled = new Map();
+  #checks = new Set();
 
-  constructor({ api, platformChatId = null, logger, batchMs = 5000, throttleMs = 300_000, now = () => Date.now() }) {
+  constructor({ api, platformChatId = null, logger, batchMs = 5000, throttleMs = 300_000, now = () => Date.now(), isMuted = async () => false }) {
+    this.isMuted = isMuted;
     this.api = api;
     this.platformChatId = platformChatId || null;
     this.batchMs = batchMs;
@@ -72,9 +75,26 @@ export class TelegramAlerts {
     this.system(last?.held ? `${text} (และอีก ${last.held} ครั้งก่อนหน้านี้)` : text);
   }
 
+  /** Whether a shop's messages are held back (payments without a shop never are). */
+  async #muted(merchantId) {
+    if (merchantId == null) return false;
+    try {
+      return Boolean(await this.isMuted(merchantId));
+    } catch {
+      return false;
+    }
+  }
+
   paid(chatId, intent, tx) {
     if (!chatId) return;
-    const key = String(chatId);
+    const check = this.#muted(intent?.merchant_id).then((muted) => {
+      if (!muted) this.#queuePaid(String(chatId), intent, tx);
+    });
+    this.#checks.add(check);
+    check.finally(() => this.#checks.delete(check));
+  }
+
+  #queuePaid(key, intent, tx) {
     let box = this.#paid.get(key);
     if (!box) {
       box = { items: [], timer: setTimeout(() => this.#flushPaid(key), this.batchMs) };
@@ -84,6 +104,7 @@ export class TelegramAlerts {
   }
 
   async flush() {
+    await Promise.all([...this.#checks]);
     for (const [key, box] of this.#paid) {
       clearTimeout(box.timer);
       this.#flushPaid(key);
@@ -118,7 +139,8 @@ export class TelegramAlerts {
     ].filter(Boolean).join('\n');
   }
 
-  review({ transaction: tx, intent, reason, merchantName = null }) {
+  async review({ transaction: tx, intent, reason, merchantName = null }) {
+    if (await this.#muted(tx?.merchant_id)) return undefined;
     const lines = [
       '⚠️ เงินเข้าแต่จับคู่อัตโนมัติไม่ได้ (ต้องตรวจ)',
       merchantName ? `ร้าน: ${merchantName}` : null,
@@ -135,7 +157,8 @@ export class TelegramAlerts {
     return this.send(this.platformChatId, `❗ อ่านข้อความจาก ABA ไม่ออก (${reason}) ถูกเก็บใน aba_unparsed\n${String(text).slice(0, 300)}`);
   }
 
-  webhookFailed(intent, err, merchantName = null) {
+  async webhookFailed(intent, err, merchantName = null) {
+    if (await this.#muted(intent?.merchant_id)) return undefined;
     return this.send(this.platformChatId,
       `❗ ส่ง webhook แจ้ง order ${intent.order_ref}${merchantName ? ` ของร้าน ${merchantName}` : ''} ไม่สำเร็จหลายครั้ง (${err.message})`);
   }

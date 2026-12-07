@@ -45,27 +45,33 @@ export class TransactionAdmin {
 
   /**
    * Fees for payments that have none (stored before fees existed), at each shop's rate now (its own, else the platform
-   * default), received in [from, to] (local days), in one shop or all (merchantId null). dryRun: only what it would
-   * add, per currency. A payment that already carries a fee is never touched.
+   * default), received in [from, to] (local days), in one shop or all (merchantId null). recalc: every payment whose
+   * fee differs from what the rate now gives is worked out again too (e.g. a shop that should not pay: rate 0, then
+   * recalc). dryRun: only what it would change, per currency (count, fees before and after).
    */
-  async backfillFees({ from, to, merchantId = null, dryRun = true }) {
+  async backfillFees({ from, to, merchantId = null, dryRun = true, recalc = false }) {
     const r = dayRange(from, to);
-    const where = `x.fee IS NULL AND x.received_at >= ? AND x.received_at < ?${merchantId != null ? ' AND x.merchant_id = ?' : ''}`;
+    const fee = feeOf(this.t, 'x', 'm');
+    const pick = recalc ? `NOT (x.fee <=> ${fee})` : 'x.fee IS NULL';
+    const where = `${pick} AND x.received_at >= ? AND x.received_at < ?${merchantId != null ? ' AND x.merchant_id = ?' : ''}`;
     const params = [r.fromTs, r.toTs, ...(merchantId != null ? [merchantId] : [])];
     const sums = await this.pool.query(
-      `SELECT x.currency, COUNT(*) AS n, SUM(${feeOf(this.t, 'x', 'm')}) AS fee
+      `SELECT x.currency, COUNT(*) AS n, SUM(x.fee) AS before_fee, SUM(${fee}) AS fee
          FROM ${this.t.tx} x JOIN ${this.t.merchants} m ON m.id = x.merchant_id
         WHERE ${where} GROUP BY x.currency ORDER BY x.currency DESC`,
       params,
     );
-    const currencies = sums.map((s) => ({ currency: s.currency, count: Number(s.n), fee: s.fee == null ? '0.00' : String(s.fee) }));
-    const out = { range: { from: r.from, to: r.to }, merchant_id: merchantId, count: currencies.reduce((n, c) => n + c.count, 0), currencies };
+    const money = (v) => (v == null ? '0.00' : String(v));
+    const currencies = sums.map((s) => ({ currency: s.currency, count: Number(s.n), fee_before: money(s.before_fee), fee: money(s.fee) }));
+    const out = {
+      range: { from: r.from, to: r.to }, merchant_id: merchantId, recalc, count: currencies.reduce((n, c) => n + c.count, 0), currencies,
+    };
     if (dryRun) return out;
     const res = await this.pool.query(
-      `UPDATE ${this.t.tx} x JOIN ${this.t.merchants} m ON m.id = x.merchant_id SET x.fee = ${feeOf(this.t, 'x', 'm')} WHERE ${where}`,
+      `UPDATE ${this.t.tx} x JOIN ${this.t.merchants} m ON m.id = x.merchant_id SET x.fee = ${fee} WHERE ${where}`,
       params,
     );
-    this.log.info({ ...out.range, merchantId, updated: res.affectedRows }, 'fees worked out for earlier payments');
+    this.log.info({ ...out.range, merchantId, recalc, updated: res.affectedRows }, 'fees worked out for earlier payments');
     return { ...out, updated: res.affectedRows };
   }
 

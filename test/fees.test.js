@@ -348,7 +348,7 @@ test('the superadmin works out fees for earlier payments at each shop\'s rate no
 
   // what it would add: A at the 1% default, B at its own 2%
   const all = (await get(root, `/fees/backfill?from=${YESTERDAY}&to=${TODAY}`)).json();
-  assert.deepEqual([all.count, all.currencies], [3, [{ currency: 'USD', count: 3, fee: '0.89' }]]); // 0.20 + 0.60 + 0.09
+  assert.deepEqual([all.count, all.currencies], [3, [{ currency: 'USD', count: 3, fee_before: '0.00', fee: '0.89' }]]); // 0.20 + 0.60 + 0.09
   const onlyB = (await get(root, `/fees/backfill?from=${YESTERDAY}&to=${TODAY}&merchant_id=${B.m.id}`)).json();
   assert.deepEqual([onlyB.count, onlyB.currencies[0].fee], [1, '0.60']);
   assert.deepEqual([await feeOfTrx(aOld), await feeOfTrx(bOld)], [null, null], 'a preview changes nothing');
@@ -367,6 +367,30 @@ test('the superadmin works out fees for earlier payments at each shop\'s rate no
   assert.deepEqual(mine.map((x) => x.details.updated), [2, 1]);
   assert.deepEqual((await get(adm, '/logs/changes?action=fee.backfill')).json().data, []);
   assert.ok((await get(adm, '/logs/requests?limit=500')).json().data.every((x) => !x.path.startsWith('/admin/api/fees')));
+});
+
+test('a shop set to 0% has the fees it was already charged worked out again: recalc', async (t) => {
+  if (!dbOk) return t.skip();
+  const YESTERDAY = new Date(Date.now() + tz * 60_000 - 86_400_000).toISOString().slice(0, 10);
+  const range = `from=${YESTERDAY}&to=${TODAY}`;
+  const charged = Number((await feesToday(B.m.id)).fee);
+  assert.ok(charged > 0, 'shop B was charged today');
+  await ok(setShop(root, B.m.id, '0'));
+  // without recalc nothing changes (every payment already has a fee)
+  assert.equal((await get(root, `/fees/backfill?${range}&merchant_id=${B.m.id}`)).json().count, 0);
+  const preview = (await get(root, `/fees/backfill?${range}&merchant_id=${B.m.id}&recalc=true`)).json();
+  assert.equal(preview.recalc, true);
+  const usd = preview.currencies.find((c) => c.currency === 'USD');
+  assert.ok(usd.count > 0 && Number(usd.fee_before) > 0 && usd.fee === '0.00', JSON.stringify(preview));
+  const aBefore = (await feesToday(A.m.id)).fee;
+  const done = await ok(root.send('POST', '/fees/backfill', { from: YESTERDAY, to: TODAY, merchant_id: B.m.id, recalc: true }));
+  assert.equal(done.updated, preview.count);
+  assert.equal((await feesToday(B.m.id)).fee, '0.00');
+  assert.equal((await feesToday(A.m.id)).fee, aBefore, 'other shops untouched');
+  // payments already at 0.00 are not counted again
+  assert.equal((await get(root, `/fees/backfill?${range}&merchant_id=${B.m.id}&recalc=true`)).json().count, 0);
+  assert.equal((await get(root, '/logs/changes?action=fee.backfill')).json().data[0].details.recalc, true);
+  await ok(setShop(root, B.m.id, '2'));
 });
 
 // ---------- upgrade ----------

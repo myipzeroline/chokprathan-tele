@@ -64,7 +64,10 @@ for (let attempt = 1; ; attempt++) {
 }
 
 const botApi = config.tg.botToken ? new TelegramBotApi(config.tg.botToken) : null;
-const alerts = botApi ? new TelegramAlerts({ api: botApi, platformChatId: config.alerts.chatId, logger }) : null;
+// a suspended shop gets no Telegram messages (paid notices, reviews, webhook failures)
+const alerts = botApi ? new TelegramAlerts({
+  api: botApi, platformChatId: config.alerts.chatId, logger, isMuted: async (merchantId) => (await merchants.getRow(merchantId))?.status === 'suspended',
+}) : null;
 
 const audit = new AuditLog({
   pool, tables, logger, tzOffsetMinutes: tz,

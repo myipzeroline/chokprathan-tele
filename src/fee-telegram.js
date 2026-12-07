@@ -1,5 +1,5 @@
 import { randomToken, sha256hex } from './security.js';
-import { formatMoney } from './money.js';
+import { formatMoney, toCents, fromCents } from './money.js';
 import { userActor } from './audit.js';
 
 const CODE_TTL_MS = 10 * 60_000;
@@ -115,9 +115,12 @@ export class FeeTelegram {
 
   /**
    * One part of the report: "<label>: $0.28 · ៛200", then a line per shop with a fee ("• Shop A $0.24 · ៛200"),
-   * most fees first. Fees only: no counts or amounts received (the user asked for it short).
+   * most fees first. Fees only: no counts or amounts received (the user asked for it short). Suspended shops are left
+   * out, lines and totals (the user: no Telegram for them).
    */
-  #part(label, list) {
+  #part(label, reports) {
+    const list = reports.map((d) => ({ currency: d.currency, rows: d.rows.filter((r) => r.status !== 'suspended' && r.received.count > 0) }))
+      .filter((d) => d.rows.length);
     if (!list.length) return [`${label}: ไม่มีเงินเข้า`];
     const fees = (byCurrency) => list.filter((d) => byCurrency.has(d.currency)).map((d) => formatMoney(byCurrency.get(d.currency), d.currency)).join(' · ');
     const shops = new Map();
@@ -136,7 +139,8 @@ export class FeeTelegram {
       }
       return a.name.localeCompare(b.name);
     });
-    const out = [`${label}: ${fees(new Map(list.map((d) => [d.currency, d.totals.received.fee])))}`];
+    const totals = new Map(list.map((d) => [d.currency, fromCents(d.rows.reduce((sum, r) => sum + toCents(r.received.fee), 0))]));
+    const out = [`${label}: ${fees(totals)}`];
     for (const shop of sorted.slice(0, SHOPS_LISTED)) out.push(`• ${shop.name} ${fees(shop.fees)}`);
     if (sorted.length > SHOPS_LISTED) out.push(`• และอีก ${sorted.length - SHOPS_LISTED} ร้าน`);
     return out;
@@ -152,7 +156,7 @@ export class FeeTelegram {
     const [daily, monthly] = await Promise.all([this.#sums(day, day), this.#sums(monthFrom, day)]);
     const monthLabel = `${day.slice(0, 7) === today.slice(0, 7) ? 'เดือนนี้' : 'เดือนที่แล้ว'} ${monthFrom === day ? shortDay(day) : `1–${shortDay(day)}`}`;
     const lines = ['📊 ค่าธรรมเนียม', '', ...this.#part(`เมื่อวาน ${shortDay(day)}`, daily), '', ...this.#part(monthLabel, monthly)];
-    if (monthly.some((d) => d.totals.no_fee_count > 0)) lines.push('', '⚠️ มีเงินเข้าที่ยังไม่คิดค่าธรรมเนียม กด "คำนวณย้อนหลัง" ในหน้าค่าธรรมเนียม');
+    if (monthly.some((d) => d.rows.some((r) => r.status !== 'suspended' && r.no_fee_count > 0))) lines.push('', '⚠️ มีเงินเข้าที่ยังไม่คิดค่าธรรมเนียม กด "คำนวณย้อนหลัง" ในหน้าค่าธรรมเนียม');
     return lines.join('\n');
   }
 

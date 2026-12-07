@@ -602,8 +602,8 @@ export function registerConsoleApi(app, deps) {
     },
   }, async (req) => ({ ok: true, data: await merchants.setFeeRate(req.params.id, req.body.rate, actor(req), req.ip) }));
   // fees for payments stored before fees existed, at each shop's rate now: what it would add (GET) and doing it (POST)
-  const backfillProps = { from: day, to: day, merchant_id: { type: 'integer', minimum: 1 } };
-  const backfillArgs = (src) => ({ from: src.from, to: src.to, merchantId: src.merchant_id ?? null });
+  const backfillProps = { from: day, to: day, merchant_id: { type: 'integer', minimum: 1 }, recalc: { type: 'boolean', default: false } };
+  const backfillArgs = (src) => ({ from: src.from, to: src.to, merchantId: src.merchant_id ?? null, recalc: src.recalc === true });
   route('GET', '/fees/backfill', { ...authed(superadmin), schema: { querystring: { ...qs(backfillProps), required: ['from', 'to'] } } },
     async (req) => ({ ok: true, ...(await txAdmin.backfillFees(backfillArgs(req.query))) }));
   route('POST', '/fees/backfill', {
@@ -612,7 +612,7 @@ export function registerConsoleApi(app, deps) {
     const r = await txAdmin.backfillFees({ ...backfillArgs(req.body), dryRun: false });
     await audit.record({
       actor: userActor(actor(req)), merchantId: r.merchant_id, action: 'fee.backfill', ip: req.ip,
-      details: { ...r.range, updated: r.updated, currencies: r.currencies },
+      details: { ...r.range, recalc: r.recalc, updated: r.updated, currencies: r.currencies },
     });
     return { ok: true, ...r };
   });

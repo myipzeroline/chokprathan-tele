@@ -82,3 +82,23 @@ test('repeated system notices are held back, then counted', async () => {
   await alerts.flush();
   assert.equal(api.sent.length, 3, 'each kind has its own limit');
 });
+
+test('a suspended shop gets no Telegram messages; payments without a shop still alert', async () => {
+  const api = fakeApi();
+  const muted = new Set([5]);
+  const alerts = new TelegramAlerts({ api, platformChatId: '-100', logger, batchMs: 10, isMuted: async (id) => muted.has(id) });
+  alerts.paid('-1005', { ...intent(1), merchant_id: 5 }, { payer_name: 'A' }); // suspended shop's group
+  alerts.paid('-1006', { ...intent(2), merchant_id: 6 }, { payer_name: 'B' });
+  await alerts.review({ transaction: { amount: '5.00', currency: 'USD', trx_id: 'S1', merchant_id: 5 }, intent: null, reason: 'no_order', merchantName: 'Muted' });
+  await alerts.review({ transaction: { amount: '5.00', currency: 'USD', trx_id: 'U1', merchant_id: null }, intent: null, reason: 'unrouted' });
+  await alerts.webhookFailed({ order_ref: '#9', merchant_id: 5 }, new Error('timeout'), 'Muted');
+  await alerts.webhookFailed({ order_ref: '#10', merchant_id: 6 }, new Error('timeout'), 'Open');
+  await delay(40);
+  await alerts.flush();
+  assert.deepEqual(api.sent.map((m) => [m.chat, m.text.split('\n')[0]]).sort(), [
+    ['-100', '⚠️ เงินเข้าแต่จับคู่อัตโนมัติไม่ได้ (ต้องตรวจ)'],
+    ['-100', '❗ ส่ง webhook แจ้ง order #10 ของร้าน Open ไม่สำเร็จหลายครั้ง (timeout)'],
+    ['-1006', '✅ ชำระแล้ว: order #2'],
+  ]);
+  assert.match(api.sent.find((m) => m.text.startsWith('⚠️')).text, /Trx U1/);
+});

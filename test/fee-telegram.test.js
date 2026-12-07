@@ -107,6 +107,24 @@ test('the report: fees only, yesterday and the month up to yesterday, in total a
   assert.match(await P.feeTelegram.message('2026-11-15'), /^• Shop B \$0\.04$/m, 'back as it was');
 });
 
+test('a suspended shop is left out of the report, its lines and its share of the totals', async (t) => {
+  if (!dbOk) return t.skip();
+  await P.merchants.update(B.m.id, { status: 'suspended' }, await P.ensureSuperadmin());
+  try {
+    assert.equal(await P.feeTelegram.message('2026-11-15'), [
+      '📊 ค่าธรรมเนียม',
+      '',
+      'เมื่อวาน 14 พ.ย.: $0.24 · ៛200',
+      '• Shop A $0.24 · ៛200',
+      '',
+      'เดือนนี้ 1–14 พ.ย.: $0.64 · ៛200',
+      '• Shop A $0.64 · ៛200',
+    ].join('\n'));
+  } finally {
+    await P.merchants.update(B.m.id, { status: 'active' }, await P.ensureSuperadmin());
+  }
+});
+
 test('only the superadmin sees and changes the Telegram report', async (t) => {
   if (!dbOk) return t.skip();
   const st = (await root.get('/fees/telegram')).json().data;
