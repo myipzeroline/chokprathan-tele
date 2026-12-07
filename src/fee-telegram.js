@@ -12,6 +12,8 @@ const KEYS = { chat: 'fee_tg_chat', code: 'fee_tg_code', last: 'fee_tg_last_day'
 const refuse = (code, message) => Object.assign(new Error(message), { code });
 const addDays = (day, n) => new Date(Date.parse(`${day}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
 const SHORT_DAY = new Intl.DateTimeFormat('th-TH-u-ca-gregory', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+/** "฿1,894.12" */
+const formatBaht = (n) => `฿${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 /** "14 พ.ย." */
 const shortDay = (day) => SHORT_DAY.format(new Date(`${day}T12:00:00Z`));
 
@@ -25,7 +27,9 @@ export class FeeTelegram {
   #lastDay = null;
   #retryAt = 0;
 
-  constructor({ pool, tables, reports, api = null, botUsername = () => null, tzOffsetMinutes, logger, audit = null, hour = 9 }) {
+  /** fx: exchange rates to baht (FxRates); with them the totals also show their sum in baht. */
+  constructor({ pool, tables, reports, api = null, botUsername = () => null, tzOffsetMinutes, logger, audit = null, hour = 9, fx = null }) {
+    this.fx = fx;
     this.pool = pool;
     this.t = tables;
     this.reports = reports;
@@ -118,7 +122,7 @@ export class FeeTelegram {
    * most fees first. Fees only: no counts or amounts received (the user asked for it short). Suspended shops are left
    * out, lines and totals (the user: no Telegram for them).
    */
-  #part(label, reports) {
+  #part(label, reports, thb = null) {
     const list = reports.map((d) => ({ currency: d.currency, rows: d.rows.filter((r) => r.status !== 'suspended' && r.received.count > 0) }))
       .filter((d) => d.rows.length);
     if (!list.length) return [`${label}: ไม่มีเงินเข้า`];
@@ -140,7 +144,10 @@ export class FeeTelegram {
       return a.name.localeCompare(b.name);
     });
     const totals = new Map(list.map((d) => [d.currency, fromCents(d.rows.reduce((sum, r) => sum + toCents(r.received.fee), 0))]));
-    const out = [`${label}: ${fees(totals)}`];
+    // the totals together in baht (only when every currency here has a rate)
+    const baht = thb && [...totals].every(([cur]) => thb[cur] > 0)
+      ? [...totals].reduce((sum, [cur, fee]) => sum + (toCents(fee) / 100) * thb[cur], 0) : null;
+    const out = [`${label}: ${fees(totals)}${baht == null ? '' : ` ≈ ${formatBaht(baht)}`}`];
     for (const shop of sorted.slice(0, SHOPS_LISTED)) out.push(`• ${shop.name} ${fees(shop.fees)}`);
     if (sorted.length > SHOPS_LISTED) out.push(`• และอีก ${sorted.length - SHOPS_LISTED} ร้าน`);
     return out;
@@ -155,8 +162,17 @@ export class FeeTelegram {
     const monthFrom = `${day.slice(0, 7)}-01`;
     const [daily, monthly] = await Promise.all([this.#sums(day, day), this.#sums(monthFrom, day)]);
     const monthLabel = `${day.slice(0, 7) === today.slice(0, 7) ? 'เดือนนี้' : 'เดือนที่แล้ว'} ${monthFrom === day ? shortDay(day) : `1–${shortDay(day)}`}`;
-    const lines = ['📊 ค่าธรรมเนียม', '', ...this.#part(`เมื่อวาน ${shortDay(day)}`, daily), '', ...this.#part(monthLabel, monthly)];
+    // baht at today's rate (the user: totals in baht too); without rates the report still goes out
+    const thb = this.fx ? await this.fx.toThb() : null;
+    const lines = ['📊 ค่าธรรมเนียม', '', ...this.#part(`เมื่อวาน ${shortDay(day)}`, daily, thb), '', ...this.#part(monthLabel, monthly, thb)];
     if (monthly.some((d) => d.rows.some((r) => r.status !== 'suspended' && r.no_fee_count > 0))) lines.push('', '⚠️ มีเงินเข้าที่ยังไม่คิดค่าธรรมเนียม กด "คำนวณย้อนหลัง" ในหน้าค่าธรรมเนียม');
+    const used = new Set([...daily, ...monthly].filter((d) => d.rows.some((r) => r.status !== 'suspended' && r.received.count > 0)).map((d) => d.currency));
+    if (thb && used.size) {
+      const rate = [`1 USD = ${thb.USD.toFixed(2)} บาท`, ...(used.has('KHR') && thb.KHR ? [`1,000 KHR = ${(thb.KHR * 1000).toFixed(2)} บาท`] : [])];
+      lines.push('', `อัตรา ${rate.join(' · ')}`);
+    } else if (this.fx && !thb && used.size) {
+      lines.push('', '(ไม่มียอดบาท: ดึงอัตราแลกเปลี่ยนไม่สำเร็จ)');
+    }
     return lines.join('\n');
   }
 

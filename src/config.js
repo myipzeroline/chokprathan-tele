@@ -89,6 +89,10 @@ export const config = {
     // platform staff chat: payments that need review, unreadable ABA messages, webhook failures
     chatId: str('TG_ALERT_CHAT_ID'),
   },
+  fx: {
+    // exchange rates (base USD) for the baht totals of the superadmin's Telegram fee report; empty = no baht
+    ratesUrl: str('FX_RATES_URL', 'https://open.er-api.com/v6/latest/USD'),
+  },
   aba: {
     // ABA prints local Cambodia time ("Nov 30, 05:02 PM") without a year or zone.
     tzOffsetMinutes: parseOffset(abaTimezone, 'ABA_TIMEZONE'),

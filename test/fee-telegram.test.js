@@ -125,6 +125,33 @@ test('a suspended shop is left out of the report, its lines and its share of the
   }
 });
 
+test('with exchange rates the totals also show baht, and the rates used close the report', async (t) => {
+  if (!dbOk) return t.skip();
+  const silent = { child: () => ({ info() {}, warn() {} }) };
+  const make = (rates) => new FeeTelegram({
+    pool: P.pool, tables: P.tables, reports: P.reports, tzOffsetMinutes: tz, logger: silent, fx: { toThb: async () => rates },
+  });
+  assert.equal(await make({ USD: 34, KHR: 34 / 4000 }).message('2026-11-15'), [
+    '📊 ค่าธรรมเนียม',
+    '',
+    'เมื่อวาน 14 พ.ย.: $0.28 · ៛200 ≈ ฿11.22',
+    '• Shop A $0.24 · ៛200',
+    '• Shop B $0.04',
+    '',
+    'เดือนนี้ 1–14 พ.ย.: $0.68 · ៛200 ≈ ฿24.82',
+    '• Shop A $0.64 · ៛200',
+    '• Shop B $0.04',
+    '',
+    'อัตรา 1 USD = 34.00 บาท · 1,000 KHR = 8.50 บาท',
+  ].join('\n'));
+  // no KHR rate: no baht where KHR is part of the total
+  assert.doesNotMatch(await make({ USD: 34, KHR: null }).message('2026-11-15'), /฿/);
+  // rates not available: said in one line
+  assert.match(await make(null).message('2026-11-15'), /\n\n\(ไม่มียอดบาท: ดึงอัตราแลกเปลี่ยนไม่สำเร็จ\)$/);
+  // a day without money: no rate line
+  assert.doesNotMatch(await make({ USD: 34, KHR: 34 / 4000 }).message('2026-09-10'), /อัตรา|฿/);
+});
+
 test('only the superadmin sees and changes the Telegram report', async (t) => {
   if (!dbOk) return t.skip();
   const st = (await root.get('/fees/telegram')).json().data;

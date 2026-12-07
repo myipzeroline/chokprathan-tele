@@ -21,6 +21,7 @@ import { RequestLog } from './request-log.js';
 import { TransactionAdmin } from './transactions.js';
 import { Maintenance } from './maintenance.js';
 import { FeeTelegram } from './fee-telegram.js';
+import { FxRates } from './fx.js';
 
 const logger = pino({ level: config.logLevel });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -127,6 +128,7 @@ webhook = new WebhookDispatcher({
 let collector = null;
 const feeTelegram = new FeeTelegram({
   pool, tables, reports, api: botApi, botUsername: () => collector?.me?.username ?? null, tzOffsetMinutes: tz, logger, audit,
+  fx: new FxRates({ url: config.fx.ratesUrl, logger }),
 });
 if (config.tg.botToken) {
   const problem = telegramBotConfigProblem(config.tg);
