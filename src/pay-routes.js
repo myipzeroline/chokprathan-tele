@@ -26,7 +26,7 @@ export function registerPayRoutes(app, { intents, intentBell }) {
     const row = await intents.getRowByPublicId(req.params.public_id);
     if (row) annotateRequest({ merchantId: row.merchant_id });
     if (!row) return reply.code(404).send(renderMessagePage('Payment request not found', nonce));
-    return reply.send(renderPayPage({ state: intents.toPublic(row), publicId: req.params.public_id, nonce }));
+    return reply.send(renderPayPage({ state: intents.toPublic(row), publicId: req.params.public_id, nonce, bank: row.bank }));
   });
 
   app.get('/pay/:public_id/qr.png', {

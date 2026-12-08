@@ -4,6 +4,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 
 const { startPlatform, makeKhqr, WOORI_QR, khqr29, later } = await import('./helpers/platform.js');
+const { bankLogoPath } = await import('../src/bank-logos.js');
 
 let P;
 const hooks = []; // webhook events the shop received
@@ -156,4 +157,18 @@ test('a Woori QR can be replaced only by one with the same account numbers', asy
   const [khr, usd] = (await P.merchants.resolveChat(S.woori.chatId)).accountNumbers;
   const otherUsd = khqr29({ bakong: 'wbkhkhppxxx@wbkh', account: khr, name: S.woori.khqr_name, usd: String(Number(usd) + 1) });
   await assert.rejects(P.merchants.updateAccount(S.woori.id, S.m.id, { khqr: otherUsd }, actor), (err) => err.code === 'different_account');
+});
+
+test('logo links: /v1/accounts for shop websites, the payment page, the console', async (t) => {
+  if (!dbOk) return t.skip();
+  const key = await P.key(S.m.id);
+  const listed = (await P.call(key, 'GET', '/v1/accounts')).json().data;
+  assert.equal(listed.find((a) => a.id === S.woori.id).logo_url, `http://pay.test${bankLogoPath('WOORI')}`);
+  assert.equal(listed.find((a) => a.id === S.aba.id).logo_url, `http://pay.test${bankLogoPath('ABA')}`);
+  const account = await P.merchants.accountForPayment(S.m.id, S.woori.id);
+  const { intent } = await P.intents.create({ merchantId: S.m.id, account, input: { amount: '4.00', currency: 'USD' } });
+  const page = await P.app.inject({ method: 'GET', url: `/pay/${intent.id}` });
+  assert.ok(page.body.includes(bankLogoPath('WOORI')), 'the payment page shows the Woori logo');
+  const owner = await P.session(S.m.ownerUser.email, S.m.ownerTemp, { newPassword: 'Owner-password-123' });
+  assert.deepEqual((await owner.get('/me')).json().features.bank_logos, { ABA: bankLogoPath('ABA'), WOORI: bankLogoPath('WOORI') });
 });

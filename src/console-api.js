@@ -1,5 +1,6 @@
 import QRCode from 'qrcode';
 import { bankName } from './banks.js';
+import { bankLogoPaths } from './bank-logos.js';
 import {
   can, MERCHANT_PERMISSIONS, ROLES, PLATFORM_PERMISSIONS, PLATFORM_MENUS, PLATFORM_ROLES, isPlatformUser, isPlatformSide,
 } from './rbac.js';
@@ -172,7 +173,7 @@ export function registerConsoleApi(app, deps) {
     user: users.publicUser(req.user),
     csrf: req.session.csrf,
     merchant: req.user.merchant_id ? await merchants.get(req.user.merchant_id) : null,
-    features: { auto_groups: Boolean(groupCreator), bot_username: botInfo()?.username ?? null },
+    features: { auto_groups: Boolean(groupCreator), bot_username: botInfo()?.username ?? null, bank_logos: bankLogoPaths() },
   }));
 
   route('PATCH', '/me', {

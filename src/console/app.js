@@ -979,6 +979,11 @@ const FLAGS = {
 /** Display name of a bank code ('WOORI' -> 'Woori'); the bank of an account comes from its QR. */
 const BANK_NAMES = { ABA: 'ABA', WOORI: 'Woori' };
 const bankLabel = (code) => BANK_NAMES[code] ?? code ?? 'ABA';
+/** The bank's name with its logo (versioned /banks/<file> links come with /me); just the name when there is none. */
+const bankMark = (code, size = 16) => {
+  const logo = S.features?.bank_logos?.[code ?? 'ABA'];
+  return h('span', { class: 'bank-mark' }, logo ? h('img', { src: logo, alt: '', width: size, height: size }) : null, bankLabel(code));
+};
 const badge = ([text, cls], title = null) => h('span', { class: `badge ${cls}`, text, title });
 /** UUID order refs are long: 01a23051…6044 in badges (full value on hover and in the payments list). */
 const shortRef = (ref) => (ref && ref.length > 18 ? `${ref.slice(0, 8)}…${ref.slice(-4)}` : ref);
@@ -2691,7 +2696,7 @@ function unroutedPage(ctx) {
           h('span', { text: t('ชื่อร้านในแจ้งเตือน: {v}', { v: tx.notice_name ?? '—' }) }),
           h('span', null, tn('กลุ่ม {chat}', { chat: h('span', { class: 'mono', text: tx.tg_chat_id ?? '—' }) })),
           h('span', null, 'Trx ', h('span', { class: 'mono', text: tx.trx_id })),
-          badge([bankLabel(tx.bank), '']))),
+          bankMark(tx.bank))),
       h('div', { class: 'state' }, badge([t('ยังไม่ระบุร้าน'), 'b-err']),
         can('platform.unrouted.edit') ? h('button', { class: 'btn sm', type: 'button', on: { click: () => moveTxDialog(tx).catch(fail) } }, t('ย้ายไปร้าน')) : null)),
     emptyView: () => empty(t('ไม่มีรายการค้าง'), t('ทุกกลุ่มที่มีเงินเข้าถูกผูกกับบัญชีแล้ว')),
@@ -3466,7 +3471,7 @@ function txTable(ctx, rows) {
         tx.payer_account ? h('span', { class: 'sub mono', text: tx.payer_account }) : null),
       h('td', { class: 'c-acct', 'data-label': head.acct },
         h('div', { title: tx.account_label ?? null, text: tx.account_label ?? '—' }),
-        h('span', { class: 'sub' }, bankLabel(tx.bank), tx.notice_name ? ` · ${tx.notice_name}` : '', warnChip(tx))),
+        h('span', { class: 'sub' }, bankMark(tx.bank, 14), tx.notice_name ? ` · ${tx.notice_name}` : '', warnChip(tx))),
       h('td', { class: 'c-amt', 'data-label': head.amt },
         cellPair('amt-line', t('ขอ'), h('b', { text: tx.order_pay_amount != null ? money(tx.order_pay_amount, tx.order_currency ?? tx.currency) : '—' })),
         cellPair('amt-line', t('โอน'), h('b', { class: amountDiffers(tx) ? 'amt-diff' : null, title: amountDiffers(tx) ? t('ยอดที่โอนไม่ตรงกับยอดใน QR') : null, text: money(tx.amount, tx.currency) }))),
@@ -3502,7 +3507,7 @@ function txDetails(ctx, tx) {
         tx.payer_account ? [t('บัญชีผู้จ่าย'), h('span', { class: 'mono', text: tx.payer_account })] : null,
         tx.method ? [t('ช่องทาง'), tx.method] : null,
         [t('เข้าบัญชี'), tx.account_label ?? '—'],
-        [t('ธนาคารที่แจ้ง'), bankLabel(tx.bank)],
+        [t('ธนาคารที่แจ้ง'), bankMark(tx.bank)],
         [t('ชื่อร้านในแจ้งเตือน'), h('span', null, tx.notice_name ?? '—', warnChip(tx))],
         [t('เวลาในแจ้งเตือน'), stamp(tx.paid_at)],
         [t('ระบบได้รับเมื่อ'), stamp(tx.received_at)],
@@ -3907,7 +3912,7 @@ function accountBlock(ctx, a, { manage, pairing, reload }) {
   return h('article', { class: 'acct', 'aria-label': a.label },
     h('div', { class: 'acct-top' },
       h('div', { class: 'acct-name' }, h('h3', { text: a.label }),
-        h('span', { class: 'muted small' }, badge([bank, '']), ' ', a.khqr_name, ' · ', h('span', { class: 'mono', text: a.khqr_identity }))),
+        h('span', { class: 'muted small' }, bankMark(a.bank), ' · ', a.khqr_name, ' · ', h('span', { class: 'mono', text: a.khqr_identity }))),
       badge(a.status === 'waiting_aba' ? [t('รอเชื่อมแจ้งเตือน {bank}', { bank }), 'b-wait'] : labelPair(ACCOUNT_STATUS, a.status))),
     a.status === 'disabled' ? null : steps,
     h('dl', { class: 'kv' },

@@ -2,6 +2,7 @@ import { sha256hex } from './security.js';
 import { keyActor } from './audit.js';
 import { waitFor } from './longpoll.js';
 import { annotateRequest } from './request-context.js';
+import { bankLogoPath } from './bank-logos.js';
 
 const KEY_ID_RE = /^mk_[A-Za-z0-9_-]{1,40}$/;
 
@@ -9,7 +10,8 @@ const KEY_ID_RE = /^mk_[A-Za-z0-9_-]{1,40}$/;
  * Merchant API v1 (for the merchant's website / backend). Merchants can only create payment requests
  * (locked-amount KHQR) and read their status. Every request is signed with the merchant's API key.
  */
-export function registerMerchantApi(app, { apiKeys, merchants, intents, intentBell, audit }) {
+export function registerMerchantApi(app, { apiKeys, merchants, intents, intentBell, audit, config }) {
+  const base = String(config?.http?.publicBaseUrl ?? '').replace(/\/+$/, ''); // logo links shops can show on their sites
   const authenticate = async (req) => {
     const presented = String(req.headers['x-api-key'] ?? '');
     let verified;
@@ -54,7 +56,9 @@ export function registerMerchantApi(app, { apiKeys, merchants, intents, intentBe
     const accounts = await merchants.listAccounts(req.merchant.id);
     return {
       ok: true,
-      data: accounts.map((a) => ({ id: a.id, label: a.label, name: a.khqr_name, bank: a.bank, ready: a.status === 'active' })),
+      data: accounts.map((a) => ({
+        id: a.id, label: a.label, name: a.khqr_name, bank: a.bank, logo_url: `${base}${bankLogoPath(a.bank) ?? ''}`, ready: a.status === 'active',
+      })),
     };
   });
 

@@ -1,4 +1,6 @@
 import { formatMoney, fromCents, toCents } from './money.js';
+import { bankName } from './banks.js';
+import { bankLogoPath } from './bank-logos.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
@@ -9,6 +11,7 @@ const STYLE = `
 .band{background:var(--red);color:#fff;padding:14px 22px;font-weight:800;letter-spacing:.12em}
 .body{padding:22px}
 .merchant{font-size:22px;font-weight:800;margin:0}.order{color:var(--muted);font-size:14px;margin:2px 0 16px}
+.bank{display:flex;align-items:center;gap:7px;margin:4px 0 0;font-size:14px;font-weight:600;color:var(--muted)}.bank-logo{border-radius:5px;flex:none}
 .amount{font-size:44px;font-weight:800;line-height:1.1;font-variant-numeric:tabular-nums}
 .sub{color:var(--muted);font-size:14px;margin-top:4px}
 .qr{margin:18px auto 8px;width:260px;height:260px;border:1px solid var(--line);border-radius:14px;padding:8px;background:#fff}
@@ -24,8 +27,15 @@ const STYLE = `
 .big{font-size:64px;text-align:center;margin:10px 0 0}.center{text-align:center}.hidden{display:none!important}
 .foot{color:var(--muted);font-size:12px;text-align:center;padding:0 22px 18px}`;
 
+/** The bank the money goes to, with its logo (customers may still pay from any KHQR app). */
+function bankLine(bank) {
+  const logo = bankLogoPath(bank);
+  if (!logo) return '';
+  return `\n    <p class="bank"><img class="bank-logo" src="${esc(logo)}" alt="" width="20" height="20">${esc(bankName(bank))}</p>`;
+}
+
 /** Payment page: one-time KHQR with the amount locked, live status, countdown, renew on expiry. */
-export function renderPayPage({ state, publicId, nonce }) {
+export function renderPayPage({ state, publicId, nonce, bank = null }) {
   // the QR amount sits a few cents off the price (unique among the account's pending requests): a raised amount is
   // explained as a fee, a lowered one is not mentioned
   const extra = toCents(state.pay_amount) - toCents(state.amount);
@@ -38,7 +48,7 @@ export function renderPayPage({ state, publicId, nonce }) {
 <main class="card">
   <div class="band">KHQR</div>
   <div class="body">
-    <p class="merchant">${esc(state.merchant)}</p>
+    <p class="merchant">${esc(state.merchant)}</p>${bankLine(bank)}
     <p class="order">Order ${esc(state.order_ref)}</p>
 
     <section id="pending">

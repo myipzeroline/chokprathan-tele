@@ -3,6 +3,7 @@ import { registerMerchantApi } from './merchant-api.js';
 import { registerConsoleApi } from './console-api.js';
 import { registerConsoleStatic } from './console-static.js';
 import { registerPayRoutes } from './pay-routes.js';
+import { registerBankLogos } from './bank-logos.js';
 import { registerRequestLogging } from './request-log.js';
 
 // Cloudflare edge ranges (https://www.cloudflare.com/ips/). Requests are only believed to come "via a proxy"
@@ -76,6 +77,7 @@ export function buildApi(deps) {
   registerConsoleApi(app, deps);
   registerConsoleStatic(app);
   registerPayRoutes(app, deps);
+  registerBankLogos(app);
 
   const noteError = (req, code) => {
     if (req.logStore) req.logStore.errorCode = code;

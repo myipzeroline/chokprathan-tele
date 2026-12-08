@@ -3,8 +3,9 @@
  * in its KHQR (abaakhppxxx@abaa, wbkhkhppxxx@wbkh); the bank of a message from the Telegram bot that sent it.
  */
 export const BANKS = Object.freeze({
-  ABA: Object.freeze({ name: 'ABA', bakong: 'abaa' }),
-  WOORI: Object.freeze({ name: 'Woori', bakong: 'wbkh' }),
+  // logo: a 128x128 PNG in src/logos (served by bank-logos.js), made from the bank's official app icon
+  ABA: Object.freeze({ name: 'ABA', bakong: 'abaa', logo: 'aba.png' }),
+  WOORI: Object.freeze({ name: 'Woori', bakong: 'wbkh', logo: 'woori.png' }),
 });
 
 /** Woori's alert bot ("Woori WON Alert"): known by this username until its numeric id is pinned (TG_WOORI_SENDER_IDS). */

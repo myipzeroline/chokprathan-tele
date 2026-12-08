@@ -2,7 +2,7 @@ import { requestContext, newRequestId } from './request-context.js';
 import { truncateChars } from './audit-chain.js';
 import { toDbTime, dbTimeToIso, dayRange } from './time.js';
 
-const EXCLUDED = /^\/(?:health|favicon\.ico|robots\.txt)(?:[?/]|$)|^\/admin\/assets\//;
+const EXCLUDED = /^\/(?:health|favicon\.ico|robots\.txt)(?:[?/]|$)|^\/admin\/assets\/|^\/banks\//;
 const SECRET_PARAMS = /^(?:key|token|secret|password|signature)$/i;
 const escapeLike = (s) => String(s).replace(/[\\%_]/g, '\\$&');
 const COLUMNS = [

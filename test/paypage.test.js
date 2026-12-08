@@ -25,3 +25,10 @@ test('the payment page works for any bank: no ABA-only instruction', () => {
   assert.match(html, /Open any KHQR banking app \(ABA, ACLEDA, Wing, Woori…\)/);
   assert.doesNotMatch(html, /ABA Mobile/);
 });
+
+test('the payment page shows the bank the money goes to, with its logo', () => {
+  const html = renderPayPage({ state: state('12.00', '11.99'), publicId: 'p1', nonce: 'n', bank: 'WOORI' });
+  assert.match(html, /<p class="bank"><img class="bank-logo" src="\/banks\/woori\.png\?v=[0-9a-f]{12}" alt="" width="20" height="20">Woori<\/p>/);
+  const aba = renderPayPage({ state: state('12.00', '11.99'), publicId: 'p1', nonce: 'n', bank: 'ABA' });
+  assert.match(aba, /src="\/banks\/aba\.png\?v=[0-9a-f]{12}"/);
+});
