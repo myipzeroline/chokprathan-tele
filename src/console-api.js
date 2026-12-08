@@ -92,6 +92,11 @@ export function registerConsoleApi(app, deps) {
   };
   /** Platform fees are the superadmin's alone: no permission grants them, so no other role ever gets fee data. */
   const seesFees = (req) => Boolean(req.user?.is_superadmin);
+  /**
+   * The fee of each payment on a shop's received page (list and CSV): the superadmin, and the shop's own users.
+   * Platform staff never, whatever rights they have (they reach shops through merchantScope, not merchant_id).
+   */
+  const seesShopFees = (req) => seesFees(req) || (req.user?.merchant_id != null && req.user.merchant_id === req.mid);
   /** Platform menus: the user needs one of these platform rights (the superadmin has all of them). */
   const needPlatform = (...keys) => async (req) => {
     if (!keys.some((k) => can(req.user, k))) throw new ConsoleError(403, 'forbidden', 'ไม่มีสิทธิ์ทำรายการนี้');
@@ -422,6 +427,7 @@ export function registerConsoleApi(app, deps) {
     const { rows, total } = await reports.transactionPage({
       ...txArgs(req), page: req.query.page, pageSize: req.query.page_size, count: req.query.count === 1,
       withOrders: can(req.user, 'payments.view'), // the order's QR amount, price, time and customer are payment-request data
+      withFees: seesShopFees(req),
     });
     return { ok: true, data: rows, total, page: req.query.page, page_size: req.query.page_size };
   });
@@ -429,7 +435,7 @@ export function registerConsoleApi(app, deps) {
   // everything the filters and the search find (up to 10,000 rows), whatever page the screen shows
   route('GET', '/m/:mid/transactions.csv', scoped('transactions.export', { schema: { params: idParam('mid'), querystring: txQuery } }),
     async (req, reply) => {
-      const { text, rows, total } = await reports.transactionsCsv(txArgs(req));
+      const { text, rows, total } = await reports.transactionsCsv({ ...txArgs(req), withFees: seesShopFees(req) });
       await audit.record({ actor: userActor(actor(req)), merchantId: req.mid, action: 'transactions.export', ip: req.ip, details: { rows, total } });
       return csv(reply, `transactions-${req.mid}.csv`, text);
     });

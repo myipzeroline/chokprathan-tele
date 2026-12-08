@@ -3409,6 +3409,9 @@ const kvList = (pairs) => h('dl', { class: 'kv' }, pairs.filter(Boolean).flatMap
 const copyValue = (value, label) => h('span', { class: 'line' }, h('span', { class: 'mono', text: value }), copyBtn(value, label));
 /** One "label value" line of a table cell (amounts, times). */
 const cellPair = (cls, k, v) => h('div', { class: cls }, h('span', { class: 'k', text: k }), v);
+/** A payment's platform fee as shown on the received page: only when the server sent it (the shop's own users and the
+ * superadmin; never platform staff); "—" for a payment from before fees existed. null = do not show a fee at all. */
+const feeOf = (tx) => (Object.hasOwn(tx, 'fee') ? (tx.fee == null ? '—' : money(tx.fee, tx.currency)) : null);
 /** A table row's details button; its accessible name says which row it opens. */
 const eyeBtn = (name, onClick) => h('button', {
   class: 'btn sm icon-btn', type: 'button', 'aria-label': name, title: t('ดูรายละเอียด'), on: { click: onClick },
@@ -3474,7 +3477,8 @@ function txTable(ctx, rows) {
         h('span', { class: 'sub' }, bankMark(tx.bank, 14), tx.notice_name ? ` · ${tx.notice_name}` : '', warnChip(tx))),
       h('td', { class: 'c-amt', 'data-label': head.amt },
         cellPair('amt-line', t('ขอ'), h('b', { text: tx.order_pay_amount != null ? money(tx.order_pay_amount, tx.order_currency ?? tx.currency) : '—' })),
-        cellPair('amt-line', t('โอน'), h('b', { class: amountDiffers(tx) ? 'amt-diff' : null, title: amountDiffers(tx) ? t('ยอดที่โอนไม่ตรงกับยอดใน QR') : null, text: money(tx.amount, tx.currency) }))),
+        cellPair('amt-line', t('โอน'), h('b', { class: amountDiffers(tx) ? 'amt-diff' : null, title: amountDiffers(tx) ? t('ยอดที่โอนไม่ตรงกับยอดใน QR') : null, text: money(tx.amount, tx.currency) })),
+        feeOf(tx) == null ? null : cellPair('amt-line', t('ค่าธรรมเนียม'), h('span', { text: feeOf(tx) }))),
       h('td', { class: 'c-time', 'data-label': head.time },
         cellPair('time-line', t('สร้าง'), h('span', { text: stamp(tx.order_created_at) })),
         cellPair('time-line', t('รับ'), h('span', { text: stamp(tx.received_at) }))));
@@ -3506,6 +3510,7 @@ function txDetails(ctx, tx) {
         [t('ผู้จ่าย'), tx.payer_name || t('ไม่ทราบชื่อผู้จ่าย')],
         tx.payer_account ? [t('บัญชีผู้จ่าย'), h('span', { class: 'mono', text: tx.payer_account })] : null,
         tx.method ? [t('ช่องทาง'), tx.method] : null,
+        feeOf(tx) == null ? null : [t('ค่าธรรมเนียม'), feeOf(tx)],
         [t('เข้าบัญชี'), tx.account_label ?? '—'],
         [t('ธนาคารที่แจ้ง'), bankMark(tx.bank)],
         [t('ชื่อร้านในแจ้งเตือน'), h('span', null, tx.notice_name ?? '—', warnChip(tx))],

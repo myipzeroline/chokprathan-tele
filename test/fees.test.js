@@ -256,10 +256,11 @@ test('the superadmin gets the fees of received, matched and not matched money; n
   for (const [who, urls] of [
     [adm, [`/global/dashboard?from=${TODAY}&to=${TODAY}`, `/global/reports/daily?${q}`, `/global/reports/daily.csv?${q}`,
       `/global/reports/monthly?month=${MONTH}`, `/global/reports/monthly.csv?month=${MONTH}`, `/global/reports/statement?${q}`,
-      `/global/reports/statement.csv?${q}`, `/m/${A.m.id}/dashboard?from=${TODAY}&to=${TODAY}`, `/m/${A.m.id}/reports/daily?${q}`, `/m/${A.m.id}/reports/statement?${q}`]],
+      `/global/reports/statement.csv?${q}`, `/m/${A.m.id}/dashboard?from=${TODAY}&to=${TODAY}`, `/m/${A.m.id}/reports/daily?${q}`, `/m/${A.m.id}/reports/statement?${q}`,
+      `/m/${A.m.id}/transactions`, `/m/${A.m.id}/transactions.csv`]],
     [owner, [`/m/${A.m.id}/dashboard?from=${TODAY}&to=${TODAY}`, `/m/${A.m.id}/reports/daily?${q}`, `/m/${A.m.id}/reports/daily.csv?${q}`,
       `/m/${A.m.id}/reports/monthly?month=${MONTH}`, `/m/${A.m.id}/reports/statement?${q}`, `/m/${A.m.id}/reports/statement.csv?${q}`,
-      `/m/${A.m.id}/transactions`, `/m/${A.m.id}/summary`, `/m/${A.m.id}`]],
+      `/m/${A.m.id}/summary`, `/m/${A.m.id}`]],
   ]) {
     for (const url of urls) {
       const body = (await get(who, url)).body;
@@ -416,4 +417,29 @@ test('startup migration: the fixed amounts of the first version go, the 0.8% def
   } finally {
     await P.pool.query(`DROP TABLE IF EXISTS ${Object.values(old).join(', ')}`);
   }
+});
+
+test('shop users and the superadmin see each received payment\'s fee on the เงินเข้า page; platform staff never', async (t) => {
+  if (!dbOk) return t.skip();
+  const added = await owner.send('POST', `/m/${A.m.id}/users`, { email: 'viewer@fee-a.test', name: 'V', role: 'viewer' });
+  assert.equal(added.statusCode, 201, added.body);
+  const viewer = await P.session('viewer@fee-a.test', added.json().temporary_password, { newPassword: 'Viewer-password-123' });
+  const old = await pay(A.main.chatId, '3.21'); // a payment as stored before fees existed: no fee
+  await P.pool.query(`UPDATE ${P.tables.tx} SET fee = NULL WHERE trx_id = ?`, [old]);
+  for (const who of [owner, viewer, root]) {
+    const rows = (await get(who, `/m/${A.m.id}/transactions?page_size=100`)).json().data;
+    assert.ok(rows.length > 1);
+    for (const r of rows) {
+      assert.ok(Object.hasOwn(r, 'fee'), r.trx_id);
+      assert.equal(r.fee, await feeOfTrx(r.trx_id), r.trx_id);
+    }
+    assert.equal(rows.find((r) => r.trx_id === old).fee, null, 'a payment from before fees keeps null');
+  }
+  const [header, ...lines] = (await get(owner, `/m/${A.m.id}/transactions.csv`)).body.replace(/^\ufeff/, '').trim().split('\r\n');
+  assert.match(header, /,bank,fee$/);
+  const csvRows = (await get(owner, `/m/${A.m.id}/transactions?page_size=100`)).json().data;
+  assert.equal(lines[0].split(',').at(-1), csvRows[0].fee ?? '', 'newest row: its fee is the last cell');
+  // platform staff with every platform right: the same pages, no fee at all
+  assert.ok((await get(adm, `/m/${A.m.id}/transactions?page_size=100`)).json().data.every((r) => !Object.hasOwn(r, 'fee')));
+  assert.match((await get(adm, `/m/${A.m.id}/transactions.csv`)).body.replace(/^\ufeff/, '').split('\r\n')[0], /,bank$/);
 });

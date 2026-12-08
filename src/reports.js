@@ -489,14 +489,15 @@ export class Reports {
 
   /**
    * Received payments, newest first (filters as in #txWhere). withOrders: each row's order (public id, QR amount,
-   * price, creation time, customer), which is payment-request data.
+   * price, creation time, customer), which is payment-request data. withFees: each payment's platform fee (the
+   * superadmin, and a shop's own users on its received page).
    */
-  async transactions({ limit = 50, offset = 0, withOrders = false, ...filters } = {}) {
+  async transactions({ limit = 50, offset = 0, withOrders = false, withFees = false, ...filters } = {}) {
     const w = this.#txWhere(filters);
     const rows = await this.pool.query(
       `SELECT x.id, x.trx_id, x.bank, x.apv, x.amount, x.currency, x.payer_name, x.payer_account, x.method, x.merchant AS notice_name,
               x.received_at, x.paid_at, x.merchant_id, m.name AS merchant_name, x.account_id, a.label AS account_label,
-              x.claimed_ref, x.intent_id, x.review_flag, x.reviewed_at, x.review_note, x.tg_chat_id${withOrders ? `,
+              x.claimed_ref, x.intent_id, x.review_flag, x.reviewed_at, x.review_note, x.tg_chat_id${withFees ? ', x.fee' : ''}${withOrders ? `,
               i.public_id AS order_id, i.currency AS order_currency, i.amount AS order_amount, i.pay_amount AS order_pay_amount,
               i.created_at AS order_created_at, i.customer_ref` : ''}
          FROM ${this.t.tx} x
@@ -518,10 +519,10 @@ export class Reports {
   }
 
   /** One page (1-based) of received payments and how many there are in all with these filters (null when count is false). */
-  async transactionPage({ page = 1, pageSize = 50, count = true, withOrders = false, ...filters } = {}) {
+  async transactionPage({ page = 1, pageSize = 50, count = true, withOrders = false, withFees = false, ...filters } = {}) {
     const w = this.#txWhere(filters);
     const [rows, n] = await Promise.all([
-      this.transactions({ ...filters, withOrders, limit: pageSize, offset: (page - 1) * pageSize }),
+      this.transactions({ ...filters, withOrders, withFees, limit: pageSize, offset: (page - 1) * pageSize }),
       count ? this.pool.query(`SELECT COUNT(*) AS n FROM ${this.t.tx} x ${w.sql}`, w.params).then(([x]) => Number(x.n)) : null,
     ]);
     return { rows, total: n };
@@ -531,8 +532,8 @@ export class Reports {
    * Received payments as CSV, newest first (filters as in #txWhere): at most max rows, and a last line saying so
    * when more match. rows: payments written; total: payments matching.
    */
-  async transactionsCsv({ max = 10_000, ...filters }) {
-    const { rows, total } = await this.transactionPage({ ...filters, page: 1, pageSize: max });
+  async transactionsCsv({ max = 10_000, withFees = false, ...filters }) {
+    const { rows, total } = await this.transactionPage({ ...filters, withFees, page: 1, pageSize: max });
     const out = [...rows];
     if (total > rows.length) {
       out.push({ received_at: `cut at the export limit: the newest ${rows.length} of ${total} payments; narrow the dates or filters for the rest` });
@@ -541,6 +542,7 @@ export class Reports {
       ['received_at', 'received at'], ['trx_id', 'Trx ID'], ['apv', 'APV'], ['amount', 'amount'], ['currency', 'currency'],
       ['payer_name', 'payer'], ['payer_account', 'payer account'], ['method', 'method'], ['account_label', 'account'],
       ['claimed_ref', 'order'], ['review_flag', 'flag'], ['bank', 'bank'], // new columns go last: old positions stay
+      ...(withFees ? [['fee', 'fee']] : []),
     ]);
     return { text, rows: rows.length, total };
   }
