@@ -1,15 +1,15 @@
 :root{
   color-scheme:light;
-  --bg:oklch(0.972 0.004 25);--surface:oklch(1 0 0);--surface-2:oklch(0.958 0.005 25);--surface-3:oklch(0.93 0.006 25);
-  --line:oklch(0.905 0.006 25);--line-strong:oklch(0.84 0.008 25);
-  --ink:oklch(0.23 0.012 25);--ink-2:oklch(0.43 0.012 25);
-  --brand:oklch(0.585 0.215 27);--action:oklch(0.52 0.2 27);--action-hover:oklch(0.47 0.19 27);
+  --bg:oklch(0.972 0.004 293);--surface:oklch(1 0 0);--surface-2:oklch(0.958 0.005 293);--surface-3:oklch(0.93 0.006 293);
+  --line:oklch(0.905 0.006 293);--line-strong:oklch(0.84 0.008 293);
+  --ink:oklch(0.23 0.012 293);--ink-2:oklch(0.43 0.012 293);
+  --brand:oklch(0.441 0.227 293);--action:oklch(0.441 0.227 293);--action-hover:oklch(0.39 0.2 293); /* ZEROGATEPAYKH purple (#6019c0, the logo); white text 8.8:1 */
   --ok:oklch(0.47 0.12 150);--ok-bg:oklch(0.95 0.04 150);
   --wait:oklch(0.47 0.1 70);--wait-bg:oklch(0.955 0.05 85);
   --err:oklch(0.48 0.18 27);--err-bg:oklch(0.958 0.025 25);
   --info:oklch(0.45 0.11 255);--info-bg:oklch(0.955 0.025 255);
-  --idle-bg:oklch(0.94 0.004 25);--focus:oklch(0.55 0.16 255);
-  --series-1:#2a78d6;--series-2:#eb6834;--series-3:#1baf7a;--series-4:#eda100;--grid:oklch(0.93 0.005 25);
+  --idle-bg:oklch(0.94 0.004 293);--focus:oklch(0.55 0.16 255);
+  --series-1:#2a78d6;--series-2:#eb6834;--series-3:#1baf7a;--series-4:#eda100;--grid:oklch(0.93 0.005 293);
   --r:12px;--r-sm:8px;
   --font:system-ui,-apple-system,"Segoe UI","Noto Sans Thai","Sukhumvit Set","Leelawadee UI","Noto Sans Khmer","Khmer Sangam MN","Khmer UI",Roboto,sans-serif;
   --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
@@ -149,7 +149,7 @@ p{margin:0}
 textarea.inp{padding:10px 12px;min-height:84px;resize:vertical;font-family:var(--mono);font-size:13px}
 select.inp{padding-right:28px}
 .inp:hover{border-color:var(--ink-2)}
-.inp::placeholder{color:oklch(0.5 0.01 25)}
+.inp::placeholder{color:oklch(0.5 0.01 293)}
 .inp[aria-invalid="true"]{border-color:var(--err)}
 .inp.code{font-size:24px;letter-spacing:.3em;text-align:center;font-variant-numeric:tabular-nums;font-weight:700}
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:end}
@@ -274,7 +274,7 @@ details>summary{cursor:pointer;color:var(--info);width:max-content}
 .secret-label{font-size:12.5px;color:var(--ink-2);font-weight:500}
 .secret-value{display:flex;gap:8px;align-items:center}
 .secret-value code{flex:1;min-width:0;font-family:var(--mono);font-size:14px;overflow-wrap:anywhere;user-select:all}
-pre.code{margin:0;padding:12px 14px;background:oklch(0.23 0.012 25);color:oklch(0.95 0.005 25);border-radius:var(--r-sm);font:13px/1.55 var(--mono);overflow:auto;white-space:pre}
+pre.code{margin:0;padding:12px 14px;background:oklch(0.23 0.012 293);color:oklch(0.95 0.005 293);border-radius:var(--r-sm);font:13px/1.55 var(--mono);overflow:auto;white-space:pre}
 
 /* ---------- dialog ---------- */
 dialog.modal{border:0;border-radius:var(--r);padding:0;width:min(560px,calc(100vw - 24px));max-height:calc(100dvh - 32px);background:var(--surface);color:var(--ink);
@@ -310,7 +310,7 @@ dialog.modal::backdrop{background:oklch(0.23 0.012 25 / .4)}
 .tip{position:absolute;z-index:var(--z-tooltip);pointer-events:none;background:var(--ink);color:#fff;border-radius:var(--r-sm);padding:8px 10px;
   font-size:13px;line-height:1.4;white-space:nowrap;transform:translate(-50%,calc(-100% - 10px));box-shadow:0 8px 24px oklch(0.23 0.012 25 / .2)}
 .tip b{display:block;font-size:15px}
-.tip span{color:oklch(0.85 0.005 25)}
+.tip span{color:oklch(0.85 0.005 293)}
 .tip .tip-row{display:flex;align-items:center;gap:6px}
 .chart-table{max-height:320px;overflow:auto;border:1px solid var(--line);border-radius:var(--r-sm)}
 .chart.is-loading svg{opacity:.5}
@@ -413,8 +413,8 @@ textarea.inp[name="reason"]{font-family:inherit;font-size:14px}
 
 /* ---------- API page ---------- */
 .codebox{position:relative;min-width:0}
-.codebox .codebox-copy{position:absolute;top:8px;right:8px;background:oklch(0.32 0.012 25);color:oklch(0.95 0.005 25);border-color:oklch(0.42 0.012 25)}
-.codebox .codebox-copy:hover{background:oklch(0.38 0.012 25)}
+.codebox .codebox-copy{position:absolute;top:8px;right:8px;background:oklch(0.32 0.012 293);color:oklch(0.95 0.005 293);border-color:oklch(0.42 0.012 293)}
+.codebox .codebox-copy:hover{background:oklch(0.38 0.012 293)}
 .codebox pre.code{padding-top:40px}
 .steps-list{margin:0;padding-left:22px;display:grid;gap:12px}
 .steps-list li{display:grid;gap:2px;font-size:14px}
