@@ -11,7 +11,7 @@ import { TelegramBotCollector, TelegramBotApi, telegramBotConfigProblem } from '
 import { TelegramGroupCreator, groupCreatorProblem } from './tg-system.js';
 import { PaymentIntents } from './intents.js';
 import { WebhookDispatcher } from './webhook.js';
-import { TelegramAlerts } from './alerts.js';
+import { TelegramAlerts, reviewRouter } from './alerts.js';
 import { createVault } from './security.js';
 import { AuditLog } from './audit.js';
 import { UserService } from './users.js';
@@ -90,6 +90,8 @@ const pipeline = new IngestPipeline({
 });
 
 const merchantName = async (id) => (id ? (await merchants.getRow(id).catch(() => null))?.name ?? null : null);
+// money that needs review: the platform chat, and the shop's own group (when that group gets notices)
+const routeReview = alerts ? reviewRouter({ alerts, merchants }) : null;
 
 // Payment requests (unique amount per ABA account + one-time KHQR) -> automatic matching, webhook, alerts
 const intentBell = new Doorbell();
@@ -113,7 +115,7 @@ const intents = new PaymentIntents({
     },
     onReview: (r) => {
       if (!alerts) return;
-      merchantName(r.transaction.merchant_id).then((name) => alerts.review({ ...r, merchantName: name }));
+      routeReview(r).catch((err) => logger.warn({ err: err.message }, 'review notice skipped'));
     },
   },
 });

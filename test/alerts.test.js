@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import pino from 'pino';
-import { TelegramAlerts } from '../src/alerts.js';
+import { TelegramAlerts, reviewRouter } from '../src/alerts.js';
 
 const intent = (n, amount = '1.19') => ({ order_ref: `#${n}`, currency: 'USD', amount: '1.20', pay_amount: amount, trx_id: `T${n}`, matched_by: 'auto' });
 
@@ -116,4 +116,45 @@ test('unreadable messages name the bank they came from; review reasons cover the
   assert.match(api.sent[3].text, /เลขบัญชีในแจ้งเตือนไม่ตรงกับ QR/);
   await alerts.review({ transaction: { amount: '0.10', currency: 'USD', trx_id: 'FT3' }, intent: null, reason: 'receiver_unknown', merchantName: 'Shop A' });
   assert.match(api.sent[4].text, /ไม่บอกชื่อหรือเลขบัญชีผู้รับ/);
+});
+
+// ---------- money that needs review: the shop is told in its own group ----------
+
+const fakeShops = ({ alerts = 1, chat = -1001 } = {}) => ({
+  getRow: async () => ({ name: 'Shop A' }),
+  accountRow: async () => ({ tg_chat_id: chat, tg_alerts: alerts }),
+});
+const tx = (trx) => ({ trx_id: trx, amount: '9.97', currency: 'USD', merchant_id: 3, account_id: 7, payer_name: 'SOK DARA', payer_account: '*123' });
+
+test('a payment that needs review is told to its shop\'s group with the reason; the platform chat skips those with no order', async () => {
+  const api = fakeApi();
+  const alerts = new TelegramAlerts({ api, platformChatId: '-100', logger });
+  const route = reviewRouter({ alerts, merchants: fakeShops() });
+  await route({ transaction: tx('T1'), intent: { order_ref: 'ORD-1' }, reason: 'double_payment' });
+  await route({ transaction: tx('T2'), intent: null, reason: 'no_order', platform: false });
+  const to = (chat) => api.sent.filter((m) => String(m.chat) === chat).map((m) => m.text);
+  assert.equal(to('-100').length, 1, 'the platform chat gets only the one with an order');
+  assert.match(to('-100')[0], /ร้าน: Shop A/);
+  const shop = to('-1001');
+  assert.equal(shop.length, 2);
+  assert.match(shop[0], /^⚠️ เงินเข้า \$9\.97 ยังไม่ได้ผูกกับ order\nจาก SOK DARA \(\*123\) · Trx T1\nสาเหตุ: order ORD-1 จ่ายไปแล้ว ลูกค้าอาจโอนซ้ำ\n/);
+  assert.match(shop[1], /สาเหตุ: ไม่มี order ที่ตรงกับยอดนี้/);
+});
+
+test('no notice in the group when its notices are off or the shop is suspended', async () => {
+  const api = fakeApi();
+  const off = reviewRouter({ alerts: new TelegramAlerts({ api, platformChatId: '', logger }), merchants: fakeShops({ alerts: 0 }) });
+  await off({ transaction: tx('T3'), intent: null, reason: 'late_payment' });
+  const muted = new TelegramAlerts({ api, platformChatId: '', logger, isMuted: async () => true });
+  await reviewRouter({ alerts: muted, merchants: fakeShops() })({ transaction: tx('T4'), intent: null, reason: 'late_payment' });
+  assert.equal(api.sent.length, 0);
+});
+
+test('a paid notice says when the money came after the QR expired', async () => {
+  const api = fakeApi();
+  const alerts = new TelegramAlerts({ api, platformChatId: null, logger, batchMs: 10 });
+  alerts.paid('-1001', { ...intent(9), matched_by: 'late' }, { payer_name: 'SOK DARA' });
+  await delay(40);
+  await alerts.flush();
+  assert.match(api.sent[0].text, /Trx T9 · จ่ายหลัง QR หมดอายุ/);
 });

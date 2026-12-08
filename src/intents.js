@@ -56,7 +56,7 @@ export class PaymentIntents {
     this.t = tables;
     this.tz = tzOffsetMinutes;
     this.s = {
-      ttlSec: 600, maxTtlSec: 1800, slots: 10, direction: 'down', graceSec: 180,
+      ttlSec: 600, maxTtlSec: 1800, slots: 10, direction: 'down', graceSec: 180, lateMatchMin: 30,
       maxPendingPerCustomer: 3, maxRenewals: 5, reviewAfterSec: 20, alertAllUnmatched: false,
       ...settings,
     };
@@ -103,8 +103,9 @@ export class PaymentIntents {
   async runOnce() {
     await this.expireStale();
     const matched = await this.matchPending();
+    const late = await this.matchLate();
     await this.reviewUnmatched();
-    return matched;
+    return matched + late;
   }
 
   // ---------- create / read / renew ----------
@@ -518,6 +519,38 @@ export class PaymentIntents {
   }
 
   /** Payments that stayed unlinked: report the ones that look related to an order, plus anything suspicious. */
+  /**
+   * A payment for an expired request (its QR timed out while the customer was paying, or the notification came late)
+   * still pays it — up to lateMatchMin minutes after the expiry, and only when no other request of that account had
+   * the same amount in that time, so it cannot be anybody else's. A cancelled request is never paid this way (the
+   * shop cancelled it on purpose); anything doubtful stays for review.
+   */
+  async matchLate() {
+    const lateMin = Number(this.s.lateMatchMin) || 0;
+    if (lateMin <= 0) return 0;
+    const windowSec = this.s.maxTtlSec + lateMin * 60;
+    const pairs = await this.pool.query(
+      `SELECT i.id AS intent_id, t.trx_id
+         FROM ${this.t.tx} t
+         JOIN ${this.t.intents} i
+           ON i.account_id = t.account_id AND i.currency = t.currency AND i.pay_amount = t.amount AND i.status = 'expired'
+          AND i.created_at <= t.received_at + INTERVAL ${CLOCK_SKEW_SEC} SECOND
+          AND t.received_at <= i.expires_at + INTERVAL ? MINUTE
+        WHERE t.claimed_at IS NULL AND t.account_id IS NOT NULL AND t.review_flag IS NULL
+          AND t.received_at >= NOW(3) - INTERVAL ? SECOND
+          AND NOT EXISTS (SELECT 1 FROM ${this.t.intents} o
+                           WHERE o.account_id = i.account_id AND o.currency = i.currency AND o.pay_amount = i.pay_amount AND o.id <> i.id
+                             AND o.created_at BETWEEN t.received_at - INTERVAL ? SECOND AND t.received_at + INTERVAL ${CLOCK_SKEW_SEC} SECOND)
+        ORDER BY t.id`,
+      [lateMin, windowSec, windowSec],
+    );
+    let linked = 0;
+    for (const p of pairs) {
+      if (await this.#link(p.intent_id, p.trx_id, 'late', ['expired'])) linked++;
+    }
+    return linked;
+  }
+
   async reviewUnmatched() {
     const rows = await this.pool.query(
       `SELECT trx_id, merchant_id, account_id, amount, currency, payer_name, payer_account, merchant, review_flag, received_at
@@ -533,11 +566,14 @@ export class PaymentIntents {
       this.#reviewed.add(tx.trx_id);
       let reason = null;
       let intent = null;
+      let platform = true;
       if (tx.account_id == null) reason = 'unrouted';
       else if (tx.review_flag) reason = tx.review_flag;
       else {
         const near = await this.#nearestIntent(tx);
-        if (!near && !this.s.alertAllUnmatched) continue; // most likely a walk-in payment with the static QR
+        // no order near it: most likely a transfer straight to the account. The shop hears of it in its group; the
+        // platform chat only with ALERT_ALL_UNMATCHED.
+        if (!near) platform = this.s.alertAllUnmatched;
         intent = near ? this.toDto(near) : null;
         reason = 'no_order';
         if (intent) {
@@ -550,7 +586,7 @@ export class PaymentIntents {
       const transaction = { ...tx, received_at: dbTimeToIso(tx.received_at, this.tz) };
       this.log.warn({ trxId: tx.trx_id, merchantId: tx.merchant_id, amount: tx.amount, order: intent?.order_ref, reason }, 'payment needs review');
       try {
-        this.hooks.onReview({ transaction, intent, reason });
+        this.hooks.onReview({ transaction, intent, reason, platform });
       } catch (err) {
         this.log.error({ err }, 'onReview hook failed');
       }

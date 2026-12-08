@@ -110,3 +110,8 @@ test('looksLikeAba / normalizeAmount helpers', () => {
   assert.equal(normalizeAmount('1.230'), '1.23');
   assert.equal(normalizeAmount('abc'), null);
 });
+
+test('ABA\'s "linked to this Telegram group" notice is not a payment and is dropped quietly', () => {
+  const text = '🎉 Congratulations! You\'ve successfully linked TEST SHOP to this Telegram group. All ABA Pay payment notifications will appear here. Thank you for choosing ABA Bank!';
+  assert.deepEqual(parseAbaMessage(text), { ok: false, reason: 'notice', ignore: true });
+});

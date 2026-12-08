@@ -3548,7 +3548,7 @@ const HOOK_STATE = {
   pending: [tk('กำลังแจ้งเว็บไซต์'), 'wait'],
   failed: [tk('แจ้งเว็บไซต์ไม่สำเร็จ'), 'err'],
 };
-const MATCHED_BY = { auto: tk('จับคู่อัตโนมัติ'), manual: tk('ผูกด้วยมือ') };
+const MATCHED_BY = { auto: tk('จับคู่อัตโนมัติ'), manual: tk('ผูกด้วยมือ'), late: tk('จับคู่อัตโนมัติ (จ่ายหลัง QR หมดอายุ)') };
 /** Webhook state as text, with ⚠ when the website could not be told. */
 const hookText = (p) => {
   const hook = HOOK_STATE[p.webhook_status];
@@ -3895,7 +3895,7 @@ function accountBlock(ctx, a, { manage, pairing, reload }) {
   const controls = manage ? h('div', { class: 'actions' },
     h('label', { class: 'check' },
       h('input', { type: 'checkbox', checked: a.telegram.alerts, on: { change: (e) => action(() => api(`${ctx.base}/accounts/${a.id}`, { method: 'PATCH', body: { tg_alerts: e.target.checked } }), t('บันทึกแล้ว')) } }),
-      h('span', { text: t('แจ้งในกลุ่มเมื่อ order ชำระแล้ว') })),
+      h('span', { text: t('แจ้งในกลุ่ม: order ที่ชำระแล้ว และเงินเข้าที่ต้องตรวจ') })),
     h('span', { class: 'spacer' }),
     h('button', { class: 'btn sm', type: 'button', on: { click: () => renameAccount(ctx, a, reload) } }, t('เปลี่ยนชื่อ')),
     h('button', { class: 'btn sm', type: 'button', on: { click: () => replaceQrDialog(ctx, a, reload) } }, t('เปลี่ยน QR')),

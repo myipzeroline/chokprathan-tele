@@ -67,6 +67,9 @@ export const config = {
     slots: int('INTENT_SLOTS', 10),
     direction: ['up', 'both'].includes(str('INTENT_AMOUNT_DIRECTION', 'down')) ? str('INTENT_AMOUNT_DIRECTION') : 'down',
     graceSec: int('INTENT_MATCH_GRACE_SEC', 180),
+    // a payment up to this many minutes after its QR expired still pays that order, when no other order had that
+    // amount in the meantime (0 = never: every late payment waits for review)
+    lateMatchMin: int('INTENT_LATE_MATCH_MIN', 30),
     maxPendingPerCustomer: int('INTENT_MAX_PENDING_PER_CUSTOMER', 3),
     alertAllUnmatched: bool('ALERT_ALL_UNMATCHED', false),
   },

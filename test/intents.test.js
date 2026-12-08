@@ -138,15 +138,61 @@ test('wrong amount is not linked but reported; staff can link it by hand with fo
     (err) => err.statusCode === 404 && err.code === 'transaction_not_found');
 });
 
-test('late payment after expiry (+grace) is not linked and is reported', async (t) => {
+test('a payment more than 30 minutes after its QR expired is not linked and is reported', async (t) => {
   if (!dbOk) return t.skip();
   const i = await create(A, { order_ref: 'expired-1', amount: '6.00' });
-  await P.pool.query(`UPDATE ${P.tables.intents} SET created_at = NOW(3) - INTERVAL 20 MINUTE, expires_at = NOW(3) - INTERVAL 10 MINUTE WHERE public_id = ?`, [i.id]);
+  await P.pool.query(`UPDATE ${P.tables.intents} SET created_at = NOW(3) - INTERVAL 50 MINUTE, expires_at = NOW(3) - INTERVAL 40 MINUTE WHERE public_id = ?`, [i.id]);
   await P.intents.runOnce();
   const { trx } = await P.notify(A.acct.chatId, { amount: i.pay_amount });
   await P.intents.runOnce();
   assert.equal(await statusOf(A, 'expired-1'), 'expired');
   assert.ok(P.reviews.some((r) => r.transaction.trx_id === trx && r.reason === 'late_payment'));
+});
+
+test('a payment soon after its QR expired pays that order, when no other order had that amount meanwhile', async (t) => {
+  if (!dbOk) return t.skip();
+  const i = await create(A, { order_ref: 'late-ok', amount: '6.10' });
+  await P.pool.query(`UPDATE ${P.tables.intents} SET created_at = NOW(3) - INTERVAL 20 MINUTE, expires_at = NOW(3) - INTERVAL 10 MINUTE WHERE public_id = ?`, [i.id]);
+  await P.intents.runOnce(); // expired, its amount given back
+  const { trx } = await P.notify(A.acct.chatId, { amount: i.pay_amount });
+  await P.intents.runOnce();
+  const after = await P.intents.getByPublicId(A.m.id, i.id);
+  assert.deepEqual([after.status, after.trx_id, after.matched_by], ['paid', trx, 'late']);
+  const [row] = await P.pool.query(`SELECT webhook_event, webhook_status FROM ${P.tables.intents} WHERE public_id = ?`, [i.id]);
+  assert.equal(row.webhook_event, 'payment.paid');
+  assert.ok(!P.reviews.some((r) => r.transaction.trx_id === trx), 'nothing left to review');
+});
+
+test('a late payment is left for review when another order had the same amount meanwhile, or the order was cancelled', async (t) => {
+  if (!dbOk) return t.skip();
+  const first = await create(A, { order_ref: 'late-a', amount: '6.20' });
+  await P.pool.query(`UPDATE ${P.tables.intents} SET created_at = NOW(3) - INTERVAL 25 MINUTE, expires_at = NOW(3) - INTERVAL 15 MINUTE WHERE public_id = ?`, [first.id]);
+  await P.intents.runOnce(); // its amount is free again...
+  const second = await create(A, { order_ref: 'late-b', amount: '6.20' }); // ...and goes to this order
+  assert.equal(second.pay_amount, first.pay_amount);
+  await P.pool.query(`UPDATE ${P.tables.intents} SET created_at = NOW(3) - INTERVAL 14 MINUTE, expires_at = NOW(3) - INTERVAL 4 MINUTE WHERE public_id = ?`, [second.id]);
+  await P.intents.runOnce();
+  const { trx } = await P.notify(A.acct.chatId, { amount: first.pay_amount });
+  await P.intents.runOnce();
+  assert.deepEqual([await statusOf(A, 'late-a'), await statusOf(A, 'late-b')], ['expired', 'expired'], 'two orders could own it: no guess');
+  assert.ok(P.reviews.some((r) => r.transaction.trx_id === trx && r.reason === 'late_payment'));
+
+  const gone = await create(A, { order_ref: 'late-cancelled', amount: '6.30' });
+  await P.intents.cancel(A.m.id, 'late-cancelled');
+  await P.pool.query(`UPDATE ${P.tables.intents} SET created_at = NOW(3) - INTERVAL 20 MINUTE, expires_at = NOW(3) - INTERVAL 10 MINUTE WHERE public_id = ?`, [gone.id]);
+  await P.intents.runOnce();
+  await P.notify(A.acct.chatId, { amount: gone.pay_amount });
+  await P.intents.runOnce();
+  assert.equal(await statusOf(A, 'late-cancelled'), 'cancelled', 'a cancelled order stays cancelled');
+});
+
+test('a payment with no order near it is told to the shop, not to the platform chat (unless ALERT_ALL_UNMATCHED)', async (t) => {
+  if (!dbOk) return t.skip();
+  const { trx } = await P.notify(A.acct.chatId, { amount: '777.77' });
+  await P.intents.runOnce();
+  const r = P.reviews.find((x) => x.transaction.trx_id === trx);
+  assert.ok(r, 'the review hook hears about it');
+  assert.deepEqual([r.reason, r.intent, r.platform], ['no_order', null, false]);
 });
 
 test('paying an already paid order twice: the second payment stays unlinked and is reported', async (t) => {

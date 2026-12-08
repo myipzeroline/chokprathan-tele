@@ -16,6 +16,34 @@ const REASONS = {
   receiver_unknown: 'แจ้งเตือนไม่บอกชื่อหรือเลขบัญชีผู้รับ ตรวจในแอปธนาคารก่อนว่าเงินเข้าบัญชีร้านจริง (ไม่จับคู่อัตโนมัติ)',
 };
 
+/** The reason as the shop's staff read it in their group (with the order it is about); other reasons as above. */
+const SHOP_REASONS = {
+  double_payment: (ref) => `order ${ref} จ่ายไปแล้ว ลูกค้าอาจโอนซ้ำ`,
+  late_payment: (ref) => `จ่ายหลัง QR ของ order ${ref} หมดอายุหรือถูกยกเลิก`,
+  paid_full_price: (ref) => `ลูกค้าโอนราคาเต็ม ไม่ใช่ยอดใน QR ของ order ${ref}`,
+  amount_mismatch: (ref) => `ยอดไม่ตรงกับ order ${ref}`,
+  paid_before_order: (ref) => `เงินเข้าก่อนสร้าง order ${ref}`,
+  no_order: () => 'ไม่มี order ที่ตรงกับยอดนี้ (ลูกค้าอาจโอนตรงเข้าบัญชี)',
+};
+
+/**
+ * Where a payment that needs review is told: the platform chat (unless the matcher marked it platform: false), and
+ * the Telegram group of the account the money went into when that group gets notices (tg_alerts) and the shop is
+ * not suspended — the shop knows its customers and can link it in the console.
+ */
+export function reviewRouter({ alerts, merchants }) {
+  return async (r) => {
+    const tx = r.transaction;
+    if (r.platform !== false) {
+      const merchantName = tx.merchant_id ? (await merchants.getRow(tx.merchant_id).catch(() => null))?.name ?? null : null;
+      await alerts.review({ ...r, merchantName });
+    }
+    if (tx.account_id == null) return;
+    const account = await merchants.accountRow(tx.account_id, tx.merchant_id).catch(() => null);
+    if (account?.tg_chat_id != null && account.tg_alerts) await alerts.reviewShop(String(account.tg_chat_id), r);
+  };
+}
+
 /**
  * Telegram messages: "paid" notices go to each account's own group (merchant staff), everything that needs
  * a decision goes to the platform admin chat (TG_ALERT_CHAT_ID). One queue per chat; Telegram lets a bot
@@ -139,8 +167,20 @@ export class TelegramAlerts {
       `✅ ชำระแล้ว: order ${intent.order_ref}`,
       `${formatMoney(intent.pay_amount, intent.currency)} (ราคา ${formatMoney(intent.amount, intent.currency)})`,
       tx ? `จาก ${tx.payer_name ?? '-'} ${tx.payer_account ? `(${tx.payer_account})` : ''}`.trim() : null,
-      `Trx ${intent.trx_id}${intent.matched_by === 'manual' ? ' · จับคู่ด้วยมือ' : ''}`,
+      `Trx ${intent.trx_id}${{ manual: ' · จับคู่ด้วยมือ', late: ' · จ่ายหลัง QR หมดอายุ' }[intent.matched_by] ?? ''}`,
     ].filter(Boolean).join('\n');
+  }
+
+  /** The shop's own group: money that came in but is not linked to an order yet, and why. */
+  async reviewShop(chatId, { transaction: tx, intent, reason }) {
+    if (!chatId || (await this.#muted(tx?.merchant_id))) return undefined;
+    const why = SHOP_REASONS[reason] && (intent || reason === 'no_order') ? SHOP_REASONS[reason](intent?.order_ref) : REASONS[reason] ?? reason;
+    return this.send(String(chatId), [
+      `⚠️ เงินเข้า ${formatMoney(tx.amount, tx.currency)} ยังไม่ได้ผูกกับ order`,
+      `จาก ${tx.payer_name ?? '-'}${tx.payer_account ? ` (${tx.payer_account})` : ''} · Trx ${tx.trx_id}`,
+      `สาเหตุ: ${why}`,
+      'ตรวจและผูกได้ในหน้า เงินเข้า > ต้องตรวจ',
+    ].join('\n'));
   }
 
   async review({ transaction: tx, intent, reason, merchantName = null }) {

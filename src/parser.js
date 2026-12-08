@@ -88,6 +88,8 @@ function buildPaidAt(m, receivedAt, tzOffsetMinutes) {
  */
 export function parseAbaMessage(text, { receivedAt = new Date(), tzOffsetMinutes = 420 } = {}) {
   const t = normalizeText(text);
+  // ABA's own notice when an account is linked to the group: not a payment, nothing to review
+  if (/\bsuccessfully linked\b.*\bto this Telegram group\b/i.test(t)) return { ok: false, reason: 'notice', ignore: true };
 
   const am = AMOUNT_RE.exec(t);
   if (!am) return { ok: false, reason: 'not_a_payment' };
