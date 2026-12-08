@@ -102,3 +102,18 @@ test('a suspended shop gets no Telegram messages; payments without a shop still 
   ]);
   assert.match(api.sent.find((m) => m.text.startsWith('⚠️')).text, /Trx U1/);
 });
+
+test('unreadable messages name the bank they came from; review reasons cover the bank checks', async () => {
+  const api = fakeApi();
+  const alerts = new TelegramAlerts({ api, platformChatId: '-100', logger });
+  await alerts.unparsed({ reason: 'not_a_payment', text: 'Member sent 1/ A/B on 12-Sep-2022 at 18:40:31/FT22213H2KSC', bank: 'WOORI' });
+  await alerts.unparsed({ reason: 'not_a_payment', text: 'Welcome to ABA notifications' });
+  await alerts.review({ transaction: { amount: '0.10', currency: 'USD', trx_id: 'FT1' }, intent: null, reason: 'bank_mismatch', merchantName: 'Shop A' });
+  await alerts.review({ transaction: { amount: '0.10', currency: 'USD', trx_id: 'FT2' }, intent: null, reason: 'account_mismatch', merchantName: 'Shop A' });
+  assert.match(api.sent[0].text, /^❗ อ่านข้อความจาก Woori ไม่ออก \(not_a_payment\) ถูกเก็บใน aba_unparsed/);
+  assert.match(api.sent[1].text, /^❗ อ่านข้อความจาก ABA ไม่ออก/);
+  assert.match(api.sent[2].text, /บอทของธนาคารอื่น/);
+  assert.match(api.sent[3].text, /เลขบัญชีในแจ้งเตือนไม่ตรงกับ QR/);
+  await alerts.review({ transaction: { amount: '0.10', currency: 'USD', trx_id: 'FT3' }, intent: null, reason: 'receiver_unknown', merchantName: 'Shop A' });
+  assert.match(api.sent[4].text, /ไม่บอกชื่อหรือเลขบัญชีผู้รับ/);
+});

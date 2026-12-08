@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { parseAbaMessage } from './parser.js';
+import { parseWooriMessage } from './parser-woori.js';
 
 /** Insertion-ordered set with a size cap (oldest keys are evicted first). */
 class LruSet {
@@ -19,6 +20,21 @@ class LruSet {
 
 const sha1 = (s) => crypto.createHash('sha1').update(s).digest('hex');
 const nameKey = (s) => String(s ?? '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
+const PARSERS = { ABA: parseAbaMessage, WOORI: parseWooriMessage };
+
+/**
+ * Why a payment must never be matched automatically (null = it may be): the message came from another bank's bot than
+ * the account's, it is a Woori payment that names neither the receiver nor the receiving account (nothing ties it to
+ * this account: Woori lets a customer send alerts to any group id), it names a receiving account that is not in the
+ * account's QR, or it names another shop. Bank first.
+ */
+function reviewFlagOf(tx, { bank, expectedBank, expectedAccounts, expectedName }) {
+  if (expectedBank && bank !== expectedBank) return 'bank_mismatch';
+  if (bank === 'WOORI' && expectedBank && !tx.merchant && !tx.receiverAccount) return 'receiver_unknown';
+  if (tx.receiverAccount && expectedAccounts?.length && !expectedAccounts.includes(tx.receiverAccount)) return 'account_mismatch';
+  if (expectedName && tx.merchant && nameKey(tx.merchant) !== nameKey(expectedName)) return 'merchant_mismatch';
+  return null;
+}
 
 /**
  * parse -> de-duplicate -> group-commit into MariaDB -> ring the doorbell.
@@ -61,25 +77,39 @@ export class IngestPipeline {
   /**
    * Resolves only after the message is durably stored (or recognised as a duplicate).
    * @param {{text: string, receivedAt?: Date, source: string, tgChatId?: string|null, tgMessageId?: number|null,
-   *   merchantId?: number|null, accountId?: number|null, expectedName?: string|null}} msg
-   *   expectedName: the merchant name in the account's KHQR. A notification printed for another merchant name
-   *   is stored but flagged, so it can never be matched to this account's orders by mistake.
+   *   merchantId?: number|null, accountId?: number|null, expectedName?: string|null, bank?: 'ABA'|'WOORI',
+   *   expectedBank?: string|null, expectedAccounts?: string[]|null}} msg
+   *   bank: whose bot sent it (picks the parser). expectedBank / expectedAccounts / expectedName: the bank, the account
+   *   numbers and the merchant name of the account's KHQR. A payment from another bank's bot, into another account or
+   *   printed for another name is stored but flagged, so it can never be matched to this account's orders by mistake.
+   *   Messages the bank's parser drops (Woori notices, money going out) resolve as 'ignored' and are not stored.
    */
-  submit({ text, receivedAt = new Date(), source, tgChatId = null, tgMessageId = null, merchantId = null, accountId = null, expectedName = null }) {
+  submit({
+    text, receivedAt = new Date(), source, tgChatId = null, tgMessageId = null, merchantId = null, accountId = null,
+    expectedName = null, bank = 'ABA', expectedBank = null, expectedAccounts = null,
+  }) {
     this.stats.received++;
     const rawText = String(text ?? '').trim();
     if (!rawText) return Promise.resolve({ status: 'ignored', reason: 'empty' });
     if (this.#closed) return Promise.reject(new Error('pipeline is shutting down'));
 
-    const parsed = parseAbaMessage(rawText, { receivedAt, tzOffsetMinutes: this.tz });
+    const parse = PARSERS[bank] ?? parseAbaMessage;
+    const parsed = parse(rawText, { receivedAt, tzOffsetMinutes: this.tz });
+    const drop = (reason) => {
+      this.log.info({ reason, bank, source, tgChatId, tgMessageId, text: rawText.slice(0, 300) }, 'bank message dropped: not money coming in');
+      return Promise.resolve({ status: 'ignored', reason });
+    };
+    if (!parsed.ok && parsed.ignore) return drop(parsed.reason); // Woori: money going out, the bot's own notices
+    // paid BY one of the account's own numbers: the shop's money going out (or between its own accounts), never money in
+    if (parsed.ok && parsed.tx.payerAccount && expectedAccounts?.includes(parsed.tx.payerAccount)) return drop('own_account');
     let item;
     if (parsed.ok) {
-      const reviewFlag = expectedName && parsed.tx.merchant && nameKey(parsed.tx.merchant) !== nameKey(expectedName)
-        ? 'merchant_mismatch' : null;
+      const { receiverAccount: _r, ...tx } = parsed.tx;
+      const reviewFlag = reviewFlagOf(parsed.tx, { bank, expectedBank, expectedAccounts, expectedName });
       item = {
         kind: 'tx',
-        key: `t:${parsed.tx.trxId}`,
-        row: { ...parsed.tx, receivedAt, source, tgChatId, tgMessageId, rawText, merchantId, accountId, reviewFlag },
+        key: `t:${tx.trxId}`,
+        row: { ...tx, bank, receivedAt, source, tgChatId, tgMessageId, rawText, merchantId, accountId, reviewFlag },
       };
     } else {
       const sourceKey = tgChatId != null ? `tg:${tgChatId}:${tgMessageId}` : `${source}:${sha1(rawText)}`;
@@ -87,7 +117,7 @@ export class IngestPipeline {
         kind: 'unparsed',
         key: `u:${sourceKey}`,
         reason: parsed.reason,
-        row: { source, sourceKey, tgChatId, tgMessageId, rawText, receivedAt, merchantId, accountId },
+        row: { source, sourceKey, tgChatId, tgMessageId, rawText, receivedAt, merchantId, accountId, bank },
       };
     }
 
@@ -151,16 +181,16 @@ export class IngestPipeline {
       let result;
       if (item.kind === 'tx' && newIds.has(item.row.trxId)) {
         fresh++;
-        const { trxId, amount, currency, payerName, source, merchantId, accountId, reviewFlag } = item.row;
+        const { trxId, amount, currency, payerName, source, merchantId, accountId, reviewFlag, bank } = item.row;
         result = { status: 'inserted', id: newIds.get(trxId), trxId, merchantId, accountId, reviewFlag };
-        this.log.info({ id: result.id, trxId, amount, currency, payer: payerName, source, merchantId, accountId, reviewFlag }, 'new transaction');
+        this.log.info({ id: result.id, trxId, bank, amount, currency, payer: payerName, source, merchantId, accountId, reviewFlag }, 'new transaction');
       } else if (item.kind === 'unparsed' && newUnparsed.has(item.row.sourceKey)) {
         this.stats.unparsed++;
         result = { status: 'unparsed', reason: item.reason };
-        this.log.warn({ reason: item.reason, source: item.row.source, text: item.row.rawText.slice(0, 300) },
-          'message not recognised as an ABA payment; stored in aba_unparsed');
+        this.log.warn({ reason: item.reason, bank: item.row.bank, source: item.row.source, text: item.row.rawText.slice(0, 300) },
+          'message not recognised as a bank payment; stored in aba_unparsed');
         try {
-          this.onUnparsed({ reason: item.reason, source: item.row.source, text: item.row.rawText });
+          this.onUnparsed({ reason: item.reason, source: item.row.source, text: item.row.rawText, bank: item.row.bank });
         } catch (err) {
           this.log.error({ err }, 'onUnparsed hook failed');
         }

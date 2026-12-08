@@ -9,18 +9,27 @@ const ABA_BOT = 777000;
 const STAFF = 888000;
 const TOKEN = '123456:SECRET-TOKEN';
 const abaText = (id) => `$1.00 paid by A B (*001) on Nov 30, 05:02 PM via ABA PAY at SHOP. Trx. ID: ${id}, APV: 1.`;
+// Woori Bank: its alert bot, two groups linked to Woori accounts, and its live alert format
+const WOORI_BOT = 555000;
+const WCHAT = -1004440001111;
+const WCHAT2 = -1004440002222;
+const wooriText = (id) => `USD 0.10 is paid via QR Scan by /A B/Wing Bank (Cambodia) Plc to TEST SHOP on 07-Dec-2026 at 20:26:23/FT2634100${id}`;
+const WOORI_GREETING = 'Hello! This is Woori WON Bot by Woori Bank. Below is your Telegram Group ID. Your Telegram Group ID: -1004440002222';
 
 let nextUpdateId = 500;
-const upd = ({ id, chat = CHAT, from = ABA_BOT, text = abaText(id), fwd = false, type = 'supergroup', joined = null }) => ({
+const upd = ({
+  id, chat = CHAT, from = ABA_BOT, text = abaText(id), fwd = false, type = 'supergroup', joined = null,
+  username = null, isBot = from === ABA_BOT || from === WOORI_BOT,
+}) => ({
   update_id: nextUpdateId++,
   message: {
     message_id: id,
     date: 1796000000 + id,
     chat: { id: chat, type, title: 'BOU BIBI' },
-    from: { id: from, is_bot: from === ABA_BOT, first_name: 'x' },
+    from: { id: from, is_bot: isBot, first_name: 'x', ...(username ? { username } : {}) },
     ...(text === null ? {} : { text }),
     ...(fwd ? { forward_origin: { type: 'user', date: 1, sender_user: { id: 5 } } } : {}),
-    ...(joined ? { new_chat_members: joined.map((uid) => ({ id: uid, is_bot: true, first_name: 'b' })) } : {}),
+    ...(joined ? { new_chat_members: joined.map((m) => (typeof m === 'object' ? { is_bot: true, first_name: 'b', ...m } : { id: m, is_bot: true, first_name: 'b' })) } : {}),
   },
 });
 
@@ -91,8 +100,13 @@ const until = async (cond, ms = 3000) => {
   }
 };
 
-/** Stand-in for MerchantService: which group belongs to which ABA account. */
-function fakeMerchants(links = { [String(CHAT)]: { accountId: 7, merchantId: 3, khqrName: 'BOU BIBI', status: 'active' } }) {
+/** Stand-in for MerchantService: which group belongs to which account (no bank = an ABA account, as before Woori). */
+const WOORI_LINK = { merchantId: 3, khqrName: 'TEST SHOP', status: 'active', bank: 'WOORI', accountNumbers: ['11112222', '11113333'] };
+function fakeMerchants(links = {
+  [String(CHAT)]: { accountId: 7, merchantId: 3, khqrName: 'BOU BIBI', status: 'active' },
+  [String(WCHAT)]: { accountId: 8, ...WOORI_LINK },
+  [String(WCHAT2)]: { accountId: 12, ...WOORI_LINK },
+}) {
   const calls = [];
   return {
     calls,
@@ -102,6 +116,10 @@ function fakeMerchants(links = { [String(CHAT)]: { accountId: 7, merchantId: 3, 
     },
     async pairChat(code, { chatId, title }) {
       calls.push(['pair', code, chatId, title]);
+      if (String(code).toUpperCase() === 'WOOR-2345') {
+        links[chatId] = { accountId: 10, merchantId: 4, khqrName: 'TEST SHOP', status: 'waiting_aba', bank: 'WOORI', accountNumbers: ['11112222'] };
+        return { id: 10, merchant_id: 4, bank: 'WOORI', label: 'Woori', khqr_name: 'TEST SHOP', aba_connected_at: null };
+      }
       if (String(code).toUpperCase() !== 'ABCD-2345') throw Object.assign(new Error('รหัสไม่ถูกต้องหรือหมดอายุ'), { statusCode: 404 });
       links[chatId] = { accountId: 9, merchantId: 4, khqrName: 'SHOP TWO', status: 'waiting_aba' };
       return { id: 9, merchant_id: 4, label: 'Main', khqr_name: 'SHOP TWO', aba_connected_at: null };
@@ -116,8 +134,8 @@ function fakeMerchants(links = { [String(CHAT)]: { accountId: 7, merchantId: 3, 
   };
 }
 
-const makeCollector = ({ tg, pipeline, logger = captureLogger(), senderIds = [String(ABA_BOT)], merchants = fakeMerchants() }) =>
-  new TelegramBotCollector({ config: { tg: { botToken: TOKEN, senderIds } }, pipeline, merchants, logger, api: tg.api });
+const makeCollector = ({ tg, pipeline, logger = captureLogger(), senderIds = [String(ABA_BOT)], wooriSenderIds = [String(WOORI_BOT)], merchants = fakeMerchants() }) =>
+  new TelegramBotCollector({ config: { tg: { botToken: TOKEN, senderIds, wooriSenderIds } }, pipeline, merchants, logger, api: tg.api });
 const replies = (tg) => tg.calls.filter((c) => c.method === 'sendMessage').map((c) => [String(c.params.chat_id), c.params.text]);
 
 test('ABA messages are stored for the account linked to the group; confirmed only after storing', async () => {
@@ -141,7 +159,7 @@ test('ABA messages are stored for the account linked to the group; confirmed onl
   assert.deepEqual(pipeline.submitted.map((m) => m.tgMessageId), [1, 7]);
   assert.deepEqual(pipeline.submitted[0], {
     text: abaText(1), receivedAt: new Date((1796000000 + 1) * 1000), source: 'telegram_bot', tgChatId: String(CHAT), tgMessageId: 1,
-    merchantId: 3, accountId: 7, expectedName: 'BOU BIBI',
+    merchantId: 3, accountId: 7, expectedName: 'BOU BIBI', bank: 'ABA', expectedBank: 'ABA', expectedAccounts: null,
   });
   const confirm = events.findIndex((e) => /^getUpdates:\d+$/.test(e));
   assert.equal(events[confirm], `getUpdates:${updates.at(-1).update_id + 1}`);
@@ -325,4 +343,94 @@ test('a private "/start CODE" links the superadmin\'s fee report chat; other pri
     [String(ME), '✅ เชื่อมแล้ว บอทจะส่งรายงานค่าธรรมเนียมรายวันและรายเดือนให้ที่แชตนี้ทุกวันเวลา 09:00'],
     [String(ME), '❌ ลิงก์นี้หมดอายุหรือใช้ไปแล้ว สร้างลิงก์ใหม่ในหน้าค่าธรรมเนียมของ console'],
   ]);
+});
+
+// ---------- Woori Bank ----------
+
+/** Runs the collector over the updates until Telegram has nothing left for it. */
+async function run(updates, opts = {}) {
+  const tg = fakeTelegram({ updates });
+  const pipeline = fakePipeline([]);
+  const merchants = opts.merchants ?? fakeMerchants();
+  const logger = captureLogger();
+  const collector = makeCollector({ tg, pipeline, merchants, logger, ...opts });
+  await collector.start();
+  await until(() => tg.pending().length === 0);
+  await collector.stop();
+  return { tg, pipeline, merchants, logger, collector };
+}
+const warnings = (logger) => logger.lines.filter(([lvl]) => lvl === 'warn').map((l) => l.slice(1).map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' '));
+
+test('Woori alerts from the Woori bot go to the Woori account as WOORI', async () => {
+  const { pipeline, merchants } = await run([upd({ id: 60, chat: WCHAT, from: WOORI_BOT, text: wooriText(60) })]);
+  assert.equal(pipeline.submitted.length, 1);
+  const m = pipeline.submitted[0];
+  assert.deepEqual([m.bank, m.expectedBank, m.expectedAccounts, m.accountId, m.expectedName], ['WOORI', 'WOORI', ['11112222', '11113333'], 8, 'TEST SHOP']);
+  assert.ok(merchants.calls.some(([k, chat]) => k === 'connected' && chat === String(WCHAT)));
+});
+
+test('until its id is pinned, the Woori bot is known by its username (and its id is logged once)', async () => {
+  const { pipeline, logger } = await run([
+    upd({ id: 61, chat: WCHAT, from: WOORI_BOT, username: 'woori_won_alert_bot', text: wooriText(61) }),
+    upd({ id: 62, chat: WCHAT, from: WOORI_BOT, username: 'Woori_WON_Alert_bot', text: wooriText(62) }),
+    upd({ id: 63, chat: WCHAT, from: 555001, username: 'Woori_WON_Alert_bot', isBot: false, text: wooriText(63) }), // a person: impossible name, still no
+    upd({ id: 64, chat: WCHAT, from: 555002, username: 'Woori_WON_Alert_bot2', isBot: true, text: wooriText(64) }), // a bot with a near-miss name
+  ], { wooriSenderIds: [] });
+  assert.deepEqual(pipeline.submitted.map((m) => [m.tgMessageId, m.bank]), [[61, 'WOORI'], [62, 'WOORI']]);
+  assert.equal(warnings(logger).filter((w) => w.includes('TG_WOORI_SENDER_IDS=555000')).length, 1);
+});
+
+test('pinned id: another bot using the Woori name is not trusted', async () => {
+  const { pipeline, logger, collector } = await run([
+    upd({ id: 65, chat: WCHAT, from: WOORI_BOT, username: 'Woori_WON_Alert_bot', text: wooriText(65) }),
+  ], { wooriSenderIds: ['555001'] });
+  assert.equal(pipeline.submitted.length, 0);
+  assert.equal(collector.status().ignoredUntrusted, 1);
+  assert.ok(warnings(logger).some((w) => /untrusted sender/.test(w)));
+});
+
+test('forwarded Woori alerts are ignored', async () => {
+  const { pipeline } = await run([upd({ id: 66, chat: WCHAT, from: WOORI_BOT, fwd: true, text: wooriText(66) })]);
+  assert.equal(pipeline.submitted.length, 0);
+});
+
+test('other bank\'s alert: passed on for flagging, and it does not connect the ABA account', async () => {
+  const { pipeline, merchants } = await run([upd({ id: 67, chat: CHAT, from: WOORI_BOT, text: wooriText(67) })]);
+  assert.deepEqual([pipeline.submitted[0].bank, pipeline.submitted[0].expectedBank, pipeline.submitted[0].accountId], ['WOORI', 'ABA', 7]);
+  assert.equal(merchants.calls.filter(([k]) => k === 'connected' || k === 'touch').length, 0);
+});
+
+test('the Woori bot joining or greeting connects a Woori group; replies name the bank', async () => {
+  const { tg, merchants } = await run([
+    upd({ id: 68, chat: WCHAT, from: STAFF, joined: [{ id: WOORI_BOT, username: 'Woori_WON_Alert_bot' }], text: null }),
+    upd({ id: 69, chat: WCHAT2, from: WOORI_BOT, text: WOORI_GREETING }),
+    upd({ id: 70, chat: -100999, from: STAFF, text: '/pair WOOR-2345' }),
+  ]);
+  const connected = merchants.calls.filter(([k]) => k === 'connected').map(([, chat]) => chat);
+  assert.ok(connected.includes(String(WCHAT)) && connected.includes(String(WCHAT2)), connected.join(' '));
+  const sent = replies(tg);
+  assert.ok(sent.some(([chat, text]) => chat === String(WCHAT) && /เชื่อมแจ้งเตือน Woori กับกลุ่มนี้แล้ว/.test(text)), JSON.stringify(sent));
+  assert.ok(sent.some(([chat, text]) => chat === '-100999' && /@Woori_WON_Alert_bot/.test(text) && /Woori WON Alert/.test(text)), JSON.stringify(sent));
+});
+
+test('the Woori bot joining an ABA account\'s group does not connect that account', async () => {
+  const { merchants } = await run([upd({ id: 72, chat: CHAT, from: STAFF, joined: [{ id: WOORI_BOT, username: 'Woori_WON_Alert_bot' }], text: null })]);
+  assert.equal(merchants.calls.filter(([k]) => k === 'connected').length, 0);
+});
+
+test('the ABA bot posting in a Woori account\'s group is passed on for flagging and does not connect it', async () => {
+  const { pipeline, merchants } = await run([upd({ id: 73, chat: WCHAT })]);
+  assert.deepEqual([pipeline.submitted[0].bank, pipeline.submitted[0].expectedBank, pipeline.submitted[0].accountId], ['ABA', 'WOORI', 8]);
+  assert.equal(merchants.calls.filter(([k]) => k === 'connected' || k === 'touch').length, 0);
+});
+
+test('a group linked to another account while running connects that account when its bank bot posts', async () => {
+  const merchants = fakeMerchants();
+  const aba = merchants.links[String(CHAT)];
+  let lookups = 0; // the group belongs to the ABA account for the first message, then to a Woori account
+  merchants.resolveChat = async (chatId) => (String(chatId) === String(CHAT)
+    ? (lookups++ === 0 ? aba : { accountId: 13, ...WOORI_LINK })
+    : merchants.links[String(chatId)] ?? null);
+  await run([upd({ id: 74, chat: CHAT }), upd({ id: 75, chat: CHAT, from: WOORI_BOT, text: wooriText(75) })], { merchants });
+  assert.equal(merchants.calls.filter(([k, chat]) => k === 'connected' && chat === String(CHAT)).length, 2);
 });

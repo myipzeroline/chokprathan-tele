@@ -41,6 +41,26 @@ let trxSeq = 0;
 const RUN = String(Date.now()).slice(-8);
 export const newTrx = () => `${RUN}${String(++trxSeq).padStart(5, '0')}`;
 
+// Woori Bank: a QR laid out like Woori's "My QR", with test values (KHR account 11112222, USD account 11113333 in tag 62.07)
+export const WOORI_QR = '00020101021129390016wbkhkhppxxx@wbkh0108111122220203WBC5204599953031165802KH5909TEST SHOP6010Phnom Penh62120708111133336304E122';
+
+/** A static individual KHQR (tag 29) laid out like Woori's, with a valid CRC: khqr29({...TEST SHOP}) === WOORI_QR. */
+export function khqr29({ bakong, account, name, usd = null, acquirer = 'WBC', city = 'Phnom Penh' }) {
+  const tlv = (tag, value) => `${tag}${String(value.length).padStart(2, '0')}${value}`;
+  const body = tlv('00', '01') + tlv('01', '11') + tlv('29', tlv('00', bakong) + tlv('01', account) + tlv('02', acquirer))
+    + tlv('52', '5999') + tlv('53', '116') + tlv('58', 'KH') + tlv('59', name) + tlv('60', city)
+    + (usd ? tlv('62', tlv('07', usd)) : '') + '6304';
+  return body + crc16(body);
+}
+
+let ftSeq = 0;
+/** A Woori reference (FT + 10 digits), unique in this run. */
+export const newFtRef = () => `FT${RUN.slice(-4)}${String(++ftSeq).padStart(6, '0')}`;
+
+/** A Woori WON Alert in the live format (the printed time does not matter: matching uses the arrival time). */
+export const wooriText = ({ amount, ref, currency = 'USD', to = 'TEST SHOP' }) =>
+  `${currency} ${amount} is paid via QR Scan by /TEST PAYER/Wing Bank (Cambodia) Plc to ${to} on 07-Dec-2026 at 20:26:23/${ref}`;
+
 export async function startPlatform(prefix, { fetchImpl, intentSettings = {} } = {}) {
   const tables = tableNames(prefix);
   const pool = createPool({ ...config.db, poolSize: 8 });
@@ -136,15 +156,17 @@ export async function startPlatform(prefix, { fetchImpl, intentSettings = {} } =
       return { id: r.key.id, keyId: r.key.key_id, secret: r.secret };
     },
 
-    /** What the Telegram bot does with an ABA message in a group. */
-    async notify(chatId, { amount, trx = newTrx(), shop = 'BOU BIBI', currency = 'USD', receivedAt = new Date() }) {
+    /** What the Telegram bot does with a bank's message in a group (ABA by default; bank 'WOORI' sends a Woori alert). */
+    async notify(chatId, { amount, trx = null, shop = 'BOU BIBI', currency = 'USD', receivedAt = new Date(), bank = 'ABA', to = 'TEST SHOP' }) {
       const link = await merchants.resolveChat(chatId);
+      const ref = trx ?? (bank === 'WOORI' ? newFtRef() : newTrx());
+      const text = bank === 'WOORI' ? wooriText({ amount, ref, currency, to }) : abaText({ amount, trx: ref, shop, currency });
       const r = await pipeline.submit({
-        text: abaText({ amount, trx, shop, currency }), receivedAt, source: 'telegram_bot', tgChatId: String(chatId),
-        tgMessageId: Number(trx.slice(-9)), merchantId: link?.merchantId ?? null, accountId: link?.accountId ?? null,
-        expectedName: link?.khqrName ?? null,
+        text, receivedAt, source: 'telegram_bot', tgChatId: String(chatId),
+        tgMessageId: Number(ref.replace(/\D/g, '').slice(-9)), merchantId: link?.merchantId ?? null, accountId: link?.accountId ?? null,
+        expectedName: link?.khqrName ?? null, bank, expectedBank: link?.bank ?? null, expectedAccounts: link?.accountNumbers ?? null,
       });
-      return { ...r, trx };
+      return { ...r, trx: ref };
     },
 
     /** Signed merchant API call. */

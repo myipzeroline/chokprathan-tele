@@ -2,7 +2,7 @@ import { toDbTime } from './time.js';
 import { feeOf } from './fees.js';
 
 const TX_INSERT_COLUMNS = 'trx_id, apv, amount, currency, payer_name, payer_account, method, merchant, '
-  + 'paid_at, received_at, source, tg_chat_id, tg_message_id, raw_text, merchant_id, account_id, review_flag';
+  + 'paid_at, received_at, source, tg_chat_id, tg_message_id, raw_text, merchant_id, account_id, review_flag, bank';
 
 const placeholders = (rows, width) => {
   const one = `(${Array(width).fill('?').join(',')})`;
@@ -39,10 +39,10 @@ export class Repo {
         for (const r of txRows) {
           params.push(r.trxId, r.apv, r.amount, r.currency, r.payerName, r.payerAccount, r.method, r.merchant,
             this.#db(r.paidAt), this.#db(r.receivedAt), r.source, chatIdParam(r.tgChatId), r.tgMessageId, r.rawText,
-            r.merchantId ?? null, r.accountId ?? null, r.reviewFlag ?? null);
+            r.merchantId ?? null, r.accountId ?? null, r.reviewFlag ?? null, r.bank ?? 'ABA');
         }
         insertedTx = await conn.query(
-          `INSERT IGNORE INTO ${this.t.tx} (${TX_INSERT_COLUMNS}) VALUES ${placeholders(txRows, 17)} RETURNING id, trx_id`,
+          `INSERT IGNORE INTO ${this.t.tx} (${TX_INSERT_COLUMNS}) VALUES ${placeholders(txRows, 18)} RETURNING id, trx_id`,
           params,
         );
         // each new payment of a shop keeps that shop's fee as it is now (later fee changes leave it alone)
@@ -61,11 +61,11 @@ export class Repo {
         const params = [];
         for (const r of unparsedRows) {
           params.push(r.source, r.sourceKey, chatIdParam(r.tgChatId), r.tgMessageId, r.rawText, this.#db(r.receivedAt),
-            r.merchantId ?? null, r.accountId ?? null);
+            r.merchantId ?? null, r.accountId ?? null, r.bank ?? 'ABA');
         }
         insertedUnparsed = await conn.query(
-          `INSERT IGNORE INTO ${this.t.unparsed} (source, source_key, tg_chat_id, tg_message_id, raw_text, received_at, merchant_id, account_id)
-           VALUES ${placeholders(unparsedRows, 8)} RETURNING source_key`,
+          `INSERT IGNORE INTO ${this.t.unparsed} (source, source_key, tg_chat_id, tg_message_id, raw_text, received_at, merchant_id, account_id, bank)
+           VALUES ${placeholders(unparsedRows, 9)} RETURNING source_key`,
           params,
         );
       }

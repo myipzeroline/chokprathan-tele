@@ -241,7 +241,7 @@ export class Reports {
   }
 
   /**
-   * Daily report: the range's received money (matched / not matched) and requests, one row per ABA account of the
+   * Daily report: the range's received money (matched / not matched) and requests, one row per bank account of the
    * shop, or per shop with activity on the platform, against the same-length period before. withFees: the
    * platform fees of each part (the superadmin only).
    */
@@ -368,7 +368,7 @@ export class Reports {
     const kind = (x) => (x.intent_id ? 'order payment' : 'direct');
     const state = (x) => (x.intent_id ? 'matched' : x.review_flag && !x.reviewed_at ? 'needs review' : x.reviewed_at ? 'reviewed' : 'not matched');
     const columns = [
-      ['received_at', 'received at'], ...(withShop ? [['merchant_name', 'shop']] : []), ['account_label', 'ABA account'], ['trx_id', 'Trx ID'],
+      ['received_at', 'received at'], ...(withShop ? [['merchant_name', 'shop']] : []), ['account_label', 'account'], ['trx_id', 'Trx ID'],
       ['claimed_ref', 'order'], ...(withOrders ? [['customer_ref', 'customer']] : []), ['kind', 'type'], ['state', 'status'], ['currency', 'currency'], ['amount', 'amount'],
       ...(withFees ? [['fee', 'fee']] : []), ['balance_before', 'running total before'], ['balance_after', 'running total after'],
     ];
@@ -494,7 +494,7 @@ export class Reports {
   async transactions({ limit = 50, offset = 0, withOrders = false, ...filters } = {}) {
     const w = this.#txWhere(filters);
     const rows = await this.pool.query(
-      `SELECT x.id, x.trx_id, x.apv, x.amount, x.currency, x.payer_name, x.payer_account, x.method, x.merchant AS notice_name,
+      `SELECT x.id, x.trx_id, x.bank, x.apv, x.amount, x.currency, x.payer_name, x.payer_account, x.method, x.merchant AS notice_name,
               x.received_at, x.paid_at, x.merchant_id, m.name AS merchant_name, x.account_id, a.label AS account_label,
               x.claimed_ref, x.intent_id, x.review_flag, x.reviewed_at, x.review_note, x.tg_chat_id${withOrders ? `,
               i.public_id AS order_id, i.currency AS order_currency, i.amount AS order_amount, i.pay_amount AS order_pay_amount,
@@ -539,8 +539,8 @@ export class Reports {
     }
     const text = Reports.csv(out, [
       ['received_at', 'received at'], ['trx_id', 'Trx ID'], ['apv', 'APV'], ['amount', 'amount'], ['currency', 'currency'],
-      ['payer_name', 'payer'], ['payer_account', 'payer account'], ['method', 'method'], ['account_label', 'ABA account'],
-      ['claimed_ref', 'order'], ['review_flag', 'flag'],
+      ['payer_name', 'payer'], ['payer_account', 'payer account'], ['method', 'method'], ['account_label', 'account'],
+      ['claimed_ref', 'order'], ['review_flag', 'flag'], ['bank', 'bank'], // new columns go last: old positions stay
     ]);
     return { text, rows: rows.length, total };
   }

@@ -60,6 +60,30 @@ export function decodeKhqr(text) {
   };
 }
 
+/**
+ * The account numbers a KHQR names: sub-tag 01 of the merchant account (tag 30, or 29 for individuals) and sub-tag 07
+ * of tag 62 (Woori puts the customer's USD account there). Digits only; an unreadable QR names none.
+ */
+export function accountNumbersOf(text) {
+  let fields;
+  try {
+    fields = parseTlv(String(text ?? '').trim());
+  } catch {
+    return [];
+  }
+  const sub = (tag, subTag) => {
+    const value = fields.find((f) => f.tag === tag)?.value;
+    if (!value) return null;
+    try {
+      return parseTlv(value).find((f) => f.tag === subTag)?.value ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const account = fields.some((f) => f.tag === '30') ? sub('30', '01') : sub('29', '01');
+  return [account, sub('62', '07')].filter((v) => v != null && /^\d+$/.test(v));
+}
+
 /** KHQR amount text: KHR must be whole riel; USD keeps 2 decimals unless whole (same as the Bakong SDK). */
 export function formatKhqrAmount(amount, currency) {
   const m = /^(\d+)\.(\d{2})$/.exec(amount);

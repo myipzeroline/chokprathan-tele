@@ -83,8 +83,10 @@ export class TransactionAdmin {
     const x = await this.#tx(trxId);
     if (onlyUnrouted && x.merchant_id != null) throw new TxAdminError(403, 'forbidden', 'ย้ายได้เฉพาะเงินที่ยังไม่ระบุร้าน');
     if (x.intent_id != null) throw new TxAdminError(409, 'linked', 'รายการนี้ผูกกับ order แล้ว ยกเลิกการผูกก่อน');
-    const [a] = await this.pool.query(`SELECT id FROM ${this.t.accounts} WHERE id = ? AND merchant_id = ?`, [accountId, merchantId]);
+    const [a] = await this.pool.query(`SELECT id, bank FROM ${this.t.accounts} WHERE id = ? AND merchant_id = ?`, [accountId, merchantId]);
     if (!a) throw new TxAdminError(404, 'account_not_found', 'ไม่พบบัญชีนี้ในร้านที่เลือก');
+    // the money is in an account of the bank whose bot reported it: it can only belong to an account of that bank
+    if (a.bank !== x.bank) throw new TxAdminError(409, 'wrong_bank', 'ย้ายได้เฉพาะไปบัญชีของธนาคารเดียวกับรายการนี้');
     // a payment that changes shop takes the new shop's fee as it is now; a move inside its shop keeps its fee
     // (the fee is set first, while merchant_id still holds the shop it comes from)
     const res = await this.pool.query(

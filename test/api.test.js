@@ -152,7 +152,7 @@ test('merchant API: cancelling never waits for a slow change log', async (t) => 
   assert.equal(row.target, 'WEB-SLOWLOG', 'the change log row still lands');
 });
 
-test('merchant API: several accounts need account_id; accounts that are not ready refuse payments', async (t) => {
+test('merchant API: without account_id a payment goes to the oldest ready account; account_id picks another', async (t) => {
   if (!dbOk) return t.skip();
   const actor = await P.ensureSuperadmin();
   const second = await P.merchants.createAccount(B.m.id, { label: 'Second', khqr: makeKhqr('125101107900012', 'SHOP B') }, actor);
@@ -161,11 +161,20 @@ test('merchant API: several accounts need account_id; accounts that are not read
   const { code } = await P.merchants.createPairingCode(second.id, B.m.id, actor);
   await P.merchants.pairChat(code, { chatId: '-1007770001234', title: 'B2' });
   await P.merchants.markAbaConnected('-1007770001234');
-  const ambiguous = await P.call(B.key, 'POST', '/v1/payments', { order_ref: 'AMB-1', amount: '1.00' }, { headers: idem() });
-  assert.equal(ambiguous.json().error, 'account_required');
-  assert.deepEqual(ambiguous.json().data.accounts.sort(), [B.acct.id, second.id].sort());
-  const chosen = await P.call(B.key, 'POST', '/v1/payments', { order_ref: 'AMB-1', amount: '1.00', account_id: second.id }, { headers: idem() });
+  const oldest = await P.call(B.key, 'POST', '/v1/payments', { order_ref: 'AMB-1', amount: '1.00' }, { headers: idem() });
+  assert.equal(oldest.statusCode, 201, oldest.body);
+  assert.deepEqual([oldest.json().data.account_id, oldest.json().data.bank], [B.acct.id, 'ABA']);
+  const chosen = await P.call(B.key, 'POST', '/v1/payments', { order_ref: 'AMB-2', amount: '1.00', account_id: second.id }, { headers: idem() });
   assert.equal(chosen.json().data.account_id, second.id);
+  await P.merchants.updateAccount(B.acct.id, B.m.id, { status: 'disabled' }, actor);
+  try {
+    const next = await P.call(B.key, 'POST', '/v1/payments', { order_ref: 'AMB-3', amount: '1.00' }, { headers: idem() });
+    assert.equal(next.json().data.account_id, second.id); // the oldest is disabled: the next ready one
+  } finally {
+    await P.merchants.updateAccount(B.acct.id, B.m.id, { status: 'active' }, actor);
+  }
+  const accounts = (await P.call(B.key, 'GET', '/v1/accounts')).json().data;
+  assert.deepEqual(accounts.map((a) => [a.id, a.bank]), [[B.acct.id, 'ABA'], [second.id, 'ABA']]);
 });
 
 test('suspended merchant: API keys and staff logins stop working', async (t) => {
@@ -319,6 +328,14 @@ test('console accounts: add an ABA account from a QR image', async (t) => {
   const pair = await rootSession.send('POST', `/m/${A.m.id}/accounts/${res.json().data.id}/pairing-code`);
   assert.match(pair.json().code, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
   assert.equal(pair.json().bot_username, 'test_bot');
+});
+
+test('console: where a payment can go lists each account with its bank', async (t) => {
+  if (!dbOk) return t.skip();
+  const res = await rootSession.get(`/merchants/${A.m.id}/accounts`);
+  assert.equal(res.statusCode, 200);
+  assert.ok(res.json().data.length > 0);
+  for (const a of res.json().data) assert.equal(a.bank, 'ABA');
 });
 
 // ---------- public pages + headers ----------

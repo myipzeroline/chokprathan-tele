@@ -363,7 +363,7 @@ function authCard(...content) {
   $root.replaceChildren(h('main', { class: 'auth' }, h('div', { class: 'auth-card' },
     h('div', { class: 'auth-lang' }, langMenu()),
     h('div', { class: 'brand' }, h('span', { class: 'mark', 'aria-hidden': 'true' }),
-      h('span', { class: 'brand-text' }, h('span', { class: 'brand-name', text: 'Payments Console' }), h('span', { class: 'brand-sub', text: 'ABA KHQR' }))),
+      h('span', { class: 'brand-text' }, h('span', { class: 'brand-name', text: 'Payments Console' }), h('span', { class: 'brand-sub', text: 'KHQR' }))),
     content)));
 }
 
@@ -503,7 +503,7 @@ const MERCHANT_NAV = [
   ['/reports/monthly', tk('รายเดือน'), ['reports.view'], 'month', 'reports'],
   ['/reports/statement', tk('รายการเดินบัญชี'), ['reports.view+transactions.view'], 'list', 'reports'],
   ['/reports/amounts', tk('จำนวนเงิน'), ['reports.view'], 'coins', 'reports'],
-  ['/accounts', tk('บัญชี ABA และ Telegram'), ['accounts.view'], 'bank', 'settings'],
+  ['/accounts', tk('บัญชีธนาคารและ Telegram'), ['accounts.view'], 'bank', 'settings'],
   ['/developers', tk('เชื่อมต่อเว็บไซต์ (API)'), ['api_keys.manage', 'webhooks.manage'], 'code', 'settings'],
   ['/team', tk('พนักงานและสิทธิ์'), ['users.view'], 'team', 'settings'],
   ['/logs', tk('บันทึก (log)'), ['audit.view', 'api_logs.view'], 'log', 'settings'],
@@ -966,14 +966,19 @@ function tn(text, nodes) {
 const labelPair = (map, key) => (map[key] ? [t(map[key][0]), map[key][1]] : [key, '']);
 /** Text of a constant map entry (kept with tk()), or the raw key when there is none. */
 const labelOf = (map, key, fallback = key) => (map[key] !== undefined ? t(map[key]) : fallback);
-const ACCOUNT_STATUS = {
+const ACCOUNT_STATUS = { // waiting_aba ("รอเชื่อมแจ้งเตือน {bank}") is labelled with the account's bank in accountBlock
   setup: [tk('ยังไม่ผูกกลุ่ม Telegram'), 'b-wait'],
-  waiting_aba: [tk('รอเชื่อมแจ้งเตือน ABA'), 'b-wait'],
   active: [tk('พร้อมรับเงิน'), 'b-ok'],
   disabled: [tk('ปิดใช้งาน@@status'), ''],
 };
 const PAYMENT_STATUS = { pending: [tk('รอจ่าย'), 'b-wait'], paid: [tk('ชำระแล้ว'), 'b-ok'], expired: [tk('หมดอายุ'), ''], cancelled: [tk('ยกเลิก@@status'), ''] };
-const FLAGS = { merchant_mismatch: tk('ชื่อร้านไม่ตรง') };
+const FLAGS = {
+  merchant_mismatch: tk('ชื่อร้านไม่ตรง'), bank_mismatch: tk('ธนาคารไม่ตรงกับบัญชี'), account_mismatch: tk('เลขบัญชีไม่ตรง'),
+  receiver_unknown: tk('ไม่ระบุผู้รับ'),
+};
+/** Display name of a bank code ('WOORI' -> 'Woori'); the bank of an account comes from its QR. */
+const BANK_NAMES = { ABA: 'ABA', WOORI: 'Woori' };
+const bankLabel = (code) => BANK_NAMES[code] ?? code ?? 'ABA';
 const badge = ([text, cls], title = null) => h('span', { class: `badge ${cls}`, text, title });
 /** UUID order refs are long: 01a23051…6044 in badges (full value on hover and in the payments list). */
 const shortRef = (ref) => (ref && ref.length > 18 ? `${ref.slice(0, 8)}…${ref.slice(-4)}` : ref);
@@ -1087,15 +1092,18 @@ async function moveTxDialog(tx) {
     if (!merchantSel.value) return;
     try {
       const { data } = await api(`/merchants/${merchantSel.value}/accounts`);
-      accountSel.replaceChildren(h('option', { value: '', text: t('เลือกบัญชี') }), ...data.map((a) => h('option', { value: a.id, text: `${a.label} (${a.khqr_name})` })));
+      // the money is at the bank whose bot reported it: only that bank's accounts can take it
+      const same = data.filter((a) => (a.bank ?? 'ABA') === (tx.bank ?? 'ABA'));
+      accountSel.replaceChildren(h('option', { value: '', text: same.length ? t('เลือกบัญชี') : t('ร้านนี้ไม่มีบัญชี {bank}', { bank: bankLabel(tx.bank) }) }),
+        ...same.map((a) => h('option', { value: a.id, text: `${a.label} (${a.khqr_name}) · ${bankLabel(a.bank)}` })));
     } catch (err) {
       fail(err);
     }
   });
   const form = h('form', { class: 'form', novalidate: true },
-    h('p', { class: 'note', text: t('ย้ายเงิน {money} (Trx {trx_id}) ไปที่ร้านและบัญชีที่ถูกต้อง ยอดเงินและข้อมูลจาก ABA ไม่เปลี่ยน', { money: money(tx.amount, tx.currency), trx_id: tx.trx_id }) }),
+    h('p', { class: 'note', text: t('ย้ายเงิน {money} (Trx {trx_id} · {bank}) ไปที่ร้านและบัญชีที่ถูกต้อง ยอดเงินและข้อมูลจากธนาคารไม่เปลี่ยน', { money: money(tx.amount, tx.currency), trx_id: tx.trx_id, bank: bankLabel(tx.bank) }) }),
     field(t('ร้าน'), merchantSel),
-    field(t('บัญชี ABA'), accountSel),
+    field(t('บัญชีธนาคาร'), accountSel),
     field(t('เหตุผล'), h('textarea', { class: 'inp', name: 'reason', rows: 2, maxlength: 500, required: true })),
     formMsg(),
     h('div', { class: 'modal-foot' }, h('button', { class: 'btn primary', type: 'submit' }, t('ย้ายรายการ'))));
@@ -1599,7 +1607,7 @@ function reportLoader(ctx, { slot, curSlot, url, query, csv = null, draw }) {
   return load;
 }
 
-/** Daily report: the range's money and requests per ABA account (shop) or per shop (platform), against the period before. */
+/** Daily report: the range's money and requests per bank account (shop) or per shop (platform), against the period before. */
 function reportDailyPage(ctx) {
   const state = S.reportRanges.daily;
   const given = rangeFromAddress(ctx);
@@ -1616,7 +1624,7 @@ function reportDailyPage(ctx) {
     draw: (d) => [dailyTiles(d), section({ flush: true }, dailyReportTable(ctx, d))],
   });
   renderShell(ctx, pageFrame({ title: t('รายงานรายวัน'), en: 'Daily', crumb: ctx.mid ? crumbFor(ctx) : null, actions: csv },
-    h('p', { class: 'note', text: ctx.mid ? t('เงินเข้าและคำขอชำระเงินแยกตามบัญชี ABA เทียบกับช่วงก่อนหน้าที่ยาวเท่ากัน')
+    h('p', { class: 'note', text: ctx.mid ? t('เงินเข้าและคำขอชำระเงินแยกตามบัญชีธนาคาร เทียบกับช่วงก่อนหน้าที่ยาวเท่ากัน')
       : t('เงินเข้าและคำขอชำระเงินแยกตามร้าน เทียบกับช่วงก่อนหน้าที่ยาวเท่ากัน') }),
     h('div', { class: 'dash-tools' }, rangePicker(() => load(), state), curSlot),
     slot));
@@ -1680,7 +1688,7 @@ function dailyReportTable(ctx, d) {
   const fees = tt.received.fee !== undefined;
   return reportTable({
     cols: fees ? 15 : 12, emptyText: t('ยังไม่มีข้อมูลในช่วงนี้'),
-    head: moneyHead(ctx.mid ? t('บัญชี ABA') : t('ร้านค้า'), true, fees),
+    head: moneyHead(ctx.mid ? t('บัญชีธนาคาร') : t('ร้านค้า'), true, fees),
     rows,
     foot: h('tr', null, h('td', null), h('td', { class: 'name', text: t('รวมทั้งหมด') }),
       moneyCells({ ...tt, change: change(tt.received.total, tt.prev_received_total) }, cur, true)),
@@ -1811,7 +1819,7 @@ async function reportStatementPage(ctx) {
   const shopSelect = shops.length > 1 ? h('select', { class: 'inp', 'aria-label': t('ร้านค้า'), on: { change: (e) => { query.state.shop = e.target.value; reload(); } } },
     h('option', { value: '', text: t('ทุกร้าน') }), shops.map((m) => h('option', { value: m.id, text: m.name, selected: String(m.id) === query.state.shop }))) : null;
   renderShell(ctx, pageFrame({ title: t('รายการเดินบัญชี'), en: 'Statement', crumb: ctx.mid ? crumbFor(ctx) : null, actions: csv },
-    h('p', { class: 'note', text: t('เงินเข้าทุกรายการพร้อมยอดสะสมของช่วงที่เลือก (เงินเข้าบัญชี ABA ของร้านโดยตรง ระบบไม่ได้ถือเงิน จึงไม่มียอดคงเหลือ)') }),
+    h('p', { class: 'note', text: t('เงินเข้าทุกรายการพร้อมยอดสะสมของช่วงที่เลือก (เงินเข้าบัญชีธนาคารของร้านโดยตรง ระบบไม่ได้ถือเงิน จึงไม่มียอดคงเหลือ)') }),
     h('div', { class: 'dash-tools' }, rangePicker(() => reload(), state), curSlot),
     h('div', { class: 'toolbar' },
       ctx.mid ? accountSelect(accounts, query.state.account, (v) => { query.state.account = v; reload(); }) : shopSelect,
@@ -2309,7 +2317,7 @@ function merchantsPage(ctx) {
     const { rows, pager: nav } = localPage(found, { state, save, redraw });
     const fees = isSuper(); // the server sends fee settings to the superadmin only
     return h('div', null, h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
-      h('thead', null, h('tr', null, [t('ร้านค้า'), t('รหัส'), t('สถานะ'), t('บัญชี ABA'), t('ผู้ใช้'), ...(fees ? [t('ค่าธรรมเนียม')] : []), t('สร้างเมื่อ'), '']
+      h('thead', null, h('tr', null, [t('ร้านค้า'), t('รหัส'), t('สถานะ'), t('บัญชีธนาคาร'), t('ผู้ใช้'), ...(fees ? [t('ค่าธรรมเนียม')] : []), t('สร้างเมื่อ'), '']
         .map((label, i) => h('th', { class: i >= 3 && i <= 4 ? 'r' : null, text: label })))),
       h('tbody', null, rows.map((m) => h('tr', null,
         h('td', null, canOpenShops() ? h('a', { href: `#/m/${m.id}`, text: m.name }) : m.name),
@@ -2682,15 +2690,16 @@ function unroutedPage(ctx) {
         h('div', { class: 'meta' },
           h('span', { text: t('ชื่อร้านในแจ้งเตือน: {v}', { v: tx.notice_name ?? '—' }) }),
           h('span', null, tn('กลุ่ม {chat}', { chat: h('span', { class: 'mono', text: tx.tg_chat_id ?? '—' }) })),
-          h('span', null, 'Trx ', h('span', { class: 'mono', text: tx.trx_id })))),
+          h('span', null, 'Trx ', h('span', { class: 'mono', text: tx.trx_id })),
+          badge([bankLabel(tx.bank), '']))),
       h('div', { class: 'state' }, badge([t('ยังไม่ระบุร้าน'), 'b-err']),
         can('platform.unrouted.edit') ? h('button', { class: 'btn sm', type: 'button', on: { click: () => moveTxDialog(tx).catch(fail) } }, t('ย้ายไปร้าน')) : null)),
     emptyView: () => empty(t('ไม่มีรายการค้าง'), t('ทุกกลุ่มที่มีเงินเข้าถูกผูกกับบัญชีแล้ว')),
   });
   renderShell(ctx, pageFrame({ title: t('เงินเข้าที่ยังไม่ระบุร้าน'), en: 'Unrouted' },
     h('div', { class: 'callout' },
-      h('strong', { text: t('แจ้งเตือนจาก ABA ในกลุ่ม Telegram ที่ยังไม่ได้ผูกกับบัญชีใด') }),
-      h('span', { text: t('ระบบเก็บไว้ครบแต่ยังไม่นับให้ร้านไหน เมื่อร้านผูกกลุ่มนั้นกับบัญชี ABA (ด้วยรหัสจับคู่) รายการทั้งหมดของกลุ่มจะย้ายไปที่บัญชีนั้นโดยอัตโนมัติ') })),
+      h('strong', { text: t('แจ้งเตือนจากธนาคารในกลุ่ม Telegram ที่ยังไม่ได้ผูกกับบัญชีใด') }),
+      h('span', { text: t('ระบบเก็บไว้ครบแต่ยังไม่นับให้ร้านไหน เมื่อร้านผูกกลุ่มนั้นกับบัญชี (ด้วยรหัสจับคู่) รายการของธนาคารเดียวกับบัญชีจะย้ายไปที่บัญชีนั้นโดยอัตโนมัติ') })),
     h('div', { class: 'toolbar' }, searchBox({ value: query.state.q, placeholder: t('ค้นหา Trx ID, ชื่อผู้จ่าย หรือยอดเงิน'), onSearch: (q) => list.search(q) })),
     section({ flush: true }, slot)));
   list.load();
@@ -2703,14 +2712,14 @@ const ACTIONS = {
   'user.create': tk('เพิ่มผู้ใช้@@event'), 'user.update': tk('แก้ไขผู้ใช้@@event'), 'user.reset_password': tk('รีเซ็ตรหัสผ่านผู้ใช้@@event'), 'user.change_password': tk('เปลี่ยนรหัสผ่าน@@event'),
   'user.2fa_enabled': tk('เปิด 2FA@@event'), 'user.2fa_disabled': tk('ปิด 2FA@@event'),
   'merchant.create': tk('เพิ่มร้านค้า@@event'), 'merchant.update': tk('แก้ไขร้านค้า@@event'),
-  'account.create': tk('เพิ่มบัญชี ABA@@event'), 'account.update': tk('แก้ไขบัญชี ABA@@event'), 'account.pairing_code': tk('สร้างรหัสจับคู่กลุ่ม@@event'),
+  'account.create': tk('เพิ่มบัญชีธนาคาร@@event'), 'account.update': tk('แก้ไขบัญชีธนาคาร@@event'), 'account.pairing_code': tk('สร้างรหัสจับคู่กลุ่ม@@event'),
   'account.auto_group': tk('สร้างกลุ่ม Telegram อัตโนมัติ@@event'), 'account.telegram_linked': tk('ผูกกลุ่ม Telegram@@event'), 'account.telegram_unlinked': tk('ยกเลิกการผูกกลุ่ม Telegram@@event'),
   'api_key.create': tk('สร้าง API key@@event'), 'api_key.revoke': tk('ยกเลิก API key@@event'),
   'webhook.update': tk('ตั้ง webhook URL@@event'), 'webhook.rotate_secret': tk('สร้าง webhook secret ใหม่@@event'),
   'payment.cancel': tk('ยกเลิกคำขอชำระเงิน@@event'), 'payment.manual_link': tk('ผูกเงินเข้ากับ order ด้วยมือ@@event'),
   'report.export': tk('ส่งออกรายงาน@@event'), 'report.export_global': tk('ส่งออกรายงานรวม@@event'), 'transactions.export': tk('ส่งออกรายการเงินเข้า@@event'),
   logout: tk('ออกจากระบบ@@event'), 'user.profile_update': tk('แก้ชื่อตัวเอง@@event'), 'user.email_change': tk('เปลี่ยนอีเมลตัวเอง@@event'), 'user.reset_2fa': tk('รีเซ็ต 2FA ผู้ใช้@@event'),
-  'account.replace_qr': tk('เปลี่ยน QR บัญชี ABA@@event'), 'api_key.update': tk('แก้ไข API key@@event'),
+  'account.replace_qr': tk('เปลี่ยน QR บัญชีธนาคาร@@event'), 'api_key.update': tk('แก้ไข API key@@event'),
   'payment.link': tk('ผูกเงินเข้ากับ order@@event'), 'payment.unlink': tk('ยกเลิกการผูกเงินกับ order@@event'),
   'transaction.reviewed': tk('ตรวจรายการที่ต้องตรวจแล้ว@@event'), 'transaction.moved': tk('ย้ายรายการเงินไปร้าน/บัญชีอื่น@@event'),
   'telegram.bot_added': tk('บอทถูกเพิ่มเข้ากลุ่ม@@event'), 'telegram.bot_removed': tk('บอทถูกนำออกจากกลุ่ม@@event'), 'telegram.pairing_failed': tk('ผูกกลุ่มไม่สำเร็จ (รหัสผิด)@@event'),
@@ -2721,7 +2730,7 @@ const ACTIONS = {
   'fee.telegram_linked': tk('เชื่อม Telegram สำหรับรายงานค่าธรรมเนียม@@event'), 'fee.telegram_unlinked': tk('ยกเลิกการเชื่อม Telegram รายงานค่าธรรมเนียม@@event'),
 };
 const ACTION_GROUPS = [
-  ['', tk('ทุกประเภท')], ['login.', tk('การเข้าสู่ระบบ (รวมที่ไม่สำเร็จ)')], ['user.', tk('ผู้ใช้')], ['merchant.', tk('ร้านค้า')], ['account.', tk('บัญชี ABA')],
+  ['', tk('ทุกประเภท')], ['login.', tk('การเข้าสู่ระบบ (รวมที่ไม่สำเร็จ)')], ['user.', tk('ผู้ใช้')], ['merchant.', tk('ร้านค้า')], ['account.', tk('บัญชีธนาคาร')],
   ['api_key.', 'API key'], ['webhook.', 'Webhook'], ['payment.', tk('คำขอชำระเงิน')], ['transaction.', tk('รายการเงินเข้า')],
   ['telegram.', 'Telegram'], ['report.', tk('รายงาน')], ['audit.', tk('การตรวจ log')], ['logs.', tk('ส่งออก log')], ['system.', tk('ระบบ')],
   ['fee.', tk('ค่าธรรมเนียม')],
@@ -2961,15 +2970,15 @@ function systemPage(ctx) {
         bot ? rowsKv([
           [t('บอท'), d.bot ? h('a', { href: safeHref(`https://t.me/${d.bot.username}`), target: '_blank', rel: 'noopener', text: `@${d.bot.username}` }) : t('กำลังเชื่อมต่อ')],
           [t('สถานะ'), badge(bot.polling ? [t('กำลังรับข้อความ'), 'b-ok'] : [t('หยุด'), 'b-err'])],
-          [t('ข้อความ ABA ที่รับ'), int(bot.received)],
+          [t('ข้อความธนาคารที่รับ'), int(bot.received)],
           [t('ในกลุ่มที่ยังไม่ผูก'), int(bot.unrouted)],
           [t('ข้อความปลอมที่ถูกทิ้ง'), int(bot.ignoredUntrusted)],
           [t('อัปเดตล่าสุด'), whenFull(bot.lastUpdateAt)],
           bot.lastError ? [t('ข้อผิดพลาดล่าสุด'), h('span', { class: 'mono', text: bot.lastError })] : null,
-        ]) : h('p', { class: 'callout warn', text: t('ยังไม่ได้ตั้ง TG_BOT_TOKEN บน server ระบบจึงยังไม่อ่านแจ้งเตือน ABA') })),
+        ]) : h('p', { class: 'callout warn', text: t('ยังไม่ได้ตั้ง TG_BOT_TOKEN บน server ระบบจึงยังไม่อ่านแจ้งเตือนธนาคาร') })),
       section({ title: t('สร้างกลุ่ม Telegram อัตโนมัติ'), en: 'Auto groups' },
         d.auto_groups === 'ready'
-          ? h('p', { class: 'callout ok', text: t('พร้อมใช้: ร้านค้ากดสร้างกลุ่มได้เองในหน้าบัญชี ABA') })
+          ? h('p', { class: 'callout ok', text: t('พร้อมใช้: ร้านค้ากดสร้างกลุ่มได้เองในหน้าบัญชีธนาคาร') })
           : h('div', { class: 'callout' }, h('span', { text: t('ปิดอยู่ ร้านค้าใช้รหัสจับคู่ (/pair) กับกลุ่มที่สร้างเองแทน') }),
             h('span', { class: 'muted small', text: t('เปิดได้โดยตั้ง TG_API_ID / TG_API_HASH ของบัญชี Telegram สำหรับระบบ แล้วรัน npm run tg:login บน server หนึ่งครั้ง') }))),
       section({ title: 'Server' }, rowsKv([[t('ทำงานต่อเนื่อง'), t('{v} ชม. {v2} นาที', { v: Math.floor(d.uptime_sec / 3600), v2: Math.floor((d.uptime_sec % 3600) / 60) })]])));
@@ -3145,9 +3154,9 @@ async function setupChecklist(ctx, slot) {
       can('webhooks.manage') ? api(`${ctx.base}/webhook`).then((r) => r.data) : null,
     ]);
     const steps = [
-      { done: accounts.length > 0, title: t('เพิ่มบัญชี ABA'), body: t('อัปโหลดรูป QR ร้าน (KHQR) จากแอป ABA'), href: `${ctx.base}/accounts` },
+      { done: accounts.length > 0, title: t('เพิ่มบัญชีธนาคาร'), body: t('อัปโหลดรูป QR รับเงิน (KHQR) จากแอป ABA หรือ Woori'), href: `${ctx.base}/accounts` },
       { done: accounts.some((a) => a.telegram.linked), title: t('ผูกกลุ่ม Telegram กับบัญชี'), body: t('ให้ระบบสร้างกลุ่มให้ หรือใช้รหัสจับคู่กับกลุ่มที่มีอยู่'), href: `${ctx.base}/accounts` },
-      { done: accounts.some((a) => a.status === 'active'), title: t('ตั้งแอป ABA ให้ส่งแจ้งเตือนเข้ากลุ่ม'), body: t('เมื่อบอท ABA อยู่ในกลุ่ม บัญชีจะพร้อมรับเงินทันที'), href: `${ctx.base}/accounts` },
+      { done: accounts.some((a) => a.status === 'active'), title: t('ตั้งแอปธนาคารให้ส่งแจ้งเตือนเข้ากลุ่ม'), body: t('เมื่อบอทของธนาคารอยู่ในกลุ่ม บัญชีจะพร้อมรับเงินทันที'), href: `${ctx.base}/accounts` },
       keys ? { done: keys.some((k) => k.status === 'active'), title: t('สร้าง API key ให้เว็บไซต์'), body: t('เว็บไซต์ใช้สร้าง QR ตามยอดของแต่ละ order และเช็กสถานะ'), href: `${ctx.base}/developers` } : null,
       hook ? { done: Boolean(hook.url && hook.secret_set), title: t('ตั้ง webhook (แนะนำ)'), body: t('ให้ระบบแจ้งเว็บไซต์ทันทีเมื่อ order ถูกชำระ'), href: `${ctx.base}/developers` } : null,
     ].filter(Boolean);
@@ -3457,7 +3466,7 @@ function txTable(ctx, rows) {
         tx.payer_account ? h('span', { class: 'sub mono', text: tx.payer_account }) : null),
       h('td', { class: 'c-acct', 'data-label': head.acct },
         h('div', { title: tx.account_label ?? null, text: tx.account_label ?? '—' }),
-        h('span', { class: 'sub' }, tx.notice_name ?? '', warnChip(tx))),
+        h('span', { class: 'sub' }, bankLabel(tx.bank), tx.notice_name ? ` · ${tx.notice_name}` : '', warnChip(tx))),
       h('td', { class: 'c-amt', 'data-label': head.amt },
         cellPair('amt-line', t('ขอ'), h('b', { text: tx.order_pay_amount != null ? money(tx.order_pay_amount, tx.order_currency ?? tx.currency) : '—' })),
         cellPair('amt-line', t('โอน'), h('b', { class: amountDiffers(tx) ? 'amt-diff' : null, title: amountDiffers(tx) ? t('ยอดที่โอนไม่ตรงกับยอดใน QR') : null, text: money(tx.amount, tx.currency) }))),
@@ -3493,6 +3502,7 @@ function txDetails(ctx, tx) {
         tx.payer_account ? [t('บัญชีผู้จ่าย'), h('span', { class: 'mono', text: tx.payer_account })] : null,
         tx.method ? [t('ช่องทาง'), tx.method] : null,
         [t('เข้าบัญชี'), tx.account_label ?? '—'],
+        [t('ธนาคารที่แจ้ง'), bankLabel(tx.bank)],
         [t('ชื่อร้านในแจ้งเตือน'), h('span', null, tx.notice_name ?? '—', warnChip(tx))],
         [t('เวลาในแจ้งเตือน'), stamp(tx.paid_at)],
         [t('ระบบได้รับเมื่อ'), stamp(tx.received_at)],
@@ -3669,7 +3679,7 @@ const REQUEST_FILTERS = [['', tk('ทั้งหมด')], ['pending', tk('ร�
 function accountSelect(accounts, value, onPick) {
   if (accounts.length < 2) return null;
   return h('select', { class: 'inp', 'aria-label': t('บัญชี'), on: { change: (e) => onPick(e.target.value) } },
-    h('option', { value: '', text: t('ทุกบัญชี') }), accounts.map((a) => h('option', { value: a.id, text: a.label, selected: String(a.id) === value })));
+    h('option', { value: '', text: t('ทุกบัญชี') }), accounts.map((a) => h('option', { value: a.id, text: `${a.label} · ${bankLabel(a.bank)}`, selected: String(a.id) === value })));
 }
 
 async function transactionsPage(ctx) {
@@ -3755,9 +3765,9 @@ function accountsPage(ctx) {
   const slot = h('div');
   const pairing = new Map(); // account id -> { code, expires }
   const manage = can('accounts.manage');
-  const addBtn = manage ? h('button', { class: 'btn primary', type: 'button', on: { click: () => addAccountDialog(ctx, reload) } }, t('เพิ่มบัญชี ABA')) : null;
-  renderShell(ctx, pageFrame({ title: t('บัญชี ABA และ Telegram'), en: 'Accounts', crumb: crumbFor(ctx), actions: addBtn },
-    h('p', { class: 'note', text: t('แต่ละบัญชี ABA ต้องมีกลุ่ม Telegram ของตัวเองที่บอท ABA ส่งแจ้งเตือนเงินเข้า ระบบอ่านแจ้งเตือนจากกลุ่มนั้นแล้วจับคู่กับคำขอชำระเงินของบัญชีนั้นเท่านั้น') }),
+  const addBtn = manage ? h('button', { class: 'btn primary', type: 'button', on: { click: () => addAccountDialog(ctx, reload) } }, t('เพิ่มบัญชีธนาคาร')) : null;
+  renderShell(ctx, pageFrame({ title: t('บัญชีธนาคารและ Telegram'), en: 'Accounts', crumb: crumbFor(ctx), actions: addBtn },
+    h('p', { class: 'note', text: t('แต่ละบัญชีต้องมีกลุ่ม Telegram ของตัวเองที่บอทของธนาคาร (ABA หรือ Woori) ส่งแจ้งเตือนเงินเข้า ระบบอ่านแจ้งเตือนจากกลุ่มนั้นแล้วจับคู่กับคำขอชำระเงินของบัญชีนั้นเท่านั้น') }),
     section({ flush: true }, slot)));
   let accounts = [];
   const reload = async (quiet = false) => {
@@ -3768,7 +3778,7 @@ function accountsPage(ctx) {
       for (const a of accounts) if (a.telegram.linked) pairing.delete(a.id);
       slot.replaceChildren(accounts.length
         ? h('div', null, accounts.map((a) => accountBlock(ctx, a, { manage, pairing, reload })))
-        : empty(t('ยังไม่มีบัญชี ABA'), manage ? t('กด "เพิ่มบัญชี ABA" แล้วอัปโหลดรูป QR ร้านจากแอป ABA') : t('ให้เจ้าของร้านเพิ่มบัญชี')));
+        : empty(t('ยังไม่มีบัญชีธนาคาร'), manage ? t('กด "เพิ่มบัญชีธนาคาร" แล้วอัปโหลดรูป QR รับเงินจากแอป ABA หรือ Woori') : t('ให้เจ้าของร้านเพิ่มบัญชี')));
     } catch (err) {
       if (!err.handled) slot.replaceChildren(errorBox(err, () => reload()));
     }
@@ -3782,6 +3792,7 @@ function accountsPage(ctx) {
 
 function accountBlock(ctx, a, { manage, pairing, reload }) {
   const bot = S.features.bot_username;
+  const bank = bankLabel(a.bank); // the bank whose bot posts this account's alerts
   const linked = a.telegram.linked;
   const connected = Boolean(a.aba_connected_at);
   const action = async (fn, okText) => {
@@ -3802,8 +3813,8 @@ function accountBlock(ctx, a, { manage, pairing, reload }) {
       const cmd = bot ? `/pair@${bot} ${p.code}` : `/pair ${p.code}`; // @bot: delivered even with privacy mode on
       step1Body = h('div', { class: 'pair' },
         h('ol', { class: 'steps' },
-          h('li', null, h('div', null, h('span', { class: 'step-title' }, tn('เพิ่มบอท {bot} เข้ากลุ่มที่ได้รับแจ้งเตือน ABA', { bot: bot ? h('a', { href: safeHref(`https://t.me/${bot}`), target: '_blank', rel: 'noopener', text: `@${bot}` }) : t('ของระบบ') })),
-            h('span', { class: 'step-body', text: t('แล้วตั้งบอทเป็นผู้ดูแลกลุ่ม (Admin) เพื่อให้อ่านข้อความของบอท ABA ได้') }))),
+          h('li', null, h('div', null, h('span', { class: 'step-title' }, tn('เพิ่มบอท {bot} เข้ากลุ่มที่ได้รับแจ้งเตือน {bank}', { bot: bot ? h('a', { href: safeHref(`https://t.me/${bot}`), target: '_blank', rel: 'noopener', text: `@${bot}` }) : t('ของระบบ'), bank })),
+            h('span', { class: 'step-body', text: t('แล้วตั้งบอทเป็นผู้ดูแลกลุ่ม (Admin) เพื่อให้อ่านข้อความของบอท {bank} ได้', { bank }) }))),
           h('li', null, h('div', null, h('span', { class: 'step-title', text: t('ส่งข้อความนี้ในกลุ่ม') }),
             h('div', { class: 'cmd' }, h('code', { text: cmd }), h('button', { class: 'btn sm', type: 'button', on: { click: () => copy(cmd) } }, t('คัดลอก'))),
             h('span', { class: 'step-body', text: t('รหัสใช้ได้ {minutes} นาที และใช้ได้ครั้งเดียว', { minutes: p.minutes }) }))),
@@ -3845,17 +3856,23 @@ function accountBlock(ctx, a, { manage, pairing, reload }) {
       a.telegram.invite_link ? [' · ', h('a', { href: safeHref(a.telegram.invite_link), target: '_blank', rel: 'noopener' }, t('ลิงก์เข้ากลุ่ม'))] : null);
   }
 
-  // step 2: ABA notifications into that group
+  // step 2: the bank's notifications into that group (ABA: from the ABA app; Woori: its bot + Woori WON Alert)
+  const appSteps = a.bank === 'WOORI'
+    ? [
+      h('span', { class: 'step-body', text: t('เพิ่ม @Woori_WON_Alert_bot เข้ากลุ่ม "{v}" แล้วพิมพ์ /start บอทจะตอบ Group ID', { v: a.telegram.title ?? '' }) }),
+      h('span', { class: 'step-body', text: t('ในแอป Woori: My Account → ⋮ ที่บัญชี KHR และที่บัญชี USD → Woori WON Alert → วาง Group ID → เลือกเฉพาะรายการเงินเข้า → Submit → ใส่ PIN') }),
+    ]
+    : [h('span', { class: 'step-body', text: t('ในแอป ABA เปิดการแจ้งเตือนรายการเข้าทาง Telegram ของบัญชี {khqr_name} แล้วเลือกส่งเข้ากลุ่ม "{v}"', { khqr_name: a.khqr_name, v: a.telegram.title ?? '' }) })];
   const step2Body = linked && !connected
     ? h('div', { class: 'stack' },
-      a.telegram.invite_link ? h('span', { class: 'step-body' }, tn('เข้ากลุ่มด้วย {link} ก่อน (บัญชี Telegram ที่ใช้กับแอป ABA)', { link: h('a', { href: safeHref(a.telegram.invite_link), target: '_blank', rel: 'noopener' }, t('ลิงก์นี้')) })) : null,
-      h('span', { class: 'step-body', text: t('ในแอป ABA เปิดการแจ้งเตือนรายการเข้าทาง Telegram ของบัญชี {khqr_name} แล้วเลือกส่งเข้ากลุ่ม "{v}"', { khqr_name: a.khqr_name, v: a.telegram.title ?? '' }) }),
-      h('span', { class: 'step-body', text: t('เมื่อบอท ABA เข้ากลุ่มหรือมีเงินเข้ารายการแรก บัญชีจะเปลี่ยนเป็น "พร้อมรับเงิน" เอง') }))
+      a.telegram.invite_link ? h('span', { class: 'step-body' }, tn('เข้ากลุ่มด้วย {link} ก่อน (บัญชี Telegram ที่ใช้กับแอป {bank})', { link: h('a', { href: safeHref(a.telegram.invite_link), target: '_blank', rel: 'noopener' }, t('ลิงก์นี้')), bank })) : null,
+      appSteps,
+      h('span', { class: 'step-body', text: t('เมื่อบอท {bank} เข้ากลุ่มหรือมีเงินเข้ารายการแรก บัญชีจะเปลี่ยนเป็น "พร้อมรับเงิน" เอง ลองโอนยอดเล็กๆ เพื่อตรวจ', { bank }) }))
     : connected ? h('span', { class: 'step-body', text: t('เชื่อมแล้ว {whenFull}', { whenFull: whenFull(a.aba_connected_at) }) }) : null;
 
   const steps = h('ol', { class: 'steps' },
     h('li', { class: linked ? 'done' : 'now' }, h('div', null, h('span', { class: 'step-title', text: t('ผูกกลุ่ม Telegram') }), step1Body)),
-    h('li', { class: connected ? 'done' : linked ? 'now' : '' }, h('div', null, h('span', { class: 'step-title', text: t('ส่งแจ้งเตือน ABA เข้ากลุ่ม') }), step2Body)),
+    h('li', { class: connected ? 'done' : linked ? 'now' : '' }, h('div', null, h('span', { class: 'step-title', text: t('ส่งแจ้งเตือน {bank} เข้ากลุ่ม', { bank }) }), step2Body)),
     h('li', { class: a.status === 'active' ? 'done' : '' }, h('div', null, h('span', { class: 'step-title', text: t('พร้อมรับเงินผ่านเว็บไซต์') }),
       a.status === 'active' ? h('span', { class: 'step-body' }, tn('สร้างคำขอผ่าน API ด้วย {code}', { code: h('code', { class: 'mono', text: `account_id: ${a.id}` }) })) : null)));
 
@@ -3889,8 +3906,9 @@ function accountBlock(ctx, a, { manage, pairing, reload }) {
 
   return h('article', { class: 'acct', 'aria-label': a.label },
     h('div', { class: 'acct-top' },
-      h('div', { class: 'acct-name' }, h('h3', { text: a.label }), h('span', { class: 'muted small' }, a.khqr_name, ' · ', h('span', { class: 'mono', text: a.khqr_identity }))),
-      badge(labelPair(ACCOUNT_STATUS, a.status))),
+      h('div', { class: 'acct-name' }, h('h3', { text: a.label }),
+        h('span', { class: 'muted small' }, badge([bank, '']), ' ', a.khqr_name, ' · ', h('span', { class: 'mono', text: a.khqr_identity }))),
+      badge(a.status === 'waiting_aba' ? [t('รอเชื่อมแจ้งเตือน {bank}', { bank }), 'b-wait'] : labelPair(ACCOUNT_STATUS, a.status))),
     a.status === 'disabled' ? null : steps,
     h('dl', { class: 'kv' },
       h('dt', { text: 'account_id' }), h('dd', { class: 'mono', text: String(a.id) }),
@@ -3911,7 +3929,7 @@ function renameAccount(ctx, a, reload) {
   });
 }
 
-/** QR image upload (or pasted KHQR text) for an ABA account. body() returns what the API expects. */
+/** QR image upload (or pasted KHQR text) for a bank account (ABA or Woori). body() returns what the API expects. */
 function qrInput() {
   let imageData = null;
   const preview = h('img', { class: 'qr-preview', alt: t('ตัวอย่าง QR'), hidden: true });
@@ -3938,7 +3956,7 @@ function qrInput() {
   const khqr = h('textarea', { class: 'inp', name: 'khqr', rows: 3, placeholder: '000201010211...', spellcheck: 'false' });
   return {
     el: [
-      h('div', { class: 'field' }, h('span', { text: t('QR ร้านจากแอป ABA (KHQR)') }),
+      h('div', { class: 'field' }, h('span', { text: t('QR รับเงินจากแอปธนาคาร (ABA หรือ Woori)') }),
         h('div', { class: 'drop' }, h('div', { class: 'actions' }, fileLabel, fileName), fileInput, preview),
         h('span', { class: 'hint', text: t('ใช้ QR รับเงินของร้าน (แบบไม่ใส่ยอด) ระบบจะสร้าง QR ที่ล็อกยอดให้แต่ละ order เอง') })),
       h('details', null, h('summary', { class: 'small', text: t('หรือวางข้อความใน QR แทน') }), field(t('ข้อความ KHQR'), khqr)),
@@ -3958,21 +3976,21 @@ function addAccountDialog(ctx, reload) {
     qr.el,
     formMsg(),
     h('div', { class: 'modal-foot' }, h('button', { class: 'btn primary', type: 'submit' }, t('เพิ่มบัญชี'))));
-  const m = modal({ title: t('เพิ่มบัญชี ABA'), content: form });
+  const m = modal({ title: t('เพิ่มบัญชีธนาคาร'), content: form });
   onSubmit(form, async (fd) => {
     const body = { label: String(fd.get('label')).trim(), ...qr.body() };
     const r = await api(`${ctx.base}/accounts`, { method: 'POST', body });
     m.close();
-    toast(t('เพิ่มบัญชี {label} ({khqr_name}) แล้ว ขั้นต่อไป: ผูกกลุ่ม Telegram', { label: r.data.label, khqr_name: r.data.khqr_name }));
+    toast(t('เพิ่มบัญชี {label} ({khqr_name} · {bank}) แล้ว ขั้นต่อไป: ผูกกลุ่ม Telegram', { label: r.data.label, khqr_name: r.data.khqr_name, bank: bankLabel(r.data.bank) }));
     reload();
   });
 }
 
-/** Same ABA account, new QR (e.g. the shop name changed in ABA). Another ABA account = add a new account. */
+/** Same account, new QR (e.g. the shop name changed at the bank). Another account = add a new account. */
 function replaceQrDialog(ctx, a, reload) {
   const qr = qrInput();
   const form = h('form', { class: 'form', novalidate: true },
-    h('p', { class: 'note', text: t('ใช้ได้กับบัญชี ABA เดิมเท่านั้น (ตอนนี้: {khqr_name}) ถ้าเป็นบัญชี ABA อื่น ให้เพิ่มเป็นบัญชีใหม่แล้วปิดบัญชีนี้ ประวัติรายการจะได้ไม่ปนกัน ระหว่างที่มีคำขอชำระเงินที่ยังจ่ายได้ จะเปลี่ยนไม่ได้', { khqr_name: a.khqr_name }) }),
+    h('p', { class: 'note', text: t('ใช้ได้กับบัญชีเดิมเท่านั้น (ตอนนี้: {khqr_name}) ถ้าเป็นบัญชีอื่น ให้เพิ่มเป็นบัญชีใหม่แล้วปิดบัญชีนี้ ประวัติรายการจะได้ไม่ปนกัน ระหว่างที่มีคำขอชำระเงินที่ยังจ่ายได้ จะเปลี่ยนไม่ได้', { khqr_name: a.khqr_name }) }),
     qr.el,
     formMsg(),
     h('div', { class: 'modal-foot' }, h('button', { class: 'btn primary', type: 'submit' }, t('เปลี่ยน QR'))));
@@ -4030,14 +4048,14 @@ const json = (value) => JSON.stringify(value, null, 2);
 function apiExamples(base) {
   const id = 'pQ7wq3Jf0V2l9xYkCm4Tbg';
   const payment = (extra = {}) => ({
-    id, account_id: 1, order_ref: 'ORDER-1001', status: 'pending', currency: 'USD', amount: '12.50', pay_amount: '12.49', adjustment: '-0.01',
+    id, account_id: 1, bank: 'ABA', order_ref: 'ORDER-1001', status: 'pending', currency: 'USD', amount: '12.50', pay_amount: '12.49', adjustment: '-0.01',
     created_at: '2026-12-02T10:15:00.000+07:00', expires_at: '2026-12-02T10:30:00.000+07:00', paid_at: null, trx_id: null,
     pay_url: `${base}/pay/${id}`, qr_image_url: `${base}/pay/${id}/qr.png`, qr_string: '00020101021230510016abaakhppxxx@abaa01151251011...6304A1B2',
     customer_ref: 'customer-42', metadata: { cart_id: 'A12' }, ...extra,
   });
   const paid = payment({ status: 'paid', paid_at: '2026-12-02T10:16:12.000+07:00', trx_id: '100034567890', qr_string: null });
   const transaction = {
-    trx_id: '100034567890', apv: '123456', amount: '12.49', currency: 'USD', payer_name: 'SOK DARA', payer_account: '*123', method: 'ABA PAY',
+    trx_id: '100034567890', bank: 'ABA', apv: '123456', amount: '12.49', currency: 'USD', payer_name: 'SOK DARA', payer_account: '*123', method: 'ABA PAY',
     merchant: 'YOUR SHOP', paid_at: '2026-12-02T10:16:00.000+07:00', received_at: '2026-12-02T10:16:05.000+07:00', source: 'telegram_bot',
   };
   const headers = 'X-Api-Key: mk_...\nX-Timestamp: 1796000000\nX-Nonce: b7f3c1d2e4a59687\nX-Signature: v1=...';
@@ -4045,7 +4063,7 @@ function apiExamples(base) {
     endpoints: [
       {
         method: 'POST', path: '/v1/payments', title: t('สร้างคำขอชำระเงิน'), status: 201,
-        note: t('ต้องมี header Idempotency-Key (ส่งซ้ำด้วยค่าเดิมได้อย่างปลอดภัยเมื่อเน็ตหลุด) ส่งได้แค่ amount ก็พอ ถ้าไม่ส่ง order_ref ระบบออกเลข UUID ให้ ร้านที่มีหลายบัญชี ABA ต้องส่ง account_id ลูกค้าต้องโอนยอด pay_amount'),
+        note: t('ต้องมี header Idempotency-Key (ส่งซ้ำด้วยค่าเดิมได้อย่างปลอดภัยเมื่อเน็ตหลุด) ส่งได้แค่ amount ก็พอ ถ้าไม่ส่ง order_ref ระบบออกเลข UUID ให้ ไม่ส่ง account_id = ใช้บัญชีที่เก่าที่สุดของร้านที่พร้อมรับเงิน ส่ง account_id เพื่อให้ลูกค้าเลือกธนาคารเอง (ดู bank จาก GET /v1/accounts) ลูกค้าต้องโอนยอด pay_amount'),
         request: `POST ${base}/v1/payments\n${headers}\nIdempotency-Key: order-1001-try-1\nContent-Type: application/json\n\n${json({ amount: '12.50', currency: 'USD', order_ref: 'ORDER-1001', customer_ref: 'customer-42', return_url: 'https://shop.example.com/orders/1001', metadata: { cart_id: 'A12' } })}`,
         response: json({ ok: true, created: true, data: payment() }),
       },
@@ -4067,10 +4085,10 @@ function apiExamples(base) {
         response: json({ ok: true, data: payment({ status: 'cancelled', qr_string: null }) }),
       },
       {
-        method: 'GET', path: '/v1/accounts', title: t('บัญชี ABA ของร้าน'),
-        note: t('ใช้ id เป็น account_id ตอนสร้างคำขอ ถ้าร้านมีหลายบัญชี ready = พร้อมรับเงิน'),
+        method: 'GET', path: '/v1/accounts', title: t('บัญชีรับเงินของร้าน'),
+        note: t('ให้ลูกค้าเลือกธนาคารบนเว็บของร้าน: แสดงปุ่มเฉพาะบัญชีที่ ready = true แล้วส่ง id ของบัญชีที่เลือกเป็น account_id ตอนสร้างคำขอ bank = ABA หรือ WOORI'),
         request: `GET ${base}/v1/accounts\n${headers}`,
-        response: json({ ok: true, data: [{ id: 1, label: t('สาขาหลัก'), name: 'YOUR SHOP', ready: true }] }),
+        response: json({ ok: true, data: [{ id: 1, label: t('สาขาหลัก'), name: 'YOUR SHOP', bank: 'ABA', ready: true }, { id: 2, label: 'Woori', name: 'YOUR SHOP', bank: 'WOORI', ready: true }] }),
       },
       {
         method: 'GET', path: '/v1/ping', title: t('ทดสอบ key และนาฬิกาเครื่อง'),
@@ -4173,9 +4191,8 @@ const API_ERRORS = [
   ['422', 'idempotency_key_reused', tk('ใช้ Idempotency-Key เดิมกับข้อมูลที่ต่างกัน')],
   ['400', 'invalid_request', tk('ข้อมูลไม่ถูกต้อง ดูรายละเอียดใน message')],
   ['409', 'order_ref_in_use', tk('order นี้มีคำขอที่ยังจ่ายได้แต่ยอดต่างกัน: ใช้ order_ref ใหม่ หรือไม่ส่ง order_ref')],
-  ['400', 'account_required', tk('ร้านมีหลายบัญชี ABA ต้องส่ง account_id (ดูจาก GET /v1/accounts)')],
-  ['409', 'no_active_account', tk('ยังไม่มีบัญชี ABA ที่พร้อมรับเงิน')],
-  ['409', 'account_not_ready', tk('บัญชีนี้ยังไม่พร้อม (ยังไม่ผูกกลุ่ม Telegram หรือยังไม่เชื่อมแจ้งเตือน ABA)')],
+  ['409', 'no_active_account', tk('ยังไม่มีบัญชีที่พร้อมรับเงิน')],
+  ['409', 'account_not_ready', tk('บัญชีนี้ยังไม่พร้อม (ยังไม่ผูกกลุ่ม Telegram หรือยังไม่เชื่อมแจ้งเตือนธนาคาร)')],
   ['429', 'too_many_pending', tk('ลูกค้าคนนี้มีคำขอที่ยังไม่จ่ายมากเกินไป')],
   ['404', 'not_found', tk('ไม่พบคำขอชำระเงิน')],
 ];

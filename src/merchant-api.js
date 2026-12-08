@@ -54,7 +54,7 @@ export function registerMerchantApi(app, { apiKeys, merchants, intents, intentBe
     const accounts = await merchants.listAccounts(req.merchant.id);
     return {
       ok: true,
-      data: accounts.map((a) => ({ id: a.id, label: a.label, name: a.khqr_name, ready: a.status === 'active' })),
+      data: accounts.map((a) => ({ id: a.id, label: a.label, name: a.khqr_name, bank: a.bank, ready: a.status === 'active' })),
     };
   });
 

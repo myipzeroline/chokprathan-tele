@@ -22,6 +22,7 @@ export function schemaStatements(t) {
     `CREATE TABLE IF NOT EXISTS ${t.accounts} (
       id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
       merchant_id   BIGINT UNSIGNED NOT NULL,
+      bank          VARCHAR(10) CHARACTER SET ascii NOT NULL DEFAULT 'ABA' COMMENT 'ABA | WOORI, from the Bakong account in the QR',
       label         VARCHAR(100) NOT NULL,
       khqr_template TEXT NOT NULL,
       khqr_identity VARCHAR(60) CHARACTER SET ascii NOT NULL COMMENT 'ABA merchant id / Bakong account from the QR',
@@ -177,6 +178,7 @@ export function schemaStatements(t) {
       id             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'cursor for after_id',
       merchant_id    BIGINT UNSIGNED NULL COMMENT 'NULL = arrived in a Telegram group not linked yet',
       account_id     BIGINT UNSIGNED NULL,
+      bank           VARCHAR(10) CHARACTER SET ascii NOT NULL DEFAULT 'ABA' COMMENT 'bank whose Telegram bot sent it: ABA | WOORI',
       trx_id         VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT 'ABA Trx. ID',
       apv            VARCHAR(20)   NULL,
       amount         DECIMAL(18,2) NOT NULL,
@@ -213,6 +215,7 @@ export function schemaStatements(t) {
       id             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
       merchant_id    BIGINT UNSIGNED NULL,
       account_id     BIGINT UNSIGNED NULL,
+      bank           VARCHAR(10) CHARACTER SET ascii NOT NULL DEFAULT 'ABA' COMMENT 'bank whose Telegram bot sent it: ABA | WOORI',
       source         VARCHAR(20) CHARACTER SET ascii NOT NULL,
       source_key     VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
       tg_chat_id     BIGINT        NULL,
@@ -228,6 +231,7 @@ export function schemaStatements(t) {
       id               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
       merchant_id      BIGINT UNSIGNED NULL,
       account_id       BIGINT UNSIGNED NULL,
+      bank             VARCHAR(10) CHARACTER SET ascii NOT NULL DEFAULT 'ABA' COMMENT 'bank of its account: ABA | WOORI',
       public_id        VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT 'random id in the payment-page URL',
       order_ref        VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT 'merchant order id',
       customer_ref     VARCHAR(100)  NULL,
@@ -322,6 +326,16 @@ export function upgradeStatements(t) {
     `INSERT IGNORE INTO ${t.settings} (name, value) VALUES ('fee_rate', '${INITIAL_FEE_RATE}')`,
     `ALTER TABLE ${t.tx}
        ADD COLUMN IF NOT EXISTS fee DECIMAL(18,2) NULL COMMENT 'platform fee, locked when the payment reached its shop (superadmin only); NULL = none' AFTER created_at`,
+    // Woori Bank next to ABA: the bank of each account (from its QR), of each stored message (from the bot that sent
+    // it) and of each payment request (its account's). Everything stored before is ABA.
+    `ALTER TABLE ${t.accounts}
+       ADD COLUMN IF NOT EXISTS bank VARCHAR(10) CHARACTER SET ascii NOT NULL DEFAULT 'ABA' COMMENT 'ABA | WOORI, from the Bakong account in the QR' AFTER merchant_id`,
+    `ALTER TABLE ${t.tx}
+       ADD COLUMN IF NOT EXISTS bank VARCHAR(10) CHARACTER SET ascii NOT NULL DEFAULT 'ABA' COMMENT 'bank whose Telegram bot sent it: ABA | WOORI' AFTER account_id`,
+    `ALTER TABLE ${t.unparsed}
+       ADD COLUMN IF NOT EXISTS bank VARCHAR(10) CHARACTER SET ascii NOT NULL DEFAULT 'ABA' COMMENT 'bank whose Telegram bot sent it: ABA | WOORI' AFTER account_id`,
+    `ALTER TABLE ${t.intents}
+       ADD COLUMN IF NOT EXISTS bank VARCHAR(10) CHARACTER SET ascii NOT NULL DEFAULT 'ABA' COMMENT 'bank of its account: ABA | WOORI' AFTER account_id`,
   ];
 }
 

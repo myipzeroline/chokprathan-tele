@@ -19,3 +19,9 @@ test('a QR amount raised above the price is explained as a fee', () => {
   const html = renderPayPage({ state: state('12.00', '12.01'), publicId: 'p1', nonce: 'n' });
   assert.match(html, /Order total \$12\.00 incl\. \$0\.01 fee/);
 });
+
+test('the payment page works for any bank: no ABA-only instruction', () => {
+  const html = renderPayPage({ state: state('12.00', '11.99'), publicId: 'p1', nonce: 'n' });
+  assert.match(html, /Open any KHQR banking app \(ABA, ACLEDA, Wing, Woori…\)/);
+  assert.doesNotMatch(html, /ABA Mobile/);
+});

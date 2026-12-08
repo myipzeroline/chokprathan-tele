@@ -142,9 +142,9 @@ export class PaymentIntents {
           // INSERT … SELECT: only while the account still has the QR this request was built from
           res = await retrying(() => this.pool.query(
             `INSERT INTO ${this.t.intents}
-               (merchant_id, account_id, public_id, order_ref, customer_ref, currency, amount, pay_amount, status, pending_slot,
+               (merchant_id, account_id, bank, public_id, order_ref, customer_ref, currency, amount, pay_amount, status, pending_slot,
                 qr_string, qr_md5, return_url, metadata, created_via, created_at, expires_at)
-             SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?
+             SELECT ?, ?, bank, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?
                FROM ${this.t.accounts} WHERE id = ? AND khqr_template = ?`,
             [merchantId, account.id, newPublicId(), p.orderRef, p.customerRef, p.currency, p.amount, payAmount, qr, md5,
               p.returnUrl, p.metadata, createdVia, this.#db(created), this.#db(expires), account.id, template],
@@ -215,12 +215,12 @@ export class PaymentIntents {
           // only while the account still has the QR this one was built from
           res = await retrying(() => this.pool.query(
             `UPDATE ${this.t.intents}
-                SET account_id = ?, currency = ?, amount = ?, pay_amount = ?, status = 'pending', pending_slot = 1,
+                SET account_id = ?, bank = ?, currency = ?, amount = ?, pay_amount = ?, status = 'pending', pending_slot = 1,
                     qr_string = ?, qr_md5 = ?, created_at = ?, expires_at = ?, renewals = renewals + ?,
                     customer_ref = COALESCE(?, customer_ref), return_url = COALESCE(?, return_url), metadata = COALESCE(?, metadata)
               WHERE id = ? AND status <> 'paid'
                 AND EXISTS (SELECT 1 FROM ${this.t.accounts} a WHERE a.id = ? AND a.khqr_template = ?)`,
-            [acc.id, p.currency, p.amount, payAmount, qr, md5, kept ? row.created_at : this.#db(created), this.#db(expires),
+            [acc.id, acc.bank, p.currency, p.amount, payAmount, qr, md5, kept ? row.created_at : this.#db(created), this.#db(expires),
               countRenewal ? 1 : 0, p.customerRef ?? null, p.returnUrl ?? null, p.metadata ?? null, row.id, acc.id, acc.khqr_template],
           ));
         } catch (err) {
@@ -333,7 +333,7 @@ export class PaymentIntents {
   async transaction(trxId) {
     if (!trxId) return null;
     const [row] = await this.pool.query(
-      `SELECT trx_id, apv, amount, currency, payer_name, payer_account, method, merchant, paid_at, received_at, source
+      `SELECT trx_id, bank, apv, amount, currency, payer_name, payer_account, method, merchant, paid_at, received_at, source
          FROM ${this.t.tx} WHERE trx_id = ?`,
       [trxId],
     );
@@ -393,17 +393,21 @@ export class PaymentIntents {
     return matched;
   }
 
-  /** Superadmin: link a specific payment to an order (after a review alert). Same ABA account only. */
+  /** Staff: link a specific payment to an order (after a review alert). Same account, and reported by that account's bank. */
   async manualMatch(merchantId, orderRef, trxId, { force = false } = {}) {
     const row = await this.#rowByOrder(merchantId, orderRef);
     if (!row) throw new IntentError(404, 'not_found', 'payment request not found');
     if (row.status === 'paid') throw new IntentError(409, 'already_paid', 'this order is already paid', this.toDto(row));
     const [tx] = await this.pool.query(
-      `SELECT trx_id, merchant_id, amount, currency, account_id, claimed_at, claimed_ref FROM ${this.t.tx} WHERE trx_id = ?`, [trxId]);
+      `SELECT trx_id, merchant_id, bank, amount, currency, account_id, claimed_at, claimed_ref FROM ${this.t.tx} WHERE trx_id = ?`, [trxId]);
     // another shop's payment answers like an unknown one: shops cannot probe what others received
     if (!tx || tx.merchant_id !== merchantId) throw new IntentError(404, 'transaction_not_found', 'no transaction with this trx_id');
     if (tx.account_id !== row.account_id) {
-      throw new IntentError(409, 'wrong_account', 'this payment went to a different ABA account than the order');
+      throw new IntentError(409, 'wrong_account', 'this payment went to a different account than the order');
+    }
+    // another bank's bot posted it in this account's group (flagged bank_mismatch): it is not this account's money
+    if (tx.bank !== (row.bank ?? 'ABA')) {
+      throw new IntentError(409, 'wrong_bank', `this payment was reported by ${tx.bank}, but the order's account is at ${row.bank ?? 'ABA'}`);
     }
     if (tx.claimed_at) throw new IntentError(409, 'transaction_already_used', `already used by ${tx.claimed_ref}`);
     const fits = tx.currency === row.currency && (tx.amount === row.pay_amount || tx.amount === row.amount);
@@ -642,6 +646,7 @@ export class PaymentIntents {
       id: row.public_id,
       merchant_id: row.merchant_id,
       account_id: row.account_id,
+      bank: row.bank ?? 'ABA',
       order_ref: row.order_ref,
       status,
       currency: row.currency,

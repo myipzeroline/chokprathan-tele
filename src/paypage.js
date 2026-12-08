@@ -48,7 +48,7 @@ export function renderPayPage({ state, publicId, nonce }) {
       <div class="timer" id="timer">&nbsp;</div><div class="bar"><i id="bar"></i></div>
       <a class="btn primary" id="save" href="/pay/${esc(publicId)}/qr.png?download=1&amp;v=${state.expires_at}">Save QR image</a>
       <ol class="how">
-        <li>Open ABA Mobile or any KHQR banking app</li>
+        <li>Open any KHQR banking app (ABA, ACLEDA, Wing, Woori…)</li>
         <li>Tap Scan, then scan this code or pick the saved image</li>
         <li>Confirm. The amount is already filled in, please don't change it</li>
       </ol>

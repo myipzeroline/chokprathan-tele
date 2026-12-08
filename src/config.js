@@ -108,6 +108,8 @@ export const config = {
     chatIds: list('TG_CHAT_IDS'),
     // trusted ABA notification bots; default = the official "PayWay by ABA" bot
     senderIds: list('TG_SENDER_IDS').length ? list('TG_SENDER_IDS') : ['1148497258'],
+    // trusted Woori Bank alert bot ids; empty = @Woori_WON_Alert_bot is known by its username until its id is set here
+    wooriSenderIds: list('TG_WOORI_SENDER_IDS'),
     pollIntervalSec: int('TG_POLL_INTERVAL_SEC', 15),
     backfillLimit: int('TG_BACKFILL_LIMIT', 200),
   },

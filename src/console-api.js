@@ -1,4 +1,5 @@
 import QRCode from 'qrcode';
+import { bankName } from './banks.js';
 import {
   can, MERCHANT_PERMISSIONS, ROLES, PLATFORM_PERMISSIONS, PLATFORM_MENUS, PLATFORM_ROLES, isPlatformUser, isPlatformSide,
 } from './rbac.js';
@@ -364,7 +365,7 @@ export function registerConsoleApi(app, deps) {
     schema: { params: idParam('id') },
   }, async (req) => ({
     ok: true,
-    data: (await merchants.listAccounts(req.params.id)).map(({ id, label, khqr_name, status }) => ({ id, label, khqr_name, status })),
+    data: (await merchants.listAccounts(req.params.id)).map(({ id, bank, label, khqr_name, status }) => ({ id, bank, label, khqr_name, status })),
   }));
 
   route('GET', '/users', authed(needPlatform('platform.users.view')), async () => ({ ok: true, data: await users.listUsers(null) }));
@@ -670,7 +671,7 @@ export function registerConsoleApi(app, deps) {
       const r = await reports.daily({ merchantId: req.mid, from: req.query.from, to: req.query.to });
       await audit.record({ actor: userActor(actor(req)), merchantId: req.mid, action: 'report.export', ip: req.ip, details: r.range });
       return csv(reply, `report-${req.mid}-${r.range.from}_${r.range.to}.csv`, Reports.csv(r.rows, [
-        ['day', 'date'], ['account_label', 'ABA account'], ['currency', 'currency'], ['count', 'payments'], ['total', 'total'],
+        ['day', 'date'], ['account_label', 'account'], ['currency', 'currency'], ['count', 'payments'], ['total', 'total'],
         ['linked_count', 'linked to orders'], ['linked_total', 'linked total'],
       ]));
     });
@@ -724,8 +725,8 @@ export function registerConsoleApi(app, deps) {
     if (account.tg_chat_id != null) throw new ConsoleError(409, 'already_linked', 'บัญชีนี้ผูกกลุ่มแล้ว');
     const merchant = await merchants.getRow(req.mid);
     const group = await groupCreator.createGroup({
-      title: `${merchant.name} · ${account.label} · ABA`,
-      about: `แจ้งเตือนเงินเข้า ABA ของ ${account.khqr_name} (สร้างโดยระบบรับชำระเงิน)`,
+      title: `${merchant.name} · ${account.label} · ${bankName(account.bank)}`,
+      about: `แจ้งเตือนเงินเข้า ${bankName(account.bank)} ของ ${account.khqr_name} (สร้างโดยระบบรับชำระเงิน)`,
       botUsername: botInfo()?.username,
     });
     await audit.record({ actor: userActor(actor(req)), merchantId: req.mid, action: 'account.auto_group', target: group.chatId, ip: req.ip });

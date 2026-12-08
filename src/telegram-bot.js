@@ -1,9 +1,17 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { looksLikeAba } from './parser.js';
+import { looksLikeWoori } from './parser-woori.js';
+import { WOORI_BOT_USERNAME, bankName } from './banks.js';
 
 const API_BASE = 'https://api.telegram.org';
 const LONG_POLL_SEC = 50;
 const ALLOWED_UPDATES = ['message', 'channel_post', 'my_chat_member'];
+const looksLikeBank = (text) => looksLikeAba(text) || looksLikeWoori(text);
+// what the group still has to do after "/pair", by the bank of the account
+const NEXT_STEP = {
+  ABA: 'ขั้นต่อไป: เปิดแอป ABA แล้วตั้งให้ส่งแจ้งเตือนรายการเข้าที่กลุ่มนี้',
+  WOORI: `ขั้นต่อไป: เพิ่ม @${WOORI_BOT_USERNAME} เข้ากลุ่มนี้ พิมพ์ /start แล้วนำ Group ID ที่ได้ไปตั้ง Woori WON Alert ในแอป Woori (เลือกเฉพาะรายการเงินเข้า)`,
+};
 
 /** Minimal Bot API client on top of the built-in fetch. Error messages never contain the token. */
 export class TelegramBotApi {
@@ -57,12 +65,13 @@ export function telegramBotConfigProblem(tg) {
 }
 
 /**
- * Platform bot (Bot API 10.0+). One bot sits in every merchant's ABA notification group. Each message is
- * routed by its chat id to the ABA account linked to that group (MerchantService.resolveChat):
+ * Platform bot (Bot API 10.0+). One bot sits in every merchant's bank notification group. Each message is
+ * routed by its chat id to the account linked to that group (MerchantService.resolveChat):
  *   - "/pair CODE" in a group links the group to the account that generated the code in the console,
- *   - the ABA bot joining / posting marks the account as connected,
- *   - notifications from the trusted ABA bot are stored for that account (or as "unrouted" if the group is
- *     not linked yet; they are attached automatically once it is).
+ *   - the bot of the account's bank joining / posting marks the account as connected,
+ *   - notifications from a trusted bank bot (ABA: TG_SENDER_IDS; Woori: TG_WOORI_SENDER_IDS, or its username until
+ *     that is set) are stored with that bank for the account (or as "unrouted" if the group is not linked yet; they
+ *     are attached automatically once it is). Another bank's bot in an account's group is stored but flagged.
  *
  * Fast    : getUpdates long polling -> Telegram answers the moment a message arrives.
  * No loss : an update is confirmed only by asking for offset > update_id, and we do that only after
@@ -78,6 +87,7 @@ export class TelegramBotCollector {
   #touched = new Map();
   #pairAttempts = new Map();
   #linkAttempts = new Map();
+  #namedWoori = new Set();
 
   /** privateLinks: links a private chat from "/start CODE" (the superadmin's fee report, FeeTelegram). */
   constructor({ config, pipeline, merchants, logger, api, audit = null, privateLinks = null }) {
@@ -87,7 +97,10 @@ export class TelegramBotCollector {
     this.pipeline = pipeline;
     this.merchants = merchants;
     this.log = logger.child({ mod: 'telegram-bot' });
-    this.senders = new Set(config.tg.senderIds);
+    // trusted bank bots (or channels) by id -> bank; the Woori bot is known by its username until its id is pinned
+    const woori = config.tg.wooriSenderIds ?? [];
+    this.senderBanks = new Map([...config.tg.senderIds.map((id) => [String(id), 'ABA']), ...woori.map((id) => [String(id), 'WOORI'])]);
+    this.wooriByName = woori.length === 0;
     this.me = null;
     this.state = { bot: null, polling: false, received: 0, unrouted: 0, ignoredUntrusted: 0, lastUpdateAt: null, lastError: null };
   }
@@ -153,6 +166,22 @@ export class TelegramBotCollector {
     this.state.polling = false;
   }
 
+  /** 'ABA' | 'WOORI' when a Telegram user / bot / channel is a trusted bank bot, else null. */
+  #bankOf(sender) {
+    if (!sender) return null;
+    const id = String(sender.id ?? '');
+    const known = this.senderBanks.get(id);
+    if (known) return known;
+    if (this.wooriByName && sender.is_bot && String(sender.username ?? '').toLowerCase() === WOORI_BOT_USERNAME.toLowerCase()) {
+      if (!this.#namedWoori.has(id)) {
+        this.#namedWoori.add(id);
+        this.log.warn({ botId: id }, `Woori bot accepted by its username; pin it: TG_WOORI_SENDER_IDS=${id}`);
+      }
+      return 'WOORI';
+    }
+    return null;
+  }
+
   async #reply(chatId, text) {
     await this.api.call('sendMessage', { chat_id: chatId, text, link_preview_options: { is_disabled: true } })
       .catch((err) => this.log.warn({ err: err.message, chatId }, 'could not reply in group'));
@@ -169,7 +198,7 @@ export class TelegramBotCollector {
       this.log.info({ chatId, account: account.id, merchantId: account.merchant_id }, 'group paired');
       return this.#reply(chatId, [
         `✅ ผูกกลุ่มนี้กับบัญชี "${account.label}" (${account.khqr_name}) แล้ว`,
-        account.aba_connected_at ? 'บัญชีพร้อมรับเงินแล้ว' : 'ขั้นต่อไป: เปิดแอป ABA แล้วตั้งให้ส่งแจ้งเตือนรายการเข้าที่กลุ่มนี้',
+        account.aba_connected_at ? 'บัญชีพร้อมรับเงินแล้ว' : NEXT_STEP[account.bank] ?? NEXT_STEP.ABA,
       ].join('\n'));
     } catch (err) {
       this.audit?.record({ action: 'telegram.pairing_failed', target: String(chatId), merchantId: null, details: { error: err.code ?? 'error' } });
@@ -244,13 +273,14 @@ export class TelegramBotCollector {
       setTimeout(async () => {
         this.merchants.invalidate?.();
         if (!(await this.merchants.resolveChat(chatId).catch(() => null))) {
-          await this.#reply(chatId, `สวัสดี! ผูกกลุ่มนี้กับบัญชี ABA ของร้าน: สร้างรหัสในหน้า console แล้วพิมพ์ /pair@${this.me.username} รหัส ในกลุ่มนี้`);
+          await this.#reply(chatId, `สวัสดี! ผูกกลุ่มนี้กับบัญชีธนาคารของร้าน: สร้างรหัสในหน้า console แล้วพิมพ์ /pair@${this.me.username} รหัส ในกลุ่มนี้`);
         }
       }, 5000).unref();
     }
-    if (link && joined.some((m) => this.senders.has(String(m.id)))) {
+    const linkBank = link ? link.bank ?? 'ABA' : null; // the account's bank (a link without one is an ABA account)
+    if (link && joined.some((m) => this.#bankOf(m) === linkBank)) {
       if (await this.merchants.markAbaConnected(chatId)) {
-        await this.#reply(chatId, '✅ เชื่อมแจ้งเตือน ABA กับกลุ่มนี้แล้ว บัญชีพร้อมรับเงิน');
+        await this.#reply(chatId, `✅ เชื่อมแจ้งเตือน ${bankName(linkBank)} กับกลุ่มนี้แล้ว บัญชีพร้อมรับเงิน`);
       }
     }
 
@@ -259,30 +289,35 @@ export class TelegramBotCollector {
     const pair = /^\/pair(?:@\w+)?\s+([A-Za-z0-9-]{4,20})\s*$/i.exec(text.trim());
     if (pair) return this.#pair(chatId, msg.chat.title, pair[1]);
 
-    // Only the ABA bot itself is trusted; people can type or forward look-alike texts into the group.
-    const senderId = String(msg.from?.id ?? msg.sender_chat?.id ?? '');
+    // Only the banks' bots themselves are trusted; people can type or forward look-alike texts into the group.
+    const sender = msg.from ?? msg.sender_chat ?? null;
+    const bank = this.#bankOf(sender);
     const forwarded = Boolean(msg.forward_origin || msg.forward_date);
-    if (!this.senders.has(senderId) || forwarded) {
-      if (link && looksLikeAba(text)) {
+    if (!bank || forwarded) {
+      if (link && looksLikeBank(text)) {
         this.state.ignoredUntrusted++;
-        this.log.warn({ chatId, senderId, forwarded }, 'ABA-looking message from an untrusted sender was ignored');
+        this.log.warn({ chatId, senderId: String(sender?.id ?? ''), forwarded }, 'bank-looking message from an untrusted sender was ignored');
       }
       return undefined;
     }
 
     this.state.received++;
-    if (link) {
-      if (!this.#connected.has(chatId)) {
-        this.#connected.add(chatId);
+    if (link && bank === linkBank) {
+      const connectedKey = `${chatId}:${link.accountId}`; // a group linked to another account connects that one too
+      if (!this.#connected.has(connectedKey)) {
+        this.#connected.add(connectedKey);
         await this.merchants.markAbaConnected(chatId);
       }
       if (Date.now() - (this.#touched.get(link.accountId) ?? 0) > 60_000) {
         this.#touched.set(link.accountId, Date.now());
         this.merchants.touchNotification(link.accountId).catch(() => {});
       }
+    } else if (link) {
+      this.log.warn({ chatId, account: link.accountId, bank, accountBank: linkBank },
+        'another bank\'s bot posted in this account\'s group (stored, flagged bank_mismatch, never matched automatically)');
     } else {
       this.state.unrouted++;
-      this.log.warn({ chatId, title: msg.chat.title }, 'ABA notification in a group that is not linked to any account (stored as unrouted)');
+      this.log.warn({ chatId, title: msg.chat.title, bank }, 'bank notification in a group that is not linked to any account (stored as unrouted)');
     }
     const stored = this.pipeline.submit({
       text,
@@ -293,6 +328,9 @@ export class TelegramBotCollector {
       merchantId: link?.merchantId ?? null,
       accountId: link?.accountId ?? null,
       expectedName: link?.khqrName ?? null,
+      bank,
+      expectedBank: linkBank,
+      expectedAccounts: link?.accountNumbers ?? null,
     });
     stored.catch(() => {}); // awaited (and its failure handled) by the caller together with the batch
     return { stored };

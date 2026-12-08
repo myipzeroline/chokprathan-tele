@@ -15,11 +15,15 @@ function fakeRepo({ failTimes = 0, existing = [] } = {}) {
   let nextId = 1;
   let fails = failTimes;
   const calls = [];
+  const rows = { tx: [], unparsed: [] }; // every row it was given, in order
   return {
     calls,
     stored,
+    rows,
     async writeBatch(txRows, unparsedRows) {
       calls.push({ tx: txRows.length, unparsed: unparsedRows.length });
+      rows.tx.push(...txRows);
+      rows.unparsed.push(...unparsedRows);
       await new Promise((r) => setTimeout(r, 5));
       if (fails > 0) {
         fails--;
@@ -49,8 +53,9 @@ const setup = (repoOpts) => {
   const doorbell = new Doorbell();
   let rings = 0;
   doorbell.ring = () => { rings++; };
-  const pipeline = new IngestPipeline({ repo, doorbell, logger: silent });
-  return { repo, pipeline, rings: () => rings };
+  const unparsed = [];
+  const pipeline = new IngestPipeline({ repo, doorbell, logger: silent, onUnparsed: (m) => unparsed.push(m) });
+  return { repo, pipeline, rings: () => rings, unparsed };
 };
 
 test('burst of 1000 messages is written in a handful of round-trips (group commit)', async () => {
@@ -113,4 +118,81 @@ test('close() flushes what is queued, then refuses new work', async () => {
   assert.deepEqual((await Promise.all(pending)).map((r) => r.status), ['inserted', 'inserted', 'inserted']);
   assert.equal(repo.stored.size, 3);
   await assert.rejects(pipeline.submit({ text: msg(600), source: 'test' }), /shutting down/);
+});
+
+// ---------- Woori Bank ----------
+
+const WOORI = 'USD 0.10 is paid via QR Scan by /SOK DARA/Wing Bank (Cambodia) Plc to TEST SHOP on 07-Dec-2026 at 20:26:23/FT26341AA001';
+const WOORI_INTO = 'Received fund into account 22833545 KHR 15,000 from QR payment paid by 50620069/ Thorn Sovanekdoungchanpisey/ '
+  + 'AMK Microfinance Institution Plc to MBQ2 Merchant2 on 13-Sep-2022 at 09:13:00/ FT22213Y9V24';
+const WOORI_SHOP = { bank: 'WOORI', expectedBank: 'WOORI', expectedName: 'TEST SHOP', expectedAccounts: ['11112222', '11113333'] };
+
+test('a Woori message is read by the Woori parser and keeps its bank', async () => {
+  const { repo, pipeline } = setup();
+  const r = await pipeline.submit({ text: WOORI, source: 'telegram_bot', ...WOORI_SHOP });
+  assert.equal(r.status, 'inserted');
+  assert.equal(r.reviewFlag, null);
+  assert.equal(r.trxId, 'FT26341AA001');
+  assert.equal(repo.rows.tx.at(-1).bank, 'WOORI');
+  assert.equal(Object.hasOwn(repo.rows.tx.at(-1), 'receiverAccount'), false, 'not a stored column');
+});
+
+test('flags: another bank, another receiving account, another name; the bank comes first', async () => {
+  const { pipeline } = setup();
+  const flag = async (text, opts) => (await pipeline.submit({ text, source: 'telegram_bot', ...opts })).reviewFlag;
+  assert.equal(await flag(WOORI, { ...WOORI_SHOP, expectedBank: 'ABA' }), 'bank_mismatch');
+  assert.equal(await flag(WOORI_INTO, { ...WOORI_SHOP, expectedName: 'MBQ2 Merchant2' }), 'account_mismatch');
+  assert.equal(await flag(WOORI.replace('FT26341AA001', 'FT26341AA002'), { ...WOORI_SHOP, expectedName: 'OTHER SHOP' }), 'merchant_mismatch');
+  assert.equal(await flag(WOORI.replace('FT26341AA001', 'FT26341AA003'), { ...WOORI_SHOP, expectedBank: 'ABA', expectedName: 'OTHER SHOP' }), 'bank_mismatch');
+});
+
+test('Woori notices and money out are dropped; unknown Woori text is unparsed with its bank', async () => {
+  const { repo, pipeline, unparsed } = setup();
+  const greeting = 'Hello! This is Woori WON Bot by Woori Bank. Below is your Telegram Group ID. Your Telegram Group ID: -608609781';
+  assert.deepEqual(await pipeline.submit({ text: greeting, source: 'telegram_bot', bank: 'WOORI', tgChatId: '-1', tgMessageId: 1 }),
+    { status: 'ignored', reason: 'notice' });
+  const out = 'Payment USD 8.00 from account 22833537 to Bakong I / Woori Bank (Cambodia) Plc. on 13-Sep-2022 at 01:28:59 / FT22213YKQSC';
+  assert.deepEqual(await pipeline.submit({ text: out, source: 'telegram_bot', bank: 'WOORI', tgChatId: '-1', tgMessageId: 2 }),
+    { status: 'ignored', reason: 'outgoing' });
+  assert.equal(repo.calls.length, 0, 'nothing written');
+  const odd = 'Member sent 22833537/ Merchant Testing/TrueMoney Cambodia on 12-Sep-2022 at 18:40:31/FT22213H2KSC';
+  const r = await pipeline.submit({ text: odd, source: 'telegram_bot', bank: 'WOORI', tgChatId: '-1', tgMessageId: 3 });
+  assert.deepEqual(r, { status: 'unparsed', reason: 'not_a_payment' });
+  assert.equal(repo.rows.unparsed.at(-1).bank, 'WOORI');
+  assert.equal(unparsed.at(-1).bank, 'WOORI');
+});
+
+test('ABA stays the default bank', async () => {
+  const { repo, pipeline, unparsed } = setup();
+  await pipeline.submit({ text: msg(7001), source: 'test' });
+  assert.equal(repo.rows.tx.at(-1).bank, 'ABA');
+  await pipeline.submit({ text: 'Welcome to ABA notifications', source: 'telegram', tgChatId: '-100', tgMessageId: 9 });
+  assert.equal(repo.rows.unparsed.at(-1).bank, 'ABA');
+  assert.equal(unparsed.at(-1).bank, 'ABA');
+});
+
+// ---------- review fixes: what cannot be the shop's money coming in ----------
+
+test('a Woori payment that names neither the receiver nor the receiving account is never matched automatically', async () => {
+  const { pipeline } = setup();
+  const transfer = 'Received fund KHR 20,500 from WBC transfer sent by 22834304 / VEANG CHAN on 14-Sep-2022 at 10:14:35 / FT22213SSQ6Q';
+  assert.equal((await pipeline.submit({ text: transfer, source: 'telegram_bot', ...WOORI_SHOP })).reviewFlag, 'receiver_unknown');
+  // in a group not linked yet it is unrouted anyway (no account, never matched)
+  const unlinked = await pipeline.submit({ text: transfer.replace('FT22213SSQ6Q', 'FT22213SSQ7Q'), source: 'telegram_bot', bank: 'WOORI' });
+  assert.equal(unlinked.reviewFlag, null);
+});
+
+test('money paid BY one of the account\'s own numbers is money going out: dropped and logged', async () => {
+  const lines = [];
+  const logger = { info: (o, m) => lines.push(['info', o, m]), warn: (o, m) => lines.push(['warn', o, m]), error: () => {} };
+  const repo = fakeRepo();
+  const pipeline = new IngestPipeline({ repo, doorbell: new Doorbell(), logger });
+  const own = 'USD 5.00 is paid via QR Scan by 11113333/TEST SHOP/Woori Bank (Cambodia) Plc to TEST SHOP on 08-Dec-2026 at 09:00:00/FT26342OWN01';
+  assert.deepEqual(await pipeline.submit({ text: own, source: 'telegram_bot', tgChatId: '-1', tgMessageId: 7, ...WOORI_SHOP }),
+    { status: 'ignored', reason: 'own_account' });
+  const out = 'Payment USD 8.00 from account 22833537 to Bakong I / Woori Bank (Cambodia) Plc. on 13-Sep-2022 at 01:28:59 / FT22213YKQSC';
+  await pipeline.submit({ text: out, source: 'telegram_bot', tgChatId: '-1', tgMessageId: 8, bank: 'WOORI' });
+  assert.equal(repo.calls.length, 0, 'nothing stored');
+  const dropped = lines.filter(([, o]) => o?.reason).map(([, o]) => [o.reason, o.bank, o.tgChatId]);
+  assert.deepEqual(dropped, [['own_account', 'WOORI', '-1'], ['outgoing', 'WOORI', '-1']]);
 });

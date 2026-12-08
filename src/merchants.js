@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { validateTemplate, decodeKhqr } from './khqr.js';
+import { validateTemplate, decodeKhqr, accountNumbersOf } from './khqr.js';
+import { bankOfKhqr } from './banks.js';
 import { randomToken, sha256hex } from './security.js';
 import { userActor, diffChanges } from './audit.js';
 import { dbTimeToIso, toDbTime } from './time.js';
@@ -245,6 +246,7 @@ export class MerchantService {
   publicAccount = (a) => ({
     id: a.id,
     merchant_id: a.merchant_id,
+    bank: a.bank,
     label: a.label,
     khqr_identity: a.khqr_identity,
     khqr_name: a.khqr_name,
@@ -282,15 +284,18 @@ export class MerchantService {
     } catch (err) {
       throw bad(`QR ใช้ไม่ได้: ${err.message}`);
     }
+    // the bank comes from the Bakong account in the QR; a bank whose Telegram alerts cannot be read is refused
+    const bank = bankOfKhqr(info);
+    if (!bank) throw bad('ธนาคารนี้ยังไม่รองรับ (รองรับ ABA และ Woori)');
     const identity = info.merchantId ?? info.accountId;
     let res;
     try {
       res = await this.pool.query(
-        `INSERT INTO ${this.t.accounts} (merchant_id, label, khqr_template, khqr_identity, khqr_name) VALUES (?, ?, ?, ?, ?)`,
-        [merchantId, cleanLabel, String(khqr).trim(), identity, info.merchantName],
+        `INSERT INTO ${this.t.accounts} (merchant_id, bank, label, khqr_template, khqr_identity, khqr_name) VALUES (?, ?, ?, ?, ?, ?)`,
+        [merchantId, bank, cleanLabel, String(khqr).trim(), identity, info.merchantName],
       );
     } catch (err) {
-      if (err.errno === 1062) throw new MerchantError(409, 'account_exists', 'บัญชี ABA นี้ถูกเพิ่มในระบบแล้ว (บัญชีหนึ่งใช้ได้กับร้านเดียว)');
+      if (err.errno === 1062) throw new MerchantError(409, 'account_exists', 'บัญชีนี้ถูกเพิ่มในระบบแล้ว (บัญชีหนึ่งใช้ได้กับร้านเดียว)');
       throw err;
     }
     await this.audit?.record({ actor: userActor(actor), merchantId, action: 'account.create', target: identity, ip });
@@ -308,9 +313,12 @@ export class MerchantService {
         throw bad(`QR ใช้ไม่ได้: ${err.message}`);
       }
       const identity = info.merchantId ?? info.accountId;
-      // same ABA account = the same destination (Bakong account, merchant id, bank); only name/city may differ
-      if (identity !== a.khqr_identity || destinationOf(khqr) !== destinationOf(a.khqr_template)) {
-        throw new MerchantError(409, 'different_account', 'QR นี้เป็นบัญชี ABA อื่น ให้เพิ่มเป็นบัญชีใหม่แล้วปิดบัญชีเดิม');
+      // same account = the same destination (Bakong account, merchant id / account number, bank); only name/city may
+      // differ, so the account's bank never changes either
+      // (Woori also names the customer's USD account in tag 62.07, which payments and alerts rely on: it must stay too)
+      const sameNumbers = a.bank !== 'WOORI' || accountNumbersOf(khqr).join('|') === accountNumbersOf(a.khqr_template).join('|');
+      if (identity !== a.khqr_identity || destinationOf(khqr) !== destinationOf(a.khqr_template) || !sameNumbers) {
+        throw new MerchantError(409, 'different_account', 'QR นี้เป็นบัญชีอื่น ให้เพิ่มเป็นบัญชีใหม่แล้วปิดบัญชีเดิม');
       }
       qr = { template: String(khqr).trim(), name: info.merchantName, identity };
     }
@@ -363,18 +371,18 @@ export class MerchantService {
     return this.publicAccount(fresh);
   }
 
-  /** Account used for a new payment request: the given one, or the merchant's only active account. */
+  /**
+   * Account used for a new payment request: the given one (the shop's website lets its customer pick the bank), or
+   * else the shop's oldest ready account, so a shop that adds a second account never breaks its integration.
+   */
   async accountForPayment(merchantId, accountId = null) {
     const rows = accountId
       ? await this.pool.query(`SELECT * FROM ${this.t.accounts} WHERE id = ? AND merchant_id = ?`, [accountId, merchantId])
-      : await this.pool.query(`SELECT * FROM ${this.t.accounts} WHERE merchant_id = ? AND status = 'active' ORDER BY id`, [merchantId]);
+      : await this.pool.query(`SELECT * FROM ${this.t.accounts} WHERE merchant_id = ? AND status = 'active' ORDER BY id LIMIT 1`, [merchantId]);
     if (!rows.length) throw new MerchantError(accountId ? 404 : 409, accountId ? 'account_not_found' : 'no_active_account',
-      accountId ? 'ไม่พบบัญชีนี้' : 'ร้านนี้ยังไม่มีบัญชี ABA ที่พร้อมรับเงิน');
-    if (!accountId && rows.length > 1) {
-      throw new MerchantError(400, 'account_required', 'ร้านนี้มีหลายบัญชี ต้องระบุ account_id', { accounts: rows.map((a) => a.id) });
-    }
+      accountId ? 'ไม่พบบัญชีนี้' : 'ร้านนี้ยังไม่มีบัญชีที่พร้อมรับเงิน');
     const a = rows[0];
-    if (a.status !== 'active') throw new MerchantError(409, 'account_not_ready', 'บัญชีนี้ยังไม่พร้อมรับเงิน (ต้องผูกกลุ่ม Telegram และเชื่อมแจ้งเตือน ABA ก่อน)');
+    if (a.status !== 'active') throw new MerchantError(409, 'account_not_ready', 'บัญชีนี้ยังไม่พร้อมรับเงิน (ต้องผูกกลุ่ม Telegram และเชื่อมแจ้งเตือนธนาคารก่อน)');
     return a;
   }
 
@@ -423,14 +431,15 @@ export class MerchantService {
       if (err.errno === 1062) throw new MerchantError(409, 'chat_in_use', 'กลุ่มนี้ผูกกับบัญชีอื่นอยู่แล้ว (1 กลุ่มใช้ได้กับ 1 บัญชี)');
       throw err;
     }
-    // Payments that arrived in this group before it was linked now belong to the account; those new to the shop
-    // take its fee as it is now (set first, while merchant_id still holds where they were)
+    // Payments that arrived in this group before it was linked now belong to the account, if they came from the bot
+    // of the account's bank (another bank's stay unrouted); those new to the shop take its fee as it is now (set
+    // first, while merchant_id still holds where they were)
     const claimed = await this.pool.query(
       `UPDATE ${this.t.tx} x
           SET x.fee = IF(x.merchant_id <=> ?, x.fee, (SELECT ${feeOf(this.t, 'x', 'm')} FROM ${this.t.merchants} m WHERE m.id = ?)),
               x.merchant_id = ?, x.account_id = ?
-        WHERE x.tg_chat_id = ? AND x.account_id IS NULL`,
-      [a.merchant_id, a.merchant_id, a.merchant_id, a.id, Number(chatId)],
+        WHERE x.tg_chat_id = ? AND x.account_id IS NULL AND x.bank = ?`,
+      [a.merchant_id, a.merchant_id, a.merchant_id, a.id, Number(chatId), a.bank],
     );
     this.invalidate();
     await this.audit?.record({
@@ -476,16 +485,21 @@ export class MerchantService {
     this.#cacheAt = 0;
   }
 
-  /** chat id -> { accountId, merchantId, khqrName, status, alerts }, refreshed every 15 s or after a change. */
+  /**
+   * chat id -> { accountId, merchantId, khqrName, bank, accountNumbers, status, alerts }, refreshed every 15 s or after
+   * a change. bank / accountNumbers: what the account's QR says, so alerts from another bank's bot or into another
+   * account are flagged.
+   */
   async resolveChat(chatId) {
     if (Date.now() - this.#cacheAt > 15_000) {
       const rows = await this.pool.query(
-        `SELECT a.id, a.merchant_id, a.khqr_name, a.status, a.tg_chat_id, a.tg_alerts, m.status AS merchant_status, m.name AS merchant_name
+        `SELECT a.id, a.merchant_id, a.khqr_name, a.bank, a.khqr_template, a.status, a.tg_chat_id, a.tg_alerts,
+                m.status AS merchant_status, m.name AS merchant_name
            FROM ${this.t.accounts} a JOIN ${this.t.merchants} m ON m.id = a.merchant_id WHERE a.tg_chat_id IS NOT NULL`,
       );
       this.#chatCache = new Map(rows.map((r) => [String(r.tg_chat_id), {
-        accountId: r.id, merchantId: r.merchant_id, khqrName: r.khqr_name, status: r.status,
-        merchantStatus: r.merchant_status, merchantName: r.merchant_name, alerts: Boolean(r.tg_alerts),
+        accountId: r.id, merchantId: r.merchant_id, khqrName: r.khqr_name, bank: r.bank, accountNumbers: accountNumbersOf(r.khqr_template),
+        status: r.status, merchantStatus: r.merchant_status, merchantName: r.merchant_name, alerts: Boolean(r.tg_alerts),
       }]));
       this.#cacheAt = Date.now();
     }

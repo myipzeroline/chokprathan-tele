@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { formatMoney, fromCents, toCents } from './money.js';
+import { bankName } from './banks.js';
 
 const REASONS = {
   paid_full_price: 'จ่ายราคาเต็ม ไม่ใช่ยอดที่ระบบกำหนด',
@@ -10,6 +11,9 @@ const REASONS = {
   no_order: 'ไม่มี order ที่เกี่ยวข้อง',
   unrouted: 'เงินเข้าในกลุ่ม Telegram ที่ยังไม่ได้ผูกกับบัญชีใด',
   merchant_mismatch: 'ชื่อร้านในแจ้งเตือนไม่ตรงกับ QR ของบัญชีนี้ (ไม่จับคู่อัตโนมัติ)',
+  bank_mismatch: 'แจ้งเตือนมาจากบอทของธนาคารอื่น ไม่ใช่ธนาคารของบัญชีนี้ (ไม่จับคู่อัตโนมัติ)',
+  account_mismatch: 'เลขบัญชีในแจ้งเตือนไม่ตรงกับ QR ของบัญชีนี้ (ไม่จับคู่อัตโนมัติ)',
+  receiver_unknown: 'แจ้งเตือนไม่บอกชื่อหรือเลขบัญชีผู้รับ ตรวจในแอปธนาคารก่อนว่าเงินเข้าบัญชีร้านจริง (ไม่จับคู่อัตโนมัติ)',
 };
 
 /**
@@ -153,8 +157,8 @@ export class TelegramAlerts {
     return this.send(this.platformChatId, lines.filter(Boolean).join('\n'));
   }
 
-  unparsed({ reason, text }) {
-    return this.send(this.platformChatId, `❗ อ่านข้อความจาก ABA ไม่ออก (${reason}) ถูกเก็บใน aba_unparsed\n${String(text).slice(0, 300)}`);
+  unparsed({ reason, text, bank = 'ABA' }) {
+    return this.send(this.platformChatId, `❗ อ่านข้อความจาก ${bankName(bank)} ไม่ออก (${reason}) ถูกเก็บใน aba_unparsed\n${String(text).slice(0, 300)}`);
   }
 
   async webhookFailed(intent, err, merchantName = null) {
