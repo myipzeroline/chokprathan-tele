@@ -357,13 +357,19 @@ const field = (label, input, hint) => h('label', { class: 'field' }, h('span', {
 const input = (attrs) => h('input', { class: 'inp', autocomplete: 'off', ...attrs });
 const formMsg = () => h('p', { class: 'form-msg', role: 'alert' });
 
+// ---------- the platform's brand ----------
+
+/** ZEROGATEPAYKH: its icon is the page's favicon, its logo's link sits in index.html (both versioned /brand/ links). */
+const BRAND_NAME = 'ZEROGATEPAYKH';
+const brandIcon = () => h('img', { class: 'brand-icon', src: document.querySelector('link[rel="icon"]')?.getAttribute('href') ?? '', alt: '', width: 30, height: 30 });
+const brandLogo = () => h('img', { class: 'brand-logo', src: document.querySelector('meta[name="brand-logo"]')?.getAttribute('content') ?? '', alt: BRAND_NAME, width: 194, height: 48 });
+
 // ---------- auth screens ----------
 
 function authCard(...content) {
   $root.replaceChildren(h('main', { class: 'auth' }, h('div', { class: 'auth-card' },
     h('div', { class: 'auth-lang' }, langMenu()),
-    h('div', { class: 'brand' }, h('span', { class: 'mark', 'aria-hidden': 'true' }),
-      h('span', { class: 'brand-text' }, h('span', { class: 'brand-name', text: 'Payments Console' }), h('span', { class: 'brand-sub', text: 'KHQR' }))),
+    h('div', { class: 'brand' }, brandLogo()),
     content)));
 }
 
@@ -651,9 +657,9 @@ function menuSearch() {
 
 function sideContent(ctx) {
   const u = S.me.user;
-  const brandName = isPlatformSide() ? 'Payments Console' : (S.me.merchant?.name ?? t('ร้านค้า'));
+  const brandName = isPlatformSide() ? BRAND_NAME : (S.me.merchant?.name ?? t('ร้านค้า'));
   return [
-    h('div', { class: 'brand' }, h('span', { class: 'mark', 'aria-hidden': 'true' }),
+    h('div', { class: 'brand' }, brandIcon(),
       h('span', { class: 'brand-text' }, h('span', { class: 'brand-name', text: brandName }),
         h('span', { class: 'brand-sub', text: isSuper() ? 'Superadmin' : roleLabel(u.role) }))),
     menuSearch(),
@@ -668,8 +674,8 @@ function renderShell(ctx, pageEl) {
   });
   const top = h('header', { class: 'topbar' },
     h('button', { class: 'btn icon menu-toggle', type: 'button', 'aria-label': t('เปิดเมนู'), on: { click: () => { drawer.replaceChildren(...nodes(sideContent(ctx))); drawer.showModal(); } } }, '☰'),
-    h('div', { class: 'brand topbar-brand' }, h('span', { class: 'mark', 'aria-hidden': 'true' }),
-      h('span', { class: 'brand-name', text: ctx.merchant?.name ?? S.me.merchant?.name ?? 'Payments Console' })),
+    h('div', { class: 'brand topbar-brand' }, brandIcon(),
+      h('span', { class: 'brand-name', text: ctx.merchant?.name ?? S.me.merchant?.name ?? BRAND_NAME })),
     h('div', { class: 'topbar-end' }, langMenu(), profileMenu()));
   $root.replaceChildren(h('div', { class: 'shell' },
     h('aside', { class: 'side' }, sideContent(ctx)),

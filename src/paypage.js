@@ -1,13 +1,15 @@
 import { formatMoney, fromCents, toCents } from './money.js';
 import { bankName } from './banks.js';
 import { bankLogoPath } from './bank-logos.js';
+import { BRAND, brandLogoPath } from './brand.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 const STYLE = `
 :root{--red:#e1232e;--ink:#16181d;--muted:#6b7280;--line:#e5e7eb;--bg:#f4f5f7}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans Khmer","Khmer OS",sans-serif}
-.card{max-width:420px;margin:24px auto;background:#fff;border-radius:20px;overflow:hidden;box-shadow:0 10px 30px rgba(0,0,0,.08)}
+.top{display:flex;justify-content:center;margin:22px auto 0}.top img{display:block;width:170px;height:auto}
+.card{max-width:420px;margin:14px auto 24px;background:#fff;border-radius:20px;overflow:hidden;box-shadow:0 10px 30px rgba(0,0,0,.08)}
 .band{background:var(--red);color:#fff;padding:14px 22px;font-weight:800;letter-spacing:.12em}
 .body{padding:22px}
 .merchant{font-size:22px;font-weight:800;margin:0}.order{color:var(--muted);font-size:14px;margin:2px 0 16px}
@@ -27,6 +29,9 @@ const STYLE = `
 .big{font-size:64px;text-align:center;margin:10px 0 0}.center{text-align:center}.hidden{display:none!important}
 .foot{color:var(--muted);font-size:12px;text-align:center;padding:0 22px 18px}`;
 
+/** The platform's logo above the card (ZEROGATEPAYKH). */
+const brandHeader = () => `<header class="top"><img src="${esc(brandLogoPath())}" alt="${esc(BRAND.name)}" width="170" height="42"></header>`;
+
 /** The bank the money goes to, with its logo (customers may still pay from any KHQR app). */
 function bankLine(bank) {
   const logo = bankLogoPath(bank);
@@ -45,6 +50,7 @@ export function renderPayPage({ state, publicId, nonce, bank = null }) {
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
 <title>Pay ${esc(formatMoney(state.pay_amount, state.currency))} · ${esc(state.merchant)}</title>
 <style nonce="${nonce}">${STYLE}</style></head><body>
+${brandHeader()}
 <main class="card">
   <div class="band">KHQR</div>
   <div class="body">
@@ -132,5 +138,6 @@ export function renderPayPage({ state, publicId, nonce, bank = null }) {
 export function renderMessagePage(message, nonce) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(message)}</title><style nonce="${nonce}">${STYLE}</style></head><body>
+${brandHeader()}
 <main class="card"><div class="band">KHQR</div><div class="body center"><p><strong>${esc(message)}</strong></p></div></main></body></html>`;
 }

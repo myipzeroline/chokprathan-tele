@@ -1,4 +1,5 @@
 import pino from 'pino';
+import { BRAND } from './brand.js';
 import { config, tableNames } from './config.js';
 import { createPool } from './db.js';
 import { migrate, migrationErrorKind } from './schema.js';
@@ -77,7 +78,7 @@ const audit = new AuditLog({
 const requestLog = new RequestLog({ pool, tables, logger, tzOffsetMinutes: tz });
 requestLog.start();
 const txAdmin = new TransactionAdmin({ pool, tables, tzOffsetMinutes: tz, logger });
-const users = new UserService({ pool, tables, vault, settings: config.security, tzOffsetMinutes: tz, logger, audit, issuer: 'ABA Payments' });
+const users = new UserService({ pool, tables, vault, settings: config.security, tzOffsetMinutes: tz, logger, audit, issuer: BRAND.name });
 const merchants = new MerchantService({ pool, tables, vault, tzOffsetMinutes: tz, logger, audit, users });
 const apiKeys = new ApiKeyService({ pool, tables, vault, settings: config.security, tzOffsetMinutes: tz, logger, audit });
 const reports = new Reports({ pool, tables, tzOffsetMinutes: tz });

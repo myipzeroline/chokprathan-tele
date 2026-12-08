@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { brandIconPath, brandLogoPath } from './brand.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,8 +41,10 @@ export function registerConsoleStatic(app) {
     return asset;
   };
   for (const name of raw.keys()) build(name);
+  const brandLinks = { icon: brandIconPath(), logo: brandLogoPath() }; // the platform's brand, served at /brand/
   const html = fs.readFileSync(path.join(DIR, 'index.html'), 'utf8')
-    .replace(/__ASSET:([\w.-]+)__/g, (_, name) => `/admin/assets/${name}?v=${assets.get(name)?.hash ?? '0'}`);
+    .replace(/__ASSET:([\w.-]+)__/g, (_, name) => `/admin/assets/${name}?v=${assets.get(name)?.hash ?? '0'}`)
+    .replace(/__BRAND:(icon|logo)__/g, (_, name) => brandLinks[name]);
 
   const page = async (req, reply) => reply
     .headers({ 'cache-control': 'no-store', 'content-security-policy': CSP, 'x-robots-tag': 'noindex' })

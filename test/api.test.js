@@ -199,6 +199,7 @@ test('console: superadmin must set up 2FA, then every sign-in needs a fresh code
   assert.equal((await s.get('/me')).statusCode, 200, '/me stays reachable to finish the setup');
   const setup = await s.send('POST', '/me/totp/setup');
   rootSecret = setup.json().secret;
+  assert.match(setup.json().uri, /issuer=ZEROGATEPAYKH/, 'authenticator apps show the platform\'s name');
   const qr = await s.get('/me/totp/qr.png');
   assert.equal(qr.headers['content-type'], 'image/png');
   const step = Math.floor(Date.now() / 30_000);

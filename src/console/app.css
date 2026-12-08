@@ -63,9 +63,8 @@ p{margin:0}
 .brand-text{display:grid;min-width:0;line-height:1.25}
 .brand-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .brand-sub{font-size:12.5px;font-weight:400;color:var(--ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mark{flex:none;width:30px;height:30px;border-radius:8px;background:var(--brand);position:relative}
-.mark::before{content:"";position:absolute;inset:7px;border:2.5px solid #fff;border-radius:3px}
-.mark::after{content:"";position:absolute;inset:12px;background:#fff;border-radius:1px}
+.brand-icon{flex:none;width:30px;height:30px;object-fit:contain}
+.brand-logo{display:block;width:auto;height:48px;max-width:100%}
 .nav{display:grid;gap:2px}
 .nav-title{font-size:12px;font-weight:600;letter-spacing:.02em;color:var(--ink-2);padding:12px 10px 4px}
 .nav a,.menu-results a,.side-back{display:flex;align-items:center;gap:10px;min-height:38px;padding:0 10px;border-radius:var(--r-sm);color:var(--ink);text-decoration:none;font-weight:500}
@@ -386,7 +385,7 @@ a.rank-name:hover{text-decoration:underline}
 @keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in oklch,var(--ok) 45%,transparent)}70%{box-shadow:0 0 0 7px transparent}100%{box-shadow:0 0 0 0 transparent}}
 .boot{min-height:100dvh;display:grid;place-items:center;color:var(--ink-2)}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
-@media (forced-colors:active){.badge::before,.mark{forced-color-adjust:none}.chart .bar{fill:CanvasText}}
+@media (forced-colors:active){.badge::before{forced-color-adjust:none}.chart .bar{fill:CanvasText}}
 
 /* ---------- logs ---------- */
 .tabs{display:flex;gap:4px;border-bottom:1px solid var(--line)}

@@ -31,7 +31,7 @@ export class UserService {
   #ipAttempts = new Map();
   #mfaFails = new Map();
 
-  constructor({ pool, tables, vault, settings = {}, tzOffsetMinutes, logger, audit, issuer = 'ABA Payments' }) {
+  constructor({ pool, tables, vault, settings = {}, tzOffsetMinutes, logger, audit, issuer = 'ZEROGATEPAYKH' }) {
     this.pool = pool;
     this.t = tables;
     this.vault = vault;
