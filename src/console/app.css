@@ -336,7 +336,13 @@ dialog.modal::backdrop{background:oklch(0.23 0.012 25 / .4)}
 .kpi-value{font-size:26px;font-weight:700;letter-spacing:-.015em;line-height:1.25;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .kpi-sub{font-size:13px;color:var(--ink-2);font-variant-numeric:tabular-nums}
 .kpi-sub.err{color:var(--err);font-weight:600}
-@media (max-width:560px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi{padding:12px 14px}.kpi-value{font-size:19px}}
+/* fees today against yesterday: the number in the brand colour, the change beside it */
+.kpi-line{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;min-width:0}
+.kpi-today .kpi-value{color:var(--brand)}
+.kpi-chg{font-size:14px;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums}
+.kpi-chg.up{color:var(--ok)}
+.kpi-chg.down{color:var(--err)}
+@media (max-width:560px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi{padding:12px 14px}.kpi-value{font-size:19px}.kpi-today{grid-column:span 2}}
 .legend{display:flex;flex-wrap:wrap;gap:6px 18px;margin:0;padding:0;list-style:none;font-size:13px;color:var(--ink-2)}
 .legend-item{display:inline-flex;align-items:center;gap:6px;min-width:0}
 .legend-item b{color:var(--ink);font-weight:650;font-variant-numeric:tabular-nums}

@@ -300,6 +300,29 @@ test('the fee report lists every shop with its rate, its fees and the total, for
   }
 });
 
+test('the fee report carries today\'s fees and yesterday\'s in its currency, whatever range is picked', async (t) => {
+  if (!dbOk) return t.skip();
+  const YESTERDAY = new Date(Date.now() + tz * 60_000 - 86_400_000).toISOString().slice(0, 10);
+  await pay(A.main.chatId, '50.00', { receivedAt: new Date(Date.now() - 86_400_000) }); // 0.50 at the 1% default
+  /** The fees of all shops on the day `ago` days back (0 = today), local time. */
+  const feesOn = async (ago, currency) => {
+    const [r] = await P.pool.query(
+      `SELECT SUM(fee) AS fee FROM ${P.tables.tx} WHERE received_at >= CURDATE() - INTERVAL ? DAY AND received_at < CURDATE() - INTERVAL ? DAY
+          AND merchant_id IS NOT NULL AND currency = ?`,
+      [ago, ago - 1, currency],
+    );
+    return r.fee ?? '0.00';
+  };
+  // a range that holds neither day
+  const d = (await get(root, `/fees/report?from=2025-01-01&to=2025-01-31&currency=USD`)).json();
+  assert.deepEqual(d.today, { day: TODAY, fee: await feesOn(0, 'USD') });
+  assert.deepEqual(d.yesterday, { day: YESTERDAY, fee: await feesOn(1, 'USD') });
+  assert.ok(Number(d.today.fee) > 0 && Number(d.yesterday.fee) >= 0.5, JSON.stringify([d.today, d.yesterday]));
+  const k = (await get(root, `/fees/report?from=${TODAY}&to=${TODAY}&currency=KHR`)).json();
+  assert.deepEqual([k.today.fee, k.yesterday.fee], [await feesOn(0, 'KHR'), await feesOn(1, 'KHR')]);
+  assert.ok(Number(k.today.fee) > 0, 'KHR fees today come from the earlier tests');
+});
+
 // ---------- logs ----------
 
 test('rate changes and fee requests show in the superadmin\'s logs only', async (t) => {

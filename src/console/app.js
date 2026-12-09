@@ -89,6 +89,8 @@ const storedPageSize = Number(localStorage.getItem('console.pageSize'));
 const S = {
   me: null, csrf: null, meta: null, features: {}, merchants: null, merchantCache: new Map(), platform: null, feeDefault: null,
   range: { preset: '30d', from: null, to: null }, recentRange: { preset: '30d' }, dashCurrency: null,
+  // the platform overview keeps its own range and opens on today; shops' overviews and lists keep `range`
+  platformRange: { preset: 'today', from: null, to: null },
   pageSize: PAGE_SIZES.includes(storedPageSize) ? storedPageSize : 50,
   // each report page keeps its own range; the currency choice is shared by them
   reportRanges: { daily: { preset: 'today' }, statement: { preset: '7d' }, amounts: { preset: '30d' }, fees: { preset: 'month' } }, reportCurrency: null, reportMonth: null,
@@ -1467,11 +1469,11 @@ function currencySwitch(currencies, selected, pick) {
  * The numbers part of an overview page for the chosen range, one currency at a time (money is never added
  * across currencies). Redrawn only when the numbers change, so a refresh leaves the chart under the pointer alone.
  * recentOnly: the presets inside the last 30 days, no custom range (the server limits people without report rights
- * the same way).
+ * the same way). range: the page's own range state (default: the shared one).
  */
-function dashboardView({ url, recentOnly = false, topSlot = null }) {
+function dashboardView({ url, recentOnly = false, topSlot = null, range = null }) {
   const switchSlot = h('div', { class: 'dash-switch' });
-  const state = recentOnly ? S.recentRange : S.range;
+  const state = range ?? (recentOnly ? S.recentRange : S.range);
   const tools = h('div', { class: 'dash-tools' },
     rangePicker(() => load(), state, recentOnly ? { only: ['today', '7d', '30d'] } : {}), switchSlot);
   const body = h('div', { class: 'dash' }, skeleton(2));
@@ -2237,12 +2239,34 @@ function reportFeesPage(ctx) {
 function feeReportTiles(d) {
   const tt = d.totals;
   const cur = d.currency;
-  return reportTiles([
+  const tiles = reportTiles([
     ['fee', t('ค่าธรรมเนียม'), money(tt.received.fee, cur), t('จาก {int} รายการเงินเข้า', { int: int(tt.received.count) })],
     ['matched', t('จับคู่สำเร็จ'), money(tt.matched.fee, cur), t('{int} รายการ', { int: int(tt.matched.count) }), 's-matched'],
     ['unmatched', t('ยังไม่จับคู่'), money(tt.unmatched.fee, cur), t('{int} รายการ', { int: int(tt.unmatched.count) }), 's-unmatched'],
     ['no-fee', t('รายการที่ไม่มีค่าธรรมเนียม'), int(tt.no_fee_count), t('เงินที่เข้ามาก่อนเริ่มคิดค่าธรรมเนียม')],
   ]);
+  tiles.prepend(feeTodayTile(d));
+  return tiles;
+}
+
+/**
+ * Today's fees so far, whatever range is picked, with the change against the whole of yesterday ("↘ 87.6%", one
+ * decimal like the user's example) and yesterday's fees under it. No change is shown when yesterday had none.
+ */
+function feeTodayTile(d) {
+  const cur = d.currency;
+  const before = Number(d.yesterday.fee);
+  const p = before > 0 ? ((Number(d.today.fee) - before) / before) * 100 : 0;
+  const size = `${Math.abs(p).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
+  const vs = t('เทียบกับยอดทั้งวันของเมื่อวาน');
+  return h('div', { class: 'kpi kpi-today', 'data-kpi': 'today' },
+    h('span', { class: 'kpi-label', text: t('ค่าธรรมเนียม · วันนี้') }),
+    h('span', { class: 'kpi-line' },
+      h('b', { class: 'kpi-value', text: money(d.today.fee, cur) }),
+      p ? h('span', { class: `kpi-chg ${p > 0 ? 'up' : 'down'}`, title: vs },
+        h('span', { 'aria-hidden': 'true', text: `${p > 0 ? '↗' : '↘'} ${size}` }),
+        h('span', { class: 'sr-only', text: `${p > 0 ? '+' : '−'}${size} ${vs}` })) : null),
+    h('span', { class: 'kpi-sub', text: t('เมื่อวาน {money}', { money: money(d.yesterday.fee, cur) }) }));
 }
 
 function feeReportTable(d, reload) {
@@ -2287,7 +2311,7 @@ async function platformOverview(ctx) {
   const attn = h('div');
   const top = h('div');
   const live = h('span', { class: 'live on' }, h('i'), h('span', { text: t('อัปเดตอัตโนมัติ') }));
-  const dash = dashboardView({ url: '/global/dashboard', topSlot: top });
+  const dash = dashboardView({ url: '/global/dashboard', topSlot: top, range: S.platformRange });
   const needs = section({ title: t('ต้องดูแล'), en: 'Needs attention' }, attn);
   renderShell(ctx, pageFrame({ title: t('ภาพรวมทั้งระบบ'), en: 'Platform', actions: live },
     dash.tools,

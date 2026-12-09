@@ -428,6 +428,7 @@ export class Reports {
    * Fees (the superadmin only): the platform default rate, every shop with its rate now (fee_rate: its own, null = the
    * default; rate: what it pays), and for the range in one currency its received payments and the fees locked on
    * them, all / matched / not matched, and how many carry no fee (stored before fees existed). Most fees first.
+   * Whatever the range: today's fees so far and yesterday's whole day (local days), in the same currency.
    */
   async reportFees({ from, to, currency = null }) {
     const r = this.range(from, to);
@@ -438,9 +439,17 @@ export class Reports {
         WHERE received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL AND currency = ?${group ? ' GROUP BY merchant_id' : ''}`,
       [r.fromTs, r.toTs, cur],
     );
-    const [shops, groups, [all], [def]] = await Promise.all([
+    const today = new Date(Date.now() + this.tz * 60_000).toISOString().slice(0, 10);
+    const yesterday = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    const two = this.range(yesterday, today);
+    const [shops, groups, [all], [def], [days]] = await Promise.all([
       this.pool.query(`SELECT id, name, code, status, fee_rate FROM ${this.t.merchants}`), query(true), query(false),
       this.pool.query(`SELECT ${defaultRateSql(this.t)} AS rate`),
+      this.pool.query(
+        `SELECT SUM(IF(received_at >= ?, fee, 0)) AS today_fee, SUM(IF(received_at < ?, fee, 0)) AS yesterday_fee FROM ${this.t.tx}
+          WHERE received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL AND currency = ?`,
+        [`${today} 00:00:00.000`, `${today} 00:00:00.000`, two.fromTs, two.toTs, cur],
+      ),
     ]);
     const defaultRate = String(def.rate);
     const rows = shops.map((m) => {
@@ -453,6 +462,7 @@ export class Reports {
     return {
       range: { from: r.from, to: r.to }, currency: cur, currencies, default_rate: defaultRate, rows,
       totals: { ...receivedOf(all, true), no_fee_count: Number(all?.no_fee_count ?? 0) },
+      today: { day: today, fee: sumOf(days?.today_fee) }, yesterday: { day: yesterday, fee: sumOf(days?.yesterday_fee) },
     };
   }
 
