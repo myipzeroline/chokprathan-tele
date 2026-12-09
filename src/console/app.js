@@ -366,14 +366,21 @@ const formMsg = () => h('p', { class: 'form-msg', role: 'alert' });
 const BRAND_NAME = 'ZEROGATEPAYKH';
 const brandIcon = () => h('img', { class: 'brand-icon', src: document.querySelector('link[rel="icon"]')?.getAttribute('href') ?? '', alt: '', width: 30, height: 30 });
 const brandLogo = () => h('img', { class: 'brand-logo', src: document.querySelector('meta[name="brand-logo"]')?.getAttribute('content') ?? '', alt: BRAND_NAME, width: 194, height: 48 });
+/** The browser tab: "<page> · [<shop> · ]ZEROGATEPAYKH" (a name repeated next to itself is left out). */
+const setTabTitle = (...parts) => {
+  document.title = [...parts, BRAND_NAME].filter((x, i, all) => x && x !== all[i - 1]).join(' · ');
+};
 
 // ---------- auth screens ----------
 
+/** A sign-in screen; its heading's own text (without the English sub-title) names the browser tab. */
 function authCard(...content) {
   $root.replaceChildren(h('main', { class: 'auth' }, h('div', { class: 'auth-card' },
     h('div', { class: 'auth-lang' }, langMenu()),
     h('div', { class: 'brand' }, brandLogo()),
     content)));
+  const heading = content.flat(Infinity).find((x) => x instanceof Element && x.tagName === 'H1');
+  setTabTitle(heading?.firstChild?.nodeType === Node.TEXT_NODE ? heading.firstChild.textContent : '');
 }
 
 function renderLogin(message = '') {
@@ -684,6 +691,7 @@ function renderShell(ctx, pageEl) {
     h('aside', { class: 'side' }, sideContent(ctx)),
     h('div', { class: 'main' }, top, h('main', { id: 'content' }, pageEl)),
     drawer));
+  setTabTitle(pageEl.dataset?.tab, ctx.merchant?.name);
   window.scrollTo(0, 0);
 }
 
@@ -789,10 +797,11 @@ async function startLanguage() {
 
 /**
  * en: an English sub-title, left out in English (it would repeat the title); sub: always shown (it adds information);
- * subAfter: a node after the sub-title's text (e.g. a shop's bank account, filled once the data is in).
+ * subAfter: a node after the sub-title's text (e.g. a shop's bank account, filled once the data is in);
+ * tab: the page's name in the browser tab when the title is not (default: the title).
  */
-function pageFrame({ title, en, sub, subAfter = null, crumb, actions }, ...content) {
-  return h('div', { class: 'page' },
+function pageFrame({ title, en, sub, subAfter = null, tab = null, crumb, actions }, ...content) {
+  return h('div', { class: 'page', 'data-tab': tab ?? title },
     h('div', { class: 'page-head' },
       h('div', { class: 'titles' },
         crumb ? h('div', { class: 'crumb' }, crumb) : null,
@@ -3392,7 +3401,7 @@ function merchantOverview(ctx) {
   const dash = dashboardView({ url: `${ctx.base}/dashboard`, recentOnly: !can('reports.view'), shop: { ctx, markSlot: accountMark } });
   const today = section({ title: t('สถานะวันนี้'), en: 'Today' }, attn);
   renderShell(ctx, pageFrame({
-    title: ctx.merchant.name, sub: t('ภาพรวม · {code}', { code: ctx.merchant.code }), subAfter: accountMark,
+    title: ctx.merchant.name, sub: t('ภาพรวม · {code}', { code: ctx.merchant.code }), subAfter: accountMark, tab: t('ภาพรวม'),
     crumb: crumbFor(ctx), actions: [live, can('transactions.view') ? soundBtn : null, renameBtn],
   },
     setup,
