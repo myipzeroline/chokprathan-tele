@@ -8,10 +8,11 @@ import { defaultRateSql } from './fees.js';
  */
 const needsReview = (alias = '') => `${alias}review_flag IS NOT NULL AND ${alias}reviewed_at IS NULL AND ${alias}intent_id IS NULL`;
 
-/** Received money in one SELECT: all, matched to an order, not matched. */
-const RECEIVED_SQL = `COUNT(*) AS received_count, SUM(amount) AS received_total,
-  SUM(intent_id IS NOT NULL) AS matched_count, SUM(IF(intent_id IS NOT NULL, amount, 0)) AS matched_total,
-  SUM(intent_id IS NULL) AS unmatched_count, SUM(IF(intent_id IS NULL, amount, 0)) AS unmatched_total`;
+/** Received money in one SELECT: all, matched to an order, not matched (x: the payments table's alias in a join). */
+const receivedSql = (x = '') => `COUNT(*) AS received_count, SUM(${x}amount) AS received_total,
+  SUM(${x}intent_id IS NOT NULL) AS matched_count, SUM(IF(${x}intent_id IS NOT NULL, ${x}amount, 0)) AS matched_total,
+  SUM(${x}intent_id IS NULL) AS unmatched_count, SUM(IF(${x}intent_id IS NULL, ${x}amount, 0)) AS unmatched_total`;
+const RECEIVED_SQL = receivedSql();
 /** The platform fees of those payments, split the same way (superadmin only: the caller asks for them). */
 const FEES_SQL = `, SUM(fee) AS received_fee, SUM(IF(intent_id IS NOT NULL, fee, 0)) AS matched_fee,
   SUM(IF(intent_id IS NULL, fee, 0)) AS unmatched_fee`;
@@ -121,6 +122,8 @@ export class Reports {
    * With the daily series, for the chart's 7-day averages: a single day comes by the hour (`hourly`: the last 24
    * hours when it is today, else its hours 00–23, plus the 7 days before them), a longer range with `daily_prior`
    * (the same rows as `daily` for the 7 days before `from`).
+   * A shop's dashboard also lists its bank accounts (`accounts`) and, in each currency, the same money per account
+   * with its requests and its latest payment (`money[].accounts`, see #accountRows); the rows add up to the entry.
    */
   async dashboard({ merchantId = null, from, to, daily: withDaily = true, topShops = merchantId == null, withFees = false }) {
     const r = this.range(from, to);
@@ -154,7 +157,7 @@ export class Reports {
     }
     const [money, [req], daily, days, more] = await Promise.all([this.pool.query(
       `SELECT currency, ${RECEIVED_SQL}${withFees ? FEES_SQL : ''},
-              SUM(${open}) AS review_count, SUM(IF(${open}, amount, 0)) AS review_total
+              SUM(${open}) AS review_count, SUM(IF(${open}, amount, 0)) AS review_total, MAX(id) AS last_id
          FROM ${this.t.tx} WHERE ${inRange}
         GROUP BY currency ORDER BY currency DESC`,
       args,
@@ -166,6 +169,31 @@ export class Reports {
          FROM ${this.t.intents} WHERE created_at >= ? AND created_at < ?${s.sql}`,
       args,
     ), withDaily ? series('%Y-%m-%d', 'day', [r.fromTs, r.toTs]) : null, withFees ? this.#feeDays(merchantId) : null, extra]);
+    // a shop: its accounts, and per account and currency the money and requests of the range; the join leaves a
+    // payment (or request) whose account is missing or another shop's without one, so those add up in one row.
+    // Asked after the queries above, so a dashboard never holds more pool connections at once than those need; only
+    // payments the tiles counted (up to their last id), so one landing in between waits for the next refresh.
+    const ownAccount = (alias) => `LEFT JOIN ${this.t.accounts} a ON a.id = ${alias}.account_id AND a.merchant_id = ${alias}.merchant_id`;
+    const lastId = money.reduce((top, m) => Math.max(top, Number(m.last_id ?? 0)), 0);
+    const accounts = merchantId == null ? null : await Promise.all([
+      this.pool.query(`SELECT id, bank, label, status FROM ${this.t.accounts} WHERE merchant_id = ? ORDER BY id`, [merchantId]),
+      this.pool.query(
+        `SELECT a.id AS account_id, x.currency, ${receivedSql('x.')},
+                SUM(${needsReview('x.')}) AS review_count, SUM(IF(${needsReview('x.')}, x.amount, 0)) AS review_total,
+                MAX(x.received_at) AS last_at
+           FROM ${this.t.tx} x ${ownAccount('x')}
+          WHERE x.received_at >= ? AND x.received_at < ? AND x.merchant_id = ? AND x.id <= ?
+          GROUP BY a.id, x.currency`,
+        [r.fromTs, r.toTs, merchantId, lastId],
+      ),
+      this.pool.query(
+        `SELECT a.id AS account_id, i.currency, COUNT(*) AS created, SUM(i.status = 'paid') AS paid
+           FROM ${this.t.intents} i ${ownAccount('i')}
+          WHERE i.created_at >= ? AND i.created_at < ? AND i.merchant_id = ?
+          GROUP BY a.id, i.currency`,
+        [r.fromTs, r.toTs, merchantId],
+      ),
+    ]);
     const n = (v) => Number(v ?? 0);
     const sum = (v) => (v == null ? '0.00' : String(v));
     const rowsOf = (key, rows) => rows.map((d) => ({
@@ -186,6 +214,11 @@ export class Reports {
     };
     if (start) out.hourly = { start, rows: rowsOf('hour', more) };
     else if (more) out.daily_prior = rowsOf('day', more);
+    if (accounts) {
+      const [list, groups, reqs] = accounts;
+      out.accounts = list.map((a) => ({ id: a.id, bank: a.bank, label: a.label, status: a.status }));
+      for (const m of out.money) m.accounts = this.#accountRows(list, groups, reqs, m.currency);
+    }
     if (topShops) {
       const shops = await this.pool.query(
         `SELECT x.merchant_id, m.name, x.currency, COUNT(*) AS count, SUM(x.amount) AS total
@@ -202,6 +235,27 @@ export class Reports {
       }).map((x) => ({ merchant_id: x.merchant_id, name: x.name, currency: x.currency, count: n(x.count), total: sum(x.total) }));
     }
     return out;
+  }
+
+  /**
+   * A shop's rows in one currency: every account that is not disabled (zeros when it got nothing) and any account
+   * with money in the range, plus one row (id null) for payments without one of the shop's accounts; most money
+   * first. Each row: received / matched / unmatched / review, its requests, and its latest payment in the range.
+   */
+  #accountRows(list, groups, reqs, currency) {
+    const of = (rows, id) => rows.find((x) => x.account_id === id && x.currency === currency);
+    const row = (id) => {
+      const g = of(groups, id);
+      const q = of(reqs, id);
+      return {
+        id, ...receivedOf(g), review: { count: Number(g?.review_count ?? 0), total: sumOf(g?.review_total) },
+        requests: { created: Number(q?.created ?? 0), paid: Number(q?.paid ?? 0) },
+        last_received_at: dbTimeToIso(g?.last_at, this.tz),
+      };
+    };
+    const rows = list.filter((a) => a.status !== 'disabled' || of(groups, a.id)).map((a) => row(a.id));
+    if (of(groups, null)) rows.push(row(null));
+    return rows.sort((a, b) => Number(b.received.total) - Number(a.received.total) || (a.id ?? Infinity) - (b.id ?? Infinity));
   }
 
   /** Per day x account x currency. */
@@ -285,11 +339,11 @@ export class Reports {
       const ids = [...new Set([...now, ...before, ...reqs].map((x) => x.gid).filter((x) => x != null))];
       groups = ids.length ? await this.pool.query(`SELECT id, name, code FROM ${this.t.merchants} WHERE id IN (${ids.map(() => '?').join(', ')})`, ids) : [];
     } else {
-      groups = await this.pool.query(`SELECT id, label AS name FROM ${this.t.accounts} WHERE merchant_id = ? ORDER BY id`, [merchantId]);
+      groups = await this.pool.query(`SELECT id, label AS name, bank FROM ${this.t.accounts} WHERE merchant_id = ? ORDER BY id`, [merchantId]);
     }
     const of = (list, id) => list.find((x) => x.gid === id);
     const rows = groups.map((g) => ({
-      id: g.id, name: g.name, ...(g.code ? { code: g.code } : {}),
+      id: g.id, name: g.name, ...(g.code ? { code: g.code } : {}), ...(g.bank ? { bank: g.bank } : {}),
       ...receivedOf(of(now, g.id), withFees), requests: requestsOf(of(reqs, g.id)), prev_received_total: sumOf(of(before, g.id)?.received_total),
     })).sort((a, b) => Number(b.received.total) - Number(a.received.total) || a.name.localeCompare(b.name));
     return {

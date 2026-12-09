@@ -787,13 +787,16 @@ async function startLanguage() {
   buildFormats();
 }
 
-/** en: an English sub-title, left out in English (it would repeat the title); sub: always shown (it adds information). */
-function pageFrame({ title, en, sub, crumb, actions }, ...content) {
+/**
+ * en: an English sub-title, left out in English (it would repeat the title); sub: always shown (it adds information);
+ * subAfter: a node after the sub-title's text (e.g. a shop's bank account, filled once the data is in).
+ */
+function pageFrame({ title, en, sub, subAfter = null, crumb, actions }, ...content) {
   return h('div', { class: 'page' },
     h('div', { class: 'page-head' },
       h('div', { class: 'titles' },
         crumb ? h('div', { class: 'crumb' }, crumb) : null,
-        h('h1', title, sub || (en && currentLang() !== 'en') ? h('span', { class: 'en', text: ` ${sub || en}` }) : null)),
+        h('h1', title, sub || (en && currentLang() !== 'en') ? h('span', { class: 'en' }, ` ${sub || en}`, subAfter) : null)),
       actions ? h('div', { class: 'actions' }, actions) : null),
     content);
 }
@@ -1637,6 +1640,70 @@ function topShops(list, currency) {
     h('div', { class: 'rank-bar' }, h('i', { ref: (el) => { el.style.width = `${max > 0 ? Math.max(0.5, (Number(x.total) / max) * 100) : 0}%`; } })))));
 }
 
+/**
+ * A shop's money per bank account in one currency (the dashboard's rows, most money first): logo, bank and account
+ * name, the amount and its share of the shop's money, a bar on the shop's total (matched / not matched; a part under
+ * 0.5% is left to the text), the facts, and a link to that account's statement (or its received list); a total row
+ * that equals the "เงินเข้า" tile.
+ */
+function accountSplit(m, data, ctx) {
+  const cur = m.currency;
+  const whole = Number(m.received.total);
+  const share = (v) => (whole > 0 ? (Number(v) / whole) * 100 : 0);
+  const { from, to } = data.range;
+  const link = (id, name) => {
+    // only where the page it opens can show its account filter (accountOptions needs accounts.view): without it,
+    // a list of one account's money would look like the whole shop's
+    if (!can('accounts.view')) return null;
+    const q = `?account=${id}&from=${from}&to=${to}`;
+    // every row has the same link text: screen readers also get the account's name; the arrow is decoration
+    const label = (text) => [text, h('span', { 'aria-hidden': 'true', text: ' →' }), h('span', { class: 'sr', text: ` ${name}` })];
+    if (can('reports.view') && can('transactions.view')) {
+      // the statement shows this currency (the report pages share one currency choice)
+      return h('a', { class: 'accsum-link', href: reportHref(ctx, 'statement', q), on: { click: () => { S.reportCurrency = cur; } } }, label(t('รายการเดินบัญชี')));
+    }
+    return can('transactions.view') ? h('a', { class: 'accsum-link', href: `#${ctx.base}/transactions${q}` }, label(t('เงินเข้า'))) : null;
+  };
+  const row = (x) => {
+    const a = data.accounts.find((y) => y.id === x.id); // none: payments without one of the shop's accounts
+    const logo = a ? S.features?.bank_logos?.[a.bank] : null;
+    const name = a ? `${bankLabel(a.bank)} · ${a.label}` : t('ไม่ระบุบัญชี');
+    const ofShop = pct(Number(x.received.total), whole);
+    const part = (cls, label, p) => h('span', null, h('i', { class: `key ${cls}` }), label, ' ', h('b', { class: 'num', text: money(p.total, cur) }), ` · ${int(p.count)}`);
+    return h('li', { class: 'accsum-row', 'data-account': x.id ?? '' },
+      h('div', { class: 'accsum-name' },
+        logo ? h('img', { src: logo, alt: '', width: 32, height: 32 }) : h('span', { class: 'accsum-nologo', 'aria-hidden': 'true' }),
+        h('span', { class: 'accsum-id' }, h('b', { text: a ? bankLabel(a.bank) : name }), a ? h('span', { class: 'muted', text: a.label }) : null),
+        a?.status === 'disabled' ? badge(labelPair(ACCOUNT_STATUS, 'disabled')) : null),
+      h('div', { class: 'accsum-amt' },
+        h('b', { class: 'num', text: money(x.received.total, cur) }),
+        h('span', { class: 'num', text: t('{int} รายการ · {pct} ของยอด', { int: int(x.received.count), pct: ofShop }) })),
+      h('div', {
+        class: 'accsum-bar', role: 'img',
+        'aria-label': t('{name}: {pct} ของยอดทั้งร้าน · จับคู่สำเร็จ {a} · ยังไม่จับคู่ {b}', { name, pct: ofShop, a: money(x.matched.total, cur), b: money(x.unmatched.total, cur) }),
+      }, [['s-matched', x.matched], ['s-unmatched', x.unmatched]].filter(([, p]) => share(p.total) >= 0.5)
+        .map(([cls, p]) => h('i', { class: cls, ref: (el) => { el.style.width = `${share(p.total)}%`; } }))),
+      h('div', { class: 'accsum-facts' },
+        part('s-matched', t('จับคู่สำเร็จ'), x.matched),
+        part('s-unmatched', t('ยังไม่จับคู่'), x.unmatched),
+        x.review.count ? h('span', { class: 'err' }, t('ต้องตรวจ'), ' ', h('b', { class: 'num', text: int(x.review.count) })) : null,
+        x.requests.created ? h('span', { text: t('คำขอที่ลูกค้าจ่าย {paid}/{created} ({pct})', { paid: int(x.requests.paid), created: int(x.requests.created), pct: pct(x.requests.paid, x.requests.created) }) }) : null,
+        h('span', { text: x.last_received_at ? t('เงินเข้าล่าสุด {when}', { when: when(x.last_received_at) }) : t('ยังไม่มีเงินเข้าในช่วงนี้') }),
+        a ? link(x.id, name) : null));
+  };
+  return section({ title: t('แยกตามบัญชีธนาคาร'), en: 'Accounts', flush: true },
+    h('ol', { class: 'accsum', 'data-chart': 'accounts' }, m.accounts.map(row)),
+    h('div', { class: 'accsum-total' },
+      h('span', { text: t('รวม {n} บัญชี', { n: int(m.accounts.filter((x) => x.id != null).length) }) }),
+      h('b', { class: 'num', text: `${money(m.received.total, cur)} · ${t('{int} รายการ', { int: int(m.received.count) })}` })));
+}
+
+/** " · [logo] ABA · <account name>" after the overview's sub-title when the shop has exactly one account in use. */
+const soleAccountMark = (accounts) => {
+  const usable = (accounts ?? []).filter((a) => a.status !== 'disabled');
+  return usable.length === 1 ? [' · ', bankMark(usable[0].bank, 20), ' · ', usable[0].label] : [];
+};
+
 function currencySwitch(currencies, selected, pick) {
   if (currencies.length < 2) return null;
   return h('div', { class: 'seg', role: 'group', 'aria-label': t('สกุลเงิน') }, currencies.map((c) => h('button', {
@@ -1648,9 +1715,10 @@ function currencySwitch(currencies, selected, pick) {
  * The numbers part of an overview page for the chosen range, one currency at a time (money is never added
  * across currencies). Redrawn only when the numbers change, so a refresh leaves the chart under the pointer alone.
  * recentOnly: the presets inside the last 30 days, no custom range (the server limits people without report rights
- * the same way). range: the page's own range state (default: the shared one).
+ * the same way). range: the page's own range state (default: the shared one). shop: { ctx, markSlot } on a shop's
+ * overview: its money per bank account under the tiles, and its only account (if it has one) in markSlot.
  */
-function dashboardView({ url, recentOnly = false, topSlot = null, range = null }) {
+function dashboardView({ url, recentOnly = false, topSlot = null, range = null, shop = null }) {
   const switchSlot = h('div', { class: 'dash-switch' });
   const state = range ?? (recentOnly ? S.recentRange : S.range);
   const tools = h('div', { class: 'dash-tools' },
@@ -1669,8 +1737,10 @@ function dashboardView({ url, recentOnly = false, topSlot = null, range = null }
       draw();
     }) ?? '');
     const r = data.range;
+    shop?.markSlot.replaceChildren(...nodes(soleAccountMark(data.accounts)));
     body.replaceChildren(...nodes(
       m ? kpiTiles(m, r) : section({}, empty(t('ยังไม่มีเงินเข้าในช่วงนี้'), t('เมื่อลูกค้าจ่ายผ่าน KHQR รายการจะขึ้นที่นี่ภายในไม่กี่วินาที'))),
+      shop && m?.accounts?.length >= 2 ? accountSplit(m, data, shop.ctx) : null,
       m && (data.hourly || data.daily) ? section({}, h('div', { 'data-chart': 'match' }, dashboardTrend(data, cur))) : null,
       h('div', { class: 'grid2' },
         m ? section({ title: t('สัดส่วนการจับคู่'), en: 'Match rate' }, matchShare(m)) : null,
@@ -1872,8 +1942,10 @@ function dailyReportTable(ctx, d) {
   const rows = d.rows.map((r, i) => h('tr', null,
     h('td', { class: 'rank', text: String(i + 1) }),
     h('td', { class: 'name' },
-      !ctx.mid && canOpenShops() ? h('a', { href: `#/m/${r.id}/reports/daily${q}`, text: r.name }) : h('span', { text: r.name }),
-      r.code ? h('small', { class: 'mono', text: r.code }) : null),
+      // a shop's row is a bank account: its bank (logo and name), then the account's name
+      !ctx.mid && canOpenShops() ? h('a', { href: `#/m/${r.id}/reports/daily${q}`, text: r.name }) : r.bank ? bankMark(r.bank, 18) : h('span', { text: r.name }),
+      r.code ? h('small', { class: 'mono', text: r.code }) : null,
+      r.bank ? h('small', { text: r.name }) : null),
     moneyCells({ ...r, change: change(r.received.total, r.prev_received_total) }, cur)));
   const tt = d.totals;
   const fees = tt.received.fee !== undefined;
@@ -3316,9 +3388,13 @@ function merchantOverview(ctx) {
   });
   const live = h('span', { class: 'live on' }, h('i'), h('span', { text: t('อัปเดตอัตโนมัติ') }));
   const renameBtn = can('merchant.manage') ? h('button', { class: 'btn sm', type: 'button', on: { click: () => renameMerchant(ctx.merchant) } }, t('แก้ชื่อร้าน')) : null;
-  const dash = dashboardView({ url: `${ctx.base}/dashboard`, recentOnly: !can('reports.view') });
+  const accountMark = h('span'); // the shop's only bank account, once the dashboard is in
+  const dash = dashboardView({ url: `${ctx.base}/dashboard`, recentOnly: !can('reports.view'), shop: { ctx, markSlot: accountMark } });
   const today = section({ title: t('สถานะวันนี้'), en: 'Today' }, attn);
-  renderShell(ctx, pageFrame({ title: ctx.merchant.name, sub: t('ภาพรวม · {code}', { code: ctx.merchant.code }), crumb: crumbFor(ctx), actions: [live, can('transactions.view') ? soundBtn : null, renameBtn] },
+  renderShell(ctx, pageFrame({
+    title: ctx.merchant.name, sub: t('ภาพรวม · {code}', { code: ctx.merchant.code }), subAfter: accountMark,
+    crumb: crumbFor(ctx), actions: [live, can('transactions.view') ? soundBtn : null, renameBtn],
+  },
     setup,
     dash.tools,
     dash.body,

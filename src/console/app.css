@@ -381,11 +381,41 @@ a.rank-name:hover{text-decoration:underline}
 .rank-head b{white-space:nowrap}
 .rank-bar{height:8px}
 .rank-bar i{display:block;height:100%;border-radius:0 4px 4px 0;background:var(--series-1)}
+/* a shop's money per bank account (overview): one row per account, a bar on the shop's total */
+.page-head h1 .bank-mark{font-weight:inherit} /* a shop's only account after the overview's sub-title */
+.accsum{list-style:none;margin:0;padding:6px 0 0}
+.accsum-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 16px;align-items:center;padding:14px 18px;border-top:1px solid var(--line)}
+.accsum-row:first-child{border-top:0}
+.accsum-name{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;min-width:0}
+.accsum-name img,.accsum-nologo{flex:none;width:32px;height:32px;border-radius:9px}
+.accsum-nologo{background:var(--surface-3)}
+.accsum-id{display:grid;line-height:1.3;min-width:0}
+.accsum-id b{font-size:15px}
+.accsum-id .muted{font-size:13px;overflow-wrap:anywhere}
+.accsum-amt{display:grid;justify-items:end;line-height:1.3;text-align:right}
+.accsum-amt b{font-size:21px;font-weight:700;letter-spacing:-.01em}
+.accsum-amt span{font-size:13px;color:var(--ink-2)}
+.accsum-bar{grid-column:1/-1;display:flex;gap:2px;height:10px;border-radius:4px;overflow:hidden;background:var(--surface-2)}
+.accsum-bar>i{flex:none;height:100%;background:var(--c,var(--series-1))}
+.accsum-bar>i:last-child{border-radius:0 4px 4px 0} /* the bar's end, like .rank-bar */
+.accsum-facts{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:4px 18px;font-size:13px;color:var(--ink-2)}
+.accsum-facts>span{display:inline-flex;align-items:center;gap:6px}
+.accsum-facts b{color:var(--ink);font-weight:650}
+.accsum-facts .err,.accsum-facts .err b{color:var(--err)}
+.accsum-link{margin-left:auto;font-weight:600;white-space:nowrap;text-decoration:none}
+.accsum-link:hover{text-decoration:underline}
+.accsum-total{display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 12px;padding:12px 18px;border-top:1px solid var(--line);
+  background:var(--surface-2);border-radius:0 0 calc(var(--r) - 1px) calc(var(--r) - 1px);font-size:14px}
+@media (max-width:559px){
+  .accsum-row{grid-template-columns:minmax(0,1fr)}
+  .accsum-amt{justify-items:start;text-align:left}
+  .accsum-link{margin-left:0}
+}
 @media (forced-colors:active){
-  .key,.segbar>i,.rank-bar i{forced-color-adjust:none}
+  .key,.segbar>i,.rank-bar i,.accsum-bar>i{forced-color-adjust:none}
   .chart .bar.s-unmatched{fill:GrayText}
-  .key.s-matched,.segbar>i.s-matched,.rank-bar i{background:CanvasText}
-  .key.s-unmatched,.segbar>i.s-unmatched{background:GrayText}
+  .key.s-matched,.segbar>i.s-matched,.rank-bar i,.accsum-bar>i.s-matched{background:CanvasText}
+  .key.s-unmatched,.segbar>i.s-unmatched,.accsum-bar>i.s-unmatched{background:GrayText}
 }
 
 /* ---------- misc ---------- */

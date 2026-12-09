@@ -519,8 +519,11 @@ export function registerConsoleApi(app, deps) {
       ['requests_created', 'requests created'], ['requests_paid', 'requests paid'],
     ];
   };
-  const dailyCsv = (d) => Reports.csv(d.rows.map((r) => ({ name: r.name, currency: d.currency, ...flat(r), prev: r.prev_received_total })),
-    [['name', 'name'], ['currency', 'currency'], ...moneyColumns(d), ['prev', `received ${d.previous.from}..${d.previous.to}`]]);
+  /** withBank: the shop's report, one row per account, gets the account's bank as the last column. */
+  const dailyCsv = (d, { withBank = false } = {}) => Reports.csv(
+    d.rows.map((r) => ({ name: r.name, currency: d.currency, ...flat(r), prev: r.prev_received_total, bank: r.bank })),
+    [['name', 'name'], ['currency', 'currency'], ...moneyColumns(d), ['prev', `received ${d.previous.from}..${d.previous.to}`], ...(withBank ? [['bank', 'bank']] : [])],
+  );
   const monthlyCsv = (d) => Reports.csv(d.days.map((x) => ({ day: x.day, currency: d.currency, ...flat(x) })), [['day', 'day'], ['currency', 'currency'], ...moneyColumns(d)]);
   const exported = (req, report, range, global = false) => audit.record({
     actor: userActor(actor(req)), ...(global ? {} : { merchantId: req.mid }), action: global ? 'report.export_global' : 'report.export', ip: req.ip, details: { report, ...range },
@@ -532,7 +535,7 @@ export function registerConsoleApi(app, deps) {
   route('GET', '/m/:mid/reports/daily.csv', scoped('reports.export', { schema: { params: idParam('mid'), querystring: qs(rangeQ) } }), async (req, reply) => {
     const d = await reports.reportDaily({ merchantId: req.mid, ...dailyArgs(req) });
     await exported(req, 'daily', d.range);
-    return csv(reply, `daily-${req.mid}-${d.range.from}-${d.range.to}.csv`, dailyCsv(d));
+    return csv(reply, `daily-${req.mid}-${d.range.from}-${d.range.to}.csv`, dailyCsv(d, { withBank: true }));
   });
   route('GET', '/m/:mid/reports/monthly', scoped('reports.view', { schema: { params: idParam('mid'), querystring: qs(monthQ) } }),
     async (req) => ({ ok: true, ...(await reports.reportMonthly({ merchantId: req.mid, ...monthlyArgs(req) })) }));
