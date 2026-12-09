@@ -117,7 +117,10 @@ export class Reports {
    * matched / not-matched series; on the platform (merchantId null) the top 5 shops per currency.
    * Only payments that belong to a shop; currencies are never added together. daily and topShops are left out
    * for people without report rights (the console route decides). withFees: the platform fees of received,
-   * matched and not matched money (the superadmin only).
+   * matched and not matched money, and each currency's fees of today and yesterday (the superadmin only).
+   * With the daily series, for the chart's 7-day averages: a single day comes by the hour (`hourly`: the last 24
+   * hours when it is today, else its hours 00–23, plus the 7 days before them), a longer range with `daily_prior`
+   * (the same rows as `daily` for the 7 days before `from`).
    */
   async dashboard({ merchantId = null, from, to, daily: withDaily = true, topShops = merchantId == null, withFees = false }) {
     const r = this.range(from, to);
@@ -125,7 +128,31 @@ export class Reports {
     const inRange = `received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL${s.sql}`;
     const args = [r.fromTs, r.toTs, ...s.params];
     const open = needsReview();
-    const [money, [req], daily] = await Promise.all([this.pool.query(
+    // matched / not matched per time key (DATE_FORMAT of the local received_at) and currency
+    const series = (fmt, key, bounds) => this.pool.query(
+      `SELECT DATE_FORMAT(received_at, '${fmt}') AS ${key}, currency,
+              SUM(intent_id IS NOT NULL) AS matched_count, SUM(IF(intent_id IS NOT NULL, amount, 0)) AS matched_total,
+              SUM(intent_id IS NULL) AS unmatched_count, SUM(IF(intent_id IS NULL, amount, 0)) AS unmatched_total
+         FROM ${this.t.tx} WHERE ${inRange}
+        GROUP BY ${key}, currency ORDER BY ${key}, currency DESC`,
+      [...bounds, ...s.params],
+    );
+    // local wall time as UTC ms -> 'YYYY-MM-DD HH'
+    const hourOf = (ms) => new Date(ms).toISOString().slice(0, 13).replace('T', ' ');
+    const HOUR = 3_600_000;
+    let start = null;
+    let extra = null;
+    if (withDaily && r.from === r.to) {
+      const now = Date.now() + this.tz * 60_000;
+      const today = new Date(now).toISOString().slice(0, 10);
+      const startMs = r.to === today ? Math.floor(now / HOUR) * HOUR - 23 * HOUR : Date.parse(`${r.from}T00:00:00Z`);
+      start = hourOf(startMs);
+      extra = series('%Y-%m-%d %H', 'hour', [`${hourOf(startMs - 7 * 24 * HOUR)}:00:00.000`, `${hourOf(startMs + 24 * HOUR)}:00:00.000`]);
+    } else if (withDaily) {
+      const before = new Date(Date.parse(`${r.from}T00:00:00Z`) - 7 * 24 * HOUR).toISOString().slice(0, 10);
+      extra = series('%Y-%m-%d', 'day', [`${before} 00:00:00.000`, r.fromTs]);
+    }
+    const [money, [req], daily, days, more] = await Promise.all([this.pool.query(
       `SELECT currency, ${RECEIVED_SQL}${withFees ? FEES_SQL : ''},
               SUM(${open}) AS review_count, SUM(IF(${open}, amount, 0)) AS review_total
          FROM ${this.t.tx} WHERE ${inRange}
@@ -138,30 +165,27 @@ export class Reports {
               SUM(status = 'cancelled') AS cancelled
          FROM ${this.t.intents} WHERE created_at >= ? AND created_at < ?${s.sql}`,
       args,
-    ), !withDaily ? null : this.pool.query(
-      `SELECT DATE_FORMAT(received_at, '%Y-%m-%d') AS day, currency,
-              SUM(intent_id IS NOT NULL) AS matched_count, SUM(IF(intent_id IS NOT NULL, amount, 0)) AS matched_total,
-              SUM(intent_id IS NULL) AS unmatched_count, SUM(IF(intent_id IS NULL, amount, 0)) AS unmatched_total
-         FROM ${this.t.tx} WHERE ${inRange}
-        GROUP BY day, currency ORDER BY day, currency DESC`,
-      args,
-    )]);
+    ), withDaily ? series('%Y-%m-%d', 'day', [r.fromTs, r.toTs]) : null, withFees ? this.#feeDays(merchantId) : null, extra]);
     const n = (v) => Number(v ?? 0);
     const sum = (v) => (v == null ? '0.00' : String(v));
+    const rowsOf = (key, rows) => rows.map((d) => ({
+      [key]: d[key], currency: d.currency,
+      matched_count: n(d.matched_count), matched_total: sum(d.matched_total),
+      unmatched_count: n(d.unmatched_count), unmatched_total: sum(d.unmatched_total),
+    }));
     const out = {
       range: { from: r.from, to: r.to },
       money: money.map((m) => ({
         currency: m.currency,
         ...receivedOf(m, withFees),
         review: { count: n(m.review_count), total: sum(m.review_total) },
+        ...(days ? days(m.currency) : {}),
       })),
       requests: { created: n(req.created), paid: n(req.paid), pending: n(req.pending), expired: n(req.expired), cancelled: n(req.cancelled) },
-      daily: daily?.map((d) => ({
-        day: d.day, currency: d.currency,
-        matched_count: n(d.matched_count), matched_total: sum(d.matched_total),
-        unmatched_count: n(d.unmatched_count), unmatched_total: sum(d.unmatched_total),
-      })),
+      daily: daily ? rowsOf('day', daily) : undefined,
     };
+    if (start) out.hourly = { start, rows: rowsOf('hour', more) };
+    else if (more) out.daily_prior = rowsOf('day', more);
     if (topShops) {
       const shops = await this.pool.query(
         `SELECT x.merchant_id, m.name, x.currency, COUNT(*) AS count, SUM(x.amount) AS total
@@ -439,17 +463,9 @@ export class Reports {
         WHERE received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL AND currency = ?${group ? ' GROUP BY merchant_id' : ''}`,
       [r.fromTs, r.toTs, cur],
     );
-    const today = new Date(Date.now() + this.tz * 60_000).toISOString().slice(0, 10);
-    const yesterday = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
-    const two = this.range(yesterday, today);
-    const [shops, groups, [all], [def], [days]] = await Promise.all([
+    const [shops, groups, [all], [def], days] = await Promise.all([
       this.pool.query(`SELECT id, name, code, status, fee_rate FROM ${this.t.merchants}`), query(true), query(false),
-      this.pool.query(`SELECT ${defaultRateSql(this.t)} AS rate`),
-      this.pool.query(
-        `SELECT SUM(IF(received_at >= ?, fee, 0)) AS today_fee, SUM(IF(received_at < ?, fee, 0)) AS yesterday_fee FROM ${this.t.tx}
-          WHERE received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL AND currency = ?`,
-        [`${today} 00:00:00.000`, `${today} 00:00:00.000`, two.fromTs, two.toTs, cur],
-      ),
+      this.pool.query(`SELECT ${defaultRateSql(this.t)} AS rate`), this.#feeDays(),
     ]);
     const defaultRate = String(def.rate);
     const rows = shops.map((m) => {
@@ -462,7 +478,28 @@ export class Reports {
     return {
       range: { from: r.from, to: r.to }, currency: cur, currencies, default_rate: defaultRate, rows,
       totals: { ...receivedOf(all, true), no_fee_count: Number(all?.no_fee_count ?? 0) },
-      today: { day: today, fee: sumOf(days?.today_fee) }, yesterday: { day: yesterday, fee: sumOf(days?.yesterday_fee) },
+      ...days(cur),
+    };
+  }
+
+  /**
+   * Today's fees so far and yesterday's whole day (local days) of all shops or one, for the superadmin's "today"
+   * tiles: a function of the currency giving { today: { day, fee }, yesterday: { day, fee } }.
+   */
+  async #feeDays(merchantId = null) {
+    const today = new Date(Date.now() + this.tz * 60_000).toISOString().slice(0, 10);
+    const yesterday = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    const two = this.range(yesterday, today);
+    const s = this.#scope(merchantId);
+    const start = `${today} 00:00:00.000`;
+    const rows = await this.pool.query(
+      `SELECT currency, SUM(IF(received_at >= ?, fee, 0)) AS today_fee, SUM(IF(received_at < ?, fee, 0)) AS yesterday_fee
+         FROM ${this.t.tx} WHERE received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL${s.sql} GROUP BY currency`,
+      [start, start, two.fromTs, two.toTs, ...s.params],
+    );
+    return (currency) => {
+      const row = rows.find((x) => x.currency === currency);
+      return { today: { day: today, fee: sumOf(row?.today_fee) }, yesterday: { day: yesterday, fee: sumOf(row?.yesterday_fee) } };
     };
   }
 

@@ -117,6 +117,7 @@ test('a shop with no payments gets an empty dashboard, not errors', async (t) =>
   const d = (await root.get(`/m/${C.m.id}/dashboard`)).json();
   assert.deepEqual(d.money, []);
   assert.deepEqual(d.daily, []);
+  assert.deepEqual(d.daily_prior, []);
   assert.deepEqual(d.requests, { created: 0, paid: 0, pending: 0, expired: 0, cancelled: 0 });
 });
 
@@ -149,12 +150,53 @@ test('per-shop totals and the daily series need report rights', async (t) => {
   const dev = await P.session('dev@shop-a.test', made.json().temporary_password, { newPassword: 'Helper-password-123' });
   const dd = (await dev.get(`/m/${A.m.id}/dashboard?from=2020-01-01&to=2020-01-31`)).json();
   assert.equal(dd.daily, undefined, 'the daily series is a report');
+  assert.equal(dd.daily_prior, undefined, 'and so are the days before it');
   const own = (await owner.get(`/m/${A.m.id}/dashboard`)).json().range;
   assert.deepEqual(dd.range, own, 'a range outside the last 30 days falls back to them');
   const one = (await dev.get(`/m/${A.m.id}/dashboard?from=${own.to}&to=${own.to}`)).json();
   assert.deepEqual(one.range, { from: own.to, to: own.to }, 'any range inside the last 30 days');
   assert.equal(one.daily, undefined, 'still no daily series');
+  assert.equal(one.hourly, undefined, 'nor the hours of one day');
   assert.equal(usd(dd).received.count, 5);
+});
+
+test('one day comes by the hour with the week before it; a longer range comes with the 7 days before it', async (t) => {
+  if (!dbOk) return t.skip();
+  const tz = config.db.tzOffsetMinutes;
+  const HOUR = 3_600_000;
+  const DAY = 24 * HOUR;
+  const local = (ms) => new Date(ms + tz * 60_000).toISOString();
+  const hourKey = (ms) => local(ms).slice(0, 13).replace('T', ' ');
+  const dayKey = (ms) => local(ms).slice(0, 10);
+  const mD = await P.merchant('Shop D', 'shop-d');
+  const acct = await P.account(mD.id, makeKhqr('125101107900077', 'SHOP D'));
+  const now = Date.now();
+  for (const [ago, amount] of [[0, '5.00'], [2 * HOUR, '6.00'], [3 * DAY, '7.00'], [9 * DAY, '8.00']]) {
+    await P.notify(acct.chatId, { amount, shop: 'SHOP D', receivedAt: new Date(now - ago) });
+  }
+  const today = dayKey(now);
+  const usdRows = (rows) => rows.filter((r) => r.currency === 'USD');
+
+  // today: the last 24 hours (ending with this hour) and the 7 days before them
+  const d = (await root.get(`/m/${mD.id}/dashboard?from=${today}&to=${today}`)).json();
+  assert.equal(d.hourly.start, hourKey(now - 23 * HOUR), 'the last 24 hours end with this hour');
+  assert.deepEqual(usdRows(d.hourly.rows).map((r) => [r.hour, r.unmatched_total, r.unmatched_count, r.matched_count]), [
+    [hourKey(now - 3 * DAY), '7.00', 1, 0], [hourKey(now - 2 * HOUR), '6.00', 1, 0], [hourKey(now), '5.00', 1, 0],
+  ], 'hours with money, oldest first; 9 days ago is outside');
+  assert.equal(d.daily_prior, undefined, 'one day: its hours carry the week before');
+
+  // another single day: that day's hours from 00
+  const past = dayKey(now - 3 * DAY);
+  const p = (await root.get(`/m/${mD.id}/dashboard?from=${past}&to=${past}`)).json();
+  assert.equal(p.hourly.start, `${past} 00`);
+  assert.ok(usdRows(p.hourly.rows).some((r) => r.hour === hourKey(now - 3 * DAY) && r.unmatched_total === '7.00'));
+
+  // a longer range: the days as before, plus the 7 days before `from`
+  const from = dayKey(now - 2 * DAY);
+  const w = (await root.get(`/m/${mD.id}/dashboard?from=${from}&to=${today}`)).json();
+  assert.equal(w.hourly, undefined);
+  assert.deepEqual(usdRows(w.daily_prior).map((r) => [r.day, r.unmatched_total]), [[dayKey(now - 9 * DAY), '8.00'], [dayKey(now - 3 * DAY), '7.00']]);
+  assert.ok(usdRows(w.daily).every((r) => r.day >= from), 'daily keeps to the range');
 });
 
 // ---------- paging and search ----------

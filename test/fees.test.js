@@ -300,19 +300,20 @@ test('the fee report lists every shop with its rate, its fees and the total, for
   }
 });
 
+/** The fees on the day `ago` days back (0 = today, local time) of all shops, or of one. */
+async function feesOn(ago, currency, mid = null) {
+  const [r] = await P.pool.query(
+    `SELECT SUM(fee) AS fee FROM ${P.tables.tx} WHERE received_at >= CURDATE() - INTERVAL ? DAY AND received_at < CURDATE() - INTERVAL ? DAY
+        AND merchant_id IS NOT NULL AND currency = ?${mid ? ' AND merchant_id = ?' : ''}`,
+    mid ? [ago, ago - 1, currency, mid] : [ago, ago - 1, currency],
+  );
+  return r.fee ?? '0.00';
+}
+
 test('the fee report carries today\'s fees and yesterday\'s in its currency, whatever range is picked', async (t) => {
   if (!dbOk) return t.skip();
   const YESTERDAY = new Date(Date.now() + tz * 60_000 - 86_400_000).toISOString().slice(0, 10);
   await pay(A.main.chatId, '50.00', { receivedAt: new Date(Date.now() - 86_400_000) }); // 0.50 at the 1% default
-  /** The fees of all shops on the day `ago` days back (0 = today), local time. */
-  const feesOn = async (ago, currency) => {
-    const [r] = await P.pool.query(
-      `SELECT SUM(fee) AS fee FROM ${P.tables.tx} WHERE received_at >= CURDATE() - INTERVAL ? DAY AND received_at < CURDATE() - INTERVAL ? DAY
-          AND merchant_id IS NOT NULL AND currency = ?`,
-      [ago, ago - 1, currency],
-    );
-    return r.fee ?? '0.00';
-  };
   // a range that holds neither day
   const d = (await get(root, `/fees/report?from=2025-01-01&to=2025-01-31&currency=USD`)).json();
   assert.deepEqual(d.today, { day: TODAY, fee: await feesOn(0, 'USD') });
@@ -321,6 +322,30 @@ test('the fee report carries today\'s fees and yesterday\'s in its currency, wha
   const k = (await get(root, `/fees/report?from=${TODAY}&to=${TODAY}&currency=KHR`)).json();
   assert.deepEqual([k.today.fee, k.yesterday.fee], [await feesOn(0, 'KHR'), await feesOn(1, 'KHR')]);
   assert.ok(Number(k.today.fee) > 0, 'KHR fees today come from the earlier tests');
+});
+
+test('the superadmin\'s dashboards carry each currency\'s fees of today and yesterday, for the today tile', async (t) => {
+  if (!dbOk) return t.skip();
+  const YESTERDAY = new Date(Date.now() + tz * 60_000 - 86_400_000).toISOString().slice(0, 10);
+  // B had nothing yesterday: its own dashboard says 0.00 for yesterday while the platform's has A's 0.50
+  for (const [url, mid] of [[`/global/dashboard?from=${TODAY}&to=${TODAY}`, null], [`/m/${A.m.id}/dashboard?from=${TODAY}&to=${TODAY}`, A.m.id],
+    [`/m/${B.m.id}/dashboard?from=${TODAY}&to=${TODAY}`, B.m.id]]) {
+    const money = (await get(root, url)).json().money;
+    assert.ok(money.length > 0, url);
+    for (const m of money) {
+      assert.deepEqual([m.today, m.yesterday], [
+        { day: TODAY, fee: await feesOn(0, m.currency, mid) }, { day: YESTERDAY, fee: await feesOn(1, m.currency, mid) },
+      ], `${url} ${m.currency}`);
+      assert.equal(m.today.fee, m.received.fee, 'a today range: today\'s fees are the range\'s');
+    }
+  }
+  const usd = (u) => u.money.find((m) => m.currency === 'USD');
+  assert.ok(Number(usd((await get(root, `/global/dashboard?from=${TODAY}&to=${TODAY}`)).json()).yesterday.fee) >= 0.5);
+  assert.equal(usd((await get(root, `/m/${B.m.id}/dashboard?from=${TODAY}&to=${TODAY}`)).json()).yesterday.fee, '0.00');
+  // platform staff and the shop's owner get none of it: the "nobody else gets any fee" test checks the same URLs
+  for (const [who, url] of [[adm, `/global/dashboard?from=${TODAY}&to=${TODAY}`], [owner, `/m/${A.m.id}/dashboard?from=${TODAY}&to=${TODAY}`]]) {
+    assert.ok((await get(who, url)).json().money.every((m) => !('today' in m) && !('yesterday' in m)), url);
+  }
 });
 
 // ---------- logs ----------

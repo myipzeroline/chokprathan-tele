@@ -31,7 +31,7 @@ test('every module the console loads is versioned and cached for good', async ()
       }
     }
     const names = [...seen].map((u) => u.split('?')[0].split('/').pop()).sort();
-    assert.deepEqual(names, ['app.js', 'i18n.js', 'lang-en.js', 'lang-km.js']);
+    assert.deepEqual(names, ['app.js', 'i18n.js', 'lang-en.js', 'lang-km.js', 'trend.js']);
   } finally {
     await app.close();
   }

@@ -307,6 +307,15 @@ dialog.modal::backdrop{background:oklch(0.23 0.012 25 / .4)}
 .chart .bar.dim{opacity:.45}
 .chart .hit{fill:transparent;cursor:default}
 .chart .vlabel{fill:var(--ink);font-size:12px;font-weight:700;font-family:var(--font);font-variant-numeric:tabular-nums}
+/* the dashboard's line chart: solid lines over a fading fill, dashed 7-day averages, a guide and dots on hover */
+.trend .line{fill:none;stroke:var(--c,var(--series-1));stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.trend .avg{fill:none;stroke:var(--c,var(--series-1));stroke-width:1.5;stroke-dasharray:5 4;opacity:.7}
+.trend .g-top{stop-color:var(--c,var(--series-1));stop-opacity:.2}
+.trend .g-bottom{stop-color:var(--c,var(--series-1));stop-opacity:0}
+.trend .guide{stroke:var(--line-strong);stroke-width:1}
+.trend .dot{fill:var(--surface);stroke:var(--c,var(--series-1));stroke-width:2}
+.trend .hit{cursor:crosshair}
+.key-dash{flex:none;width:16px;height:0;border-top:2px dashed var(--c,var(--series-1))}
 .tip{position:absolute;z-index:var(--z-tooltip);pointer-events:none;background:var(--ink);color:#fff;border-radius:var(--r-sm);padding:8px 10px;
   font-size:13px;line-height:1.4;white-space:nowrap;transform:translate(-50%,calc(-100% - 10px));box-shadow:0 8px 24px oklch(0.23 0.012 25 / .2)}
 .tip b{display:block;font-size:15px}

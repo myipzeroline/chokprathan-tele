@@ -2,6 +2,7 @@
 // the server enforces every permission again, the UI only hides what a user cannot do.
 // Every text shown goes through t() (Thai source text; i18n.js), constants kept for later through tk().
 import { t, tk, dateLocale, dataLabel, translateServerMessage, currentLang, setLang, pickInitialLang, LANGS, LANG_NAMES, LANG_SHORT } from './i18n.js';
+import { hourBuckets, dayBuckets, monthBuckets, monotonePath } from './trend.js';
 
 const SVGNS = 'http://www.w3.org/2000/svg';
 const TZ = 'Asia/Phnom_Penh';
@@ -1367,6 +1368,181 @@ function dailyChart({ rows, from, to, currency, series = ALL_MONEY }) {
   return wrap;
 }
 
+let trendIds = 0;
+
+/**
+ * The dashboard's chart, one currency: a smooth line per series (matched / not matched) with a soft fill under it
+ * and, when the buckets carry averages, a dashed line per series for its 7-day average. Points sit on the bucket
+ * positions from the left edge to the right one. mode: 'hour' | 'day' | 'month' (trend.js buckets); nowKey: the hour
+ * still running (its tooltip says so).
+ */
+function trendChart({ title, buckets, series, currency, mode, nowKey = null }) {
+  const uid = ++trendIds;
+  const n = buckets.length;
+  const withAvg = buckets.some((b) => b.avg);
+  const hh = (key) => key.slice(11, 13);
+  const short = (key) => (mode === 'hour' ? `${hh(key)}:00` : mode === 'day' ? dayLabel(key) : F.month.format(new Date(`${key}-15T12:00:00Z`)));
+  const long = (key) => {
+    if (mode === 'day') return F.dayLong.format(new Date(`${key}T12:00:00Z`));
+    if (mode === 'month') return short(key);
+    const at = `${dayLabel(key.slice(0, 10))} ${hh(key)}:00`;
+    return key === nowKey ? t('{time} – ถึงตอนนี้', { time: at }) : `${at}–${String((Number(hh(key)) + 1) % 24).padStart(2, '0')}:00`;
+  };
+  const seriesSum = series.map((_, k) => buckets.reduce((a, b) => a + b.parts[k].total, 0));
+  const sum = seriesSum.reduce((a, v) => a + v, 0);
+  const max = Math.max(0, ...buckets.flatMap((b) => [...b.parts.map((p) => p.total), ...(b.avg ?? [])]));
+  const avgLabel = (k) => t('{label} เฉลี่ย 7 วัน', { label: t(series[k].label) });
+  const swatch = (k) => h('i', { class: `key ${series[k].cls}` });
+  const dash = (k) => h('i', { class: `key-dash ${series[k].cls}` });
+
+  const wrap = h('div', { class: 'chart trend' });
+  const tip = h('div', { class: 'tip', hidden: true, role: 'presentation' });
+  const plotBox = h('div');
+  const tableBox = h('div', { class: 'chart-table', hidden: true });
+  const toggle = h('button', { class: 'btn sm quiet', type: 'button', 'aria-pressed': 'false' }, t('ดูเป็นตาราง'));
+  toggle.addEventListener('click', () => {
+    const showTable = tableBox.hidden;
+    tableBox.hidden = !showTable;
+    plotBox.hidden = showTable;
+    toggle.setAttribute('aria-pressed', String(showTable));
+    toggle.textContent = showTable ? t('ดูเป็นกราฟ') : t('ดูเป็นตาราง');
+  });
+  wrap.append(...nodes(
+    h('div', { class: 'chart-head' },
+      h('h3', { text: title }),
+      h('div', { class: 'legend' },
+        series.map((sr, k) => h('span', { class: 'legend-item' }, swatch(k), h('span', { text: t(sr.label) }), h('b', { text: money(seriesSum[k], currency) }))),
+        withAvg ? series.map((_, k) => h('span', { class: 'legend-item' }, dash(k), h('span', { text: avgLabel(k) }))) : null),
+      h('span', { class: 'muted small', text: t('รวม {money}', { money: money(sum, currency) }) }), toggle),
+    plotBox, tableBox, tip));
+  const cell = (p) => h('td', { class: 'money' }, money(p.total, currency), h('small', { class: 'cnt', text: t('{int} รายการ', { int: int(p.count) }) }));
+  const both = (b) => ({ total: b.parts.reduce((a, p) => a + p.total, 0), count: b.parts.reduce((a, p) => a + p.count, 0) });
+  tableBox.append(h('table', { class: 'table' },
+    h('thead', null, h('tr', null, h('th', { text: mode === 'hour' ? t('เวลา') : mode === 'day' ? t('วันที่') : t('เดือน') }),
+      series.map((sr) => h('th', { class: 'r', text: t(sr.label) })), h('th', { class: 'r', text: t('ยอดรวม') }))),
+    h('tbody', null, [...buckets].reverse().map((b) => h('tr', null, h('td', { text: long(b.key) }), b.parts.map(cell), cell(both(b)))))));
+
+  const { top, step } = niceScale(max);
+  const ticks = [];
+  for (let v = 0; v <= top + step / 2; v += step) ticks.push(v);
+  const fmtTick = (v) => (v >= 10_000 ? compact(v) : v.toLocaleString('en-US', { maximumFractionDigits: step < 1 ? 2 : 0 }));
+  let focusIndex = -1;
+
+  const draw = (width) => {
+    tip.hidden = true;
+    const H = 260;
+    const M = { t: 14, r: 16, b: 28, l: Math.max(...ticks.map((v) => fmtTick(v).length)) * 7 + 14 };
+    const plotW = Math.max(40, width - M.l - M.r);
+    const plotH = H - M.t - M.b;
+    const stepX = n > 1 ? plotW / (n - 1) : 0;
+    const x = (i) => (n > 1 ? M.l + i * stepX : M.l + plotW / 2);
+    const y = (v) => M.t + plotH * (1 - v / top);
+    const svg = s('svg', {
+      viewBox: `0 0 ${width} ${H}`, width, height: H, tabindex: 0, role: 'img',
+      'aria-label': t('กราฟเงินเข้า {currency} {count} ช่วง รวม {total} ใช้ปุ่มลูกศรเพื่ออ่านทีละช่วง', { currency, count: n, total: money(sum, currency) }),
+    });
+    // the fills fade from the series colour at the top of the plot to nothing at the axis
+    svg.append(s('defs', null, series.map((sr, k) => s('linearGradient', {
+      id: `trend-${uid}-${k}`, class: sr.cls, gradientUnits: 'userSpaceOnUse', x1: 0, y1: M.t, x2: 0, y2: M.t + plotH,
+    }, s('stop', { offset: 0, class: 'g-top' }), s('stop', { offset: 1, class: 'g-bottom' })))));
+    for (const v of ticks) {
+      const yy = Math.round(y(v)) + 0.5;
+      svg.append(s('line', { class: v === 0 ? 'baseline' : 'gridline', x1: M.l, x2: width - M.r, y1: yy, y2: yy }),
+        s('text', { class: 'tick', x: M.l - 8, y: yy + 4, 'text-anchor': 'end' }, fmtTick(v)));
+    }
+    // x labels: hours on round clock hours (every 1, 2, 3, 4, 6 or 12 as the width allows), days and months every k-th
+    const every = Math.max(1, Math.ceil(52 / Math.max(stepX, 1)));
+    const hourEvery = [1, 2, 3, 4, 6, 12].find((v) => v >= every) ?? 12;
+    buckets.forEach((b, i) => {
+      const shown = mode === 'hour' ? Number(hh(b.key)) % hourEvery === 0 : i % every === 0 && (n - i > every / 2 || i === 0);
+      if (!shown) return;
+      const anchor = n > 1 && i === n - 1 ? 'end' : n > 1 && i === 0 ? 'start' : 'middle';
+      svg.append(s('text', { class: 'tick', x: x(i), y: H - 8, 'text-anchor': anchor }, short(b.key)));
+    });
+    const points = (pick) => buckets.map((b, i) => ({ x: x(i), y: y(pick(b)) }));
+    const base = y(0);
+    series.forEach((sr, k) => {
+      const line = monotonePath(points((b) => b.parts[k].total));
+      svg.append(s('path', { class: `area ${sr.cls}`, d: `${line}L${x(n - 1)},${base}L${x(0)},${base}Z`, fill: `url(#trend-${uid}-${k})` }));
+    });
+    if (withAvg) series.forEach((sr, k) => svg.append(s('path', { class: `avg ${sr.cls}`, d: monotonePath(points((b) => b.avg?.[k] ?? 0)) })));
+    series.forEach((sr, k) => svg.append(s('path', { class: `line ${sr.cls}`, d: monotonePath(points((b) => b.parts[k].total)) })));
+    const guide = s('line', { class: 'guide', x1: 0, x2: 0, y1: M.t, y2: M.t + plotH, visibility: 'hidden' });
+    const dots = series.map((sr) => s('circle', { class: `dot ${sr.cls}`, r: 4, cx: 0, cy: 0, visibility: 'hidden' }));
+    svg.append(guide, ...dots, s('rect', { class: 'hit', x: M.l, y: M.t, width: plotW, height: plotH }));
+
+    const show = (i) => {
+      const b = buckets[i];
+      if (!b) return;
+      focusIndex = i;
+      for (const [k, v] of [['x1', x(i)], ['x2', x(i)], ['visibility', 'visible']]) guide.setAttribute(k, v);
+      dots.forEach((dot, k) => {
+        for (const [a, v] of [['cx', x(i)], ['cy', y(b.parts[k].total)], ['visibility', 'visible']]) dot.setAttribute(a, v);
+      });
+      tip.replaceChildren(...nodes(h('b', { text: long(b.key) }),
+        b.parts.map((p, k) => h('span', { class: 'tip-row' }, swatch(k),
+          `${t(series[k].label)}: ${money(p.total, currency)} · ${t('{int} รายการ', { int: int(p.count) })}`)),
+        b.avg ? b.avg.map((a, k) => h('span', { class: 'tip-row' }, dash(k), `${avgLabel(k)}: ${money(a, currency)}`)) : null));
+      tip.hidden = false;
+      const tw = tip.offsetWidth;
+      tip.style.left = `${Math.min(Math.max(x(i), tw / 2), width - tw / 2)}px`;
+      tip.style.top = `${Math.min(...b.parts.map((p) => y(p.total))) + plotBox.offsetTop}px`;
+    };
+    const hide = () => {
+      tip.hidden = true;
+      guide.setAttribute('visibility', 'hidden');
+      for (const dot of dots) dot.setAttribute('visibility', 'hidden');
+    };
+    svg.addEventListener('pointermove', (e) => {
+      const px = (e.clientX - svg.getBoundingClientRect().left) * (width / (svg.getBoundingClientRect().width || width));
+      if (n > 0) show(n > 1 ? Math.min(n - 1, Math.max(0, Math.round((px - M.l) / stepX))) : 0);
+    });
+    svg.addEventListener('pointerleave', hide);
+    svg.addEventListener('blur', hide);
+    svg.addEventListener('focus', () => show(focusIndex >= 0 ? focusIndex : n - 1));
+    svg.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        show(Math.min(n - 1, Math.max(0, (focusIndex < 0 ? n - 1 : focusIndex) + (e.key === 'ArrowLeft' ? -1 : 1))));
+      } else if (e.key === 'Escape') hide();
+    });
+    plotBox.replaceChildren(svg);
+  };
+
+  let lastWidth = 0;
+  const ro = new ResizeObserver((entries) => {
+    const w = Math.round(entries[0].contentRect.width);
+    if (w > 0 && Math.abs(w - lastWidth) > 4) {
+      lastWidth = w;
+      draw(w);
+    }
+  });
+  ro.observe(plotBox);
+  return wrap;
+}
+
+/** The dashboard's chart from its answer: by the hour for one day (the last 24 hours today), by the day, by the month above 92 days. */
+function dashboardTrend(data, currency) {
+  const r = data.range;
+  const series = MATCH_SERIES;
+  if (data.hourly) {
+    const buckets = hourBuckets({ start: data.hourly.start, rows: data.hourly.rows, currency, series });
+    const today = r.to === todayKey();
+    return trendChart({
+      title: today ? t('24 ชั่วโมงล่าสุด · {currency}', { currency }) : t('รายชั่วโมง {day} · {currency}', { day: dayLabel(r.from), currency }),
+      buckets, series, currency, mode: 'hour', nowKey: today ? buckets.at(-1).key : null,
+    });
+  }
+  const days = (Date.parse(`${r.to}T00:00:00Z`) - Date.parse(`${r.from}T00:00:00Z`)) / 86_400_000 + 1;
+  if (days > 92) {
+    return trendChart({ title: t('เงินเข้ารายเดือน · {currency}', { currency }), buckets: monthBuckets({ from: r.from, to: r.to, rows: data.daily, currency, series }), series, currency, mode: 'month' });
+  }
+  return trendChart({
+    title: t('เงินเข้ารายวัน · {currency}', { currency }),
+    buckets: dayBuckets({ from: r.from, to: r.to, rows: data.daily, prior: data.daily_prior ?? [], currency, series }), series, currency, mode: 'day',
+  });
+}
+
 // ---------- dashboard ----------
 
 const MATCH_SERIES = [
@@ -1395,8 +1571,10 @@ function segBar(parts, label) {
     parts.filter((p) => p.n > 0).map((p) => h('i', { class: p.cls, ref: (el) => { el.style.flexGrow = String(p.n); } })));
 }
 
-function kpiTiles(m) {
+/** range: the dashboard's; when it is today alone, the superadmin's fee tile is the "today against yesterday" tile. */
+function kpiTiles(m, range = null) {
   const cur = m.currency;
+  const todayOnly = Boolean(m.today) && range?.from === m.today.day && range?.to === m.today.day;
   const n = m.received.count;
   const tile = (key, label, part, sub, cls = null, tone = '') => h('div', { class: 'kpi', 'data-kpi': key },
     h('span', { class: 'kpi-label' }, cls ? h('i', { class: `key ${cls}` }) : null, h('span', { text: label })),
@@ -1410,7 +1588,8 @@ function kpiTiles(m) {
     tile('review', t('ต้องตรวจ'), m.review, m.review.count ? t('{int} รายการ ชื่อร้านไม่ตรงกับบัญชี', { int: int(m.review.count) }) : t('ไม่มีรายการที่ต้องตรวจ'),
       null, m.review.count ? 'err' : ''),
     // the superadmin's answer only carries fees
-    m.received.fee === undefined ? null : tile('fee', t('ค่าธรรมเนียม'), { total: m.received.fee }, feeSplit(m, cur)));
+    m.received.fee === undefined ? null
+      : todayOnly ? feeTodayTile(m) : tile('fee', t('ค่าธรรมเนียม'), { total: m.received.fee }, feeSplit(m, cur)));
 }
 
 /** "จับคู่สำเร็จ $x · ยังไม่จับคู่ $y": how the fees of received money split (superadmin). */
@@ -1491,9 +1670,8 @@ function dashboardView({ url, recentOnly = false, topSlot = null, range = null }
     }) ?? '');
     const r = data.range;
     body.replaceChildren(...nodes(
-      m ? kpiTiles(m) : section({}, empty(t('ยังไม่มีเงินเข้าในช่วงนี้'), t('เมื่อลูกค้าจ่ายผ่าน KHQR รายการจะขึ้นที่นี่ภายในไม่กี่วินาที'))),
-      m && data.daily ? section({}, h('div', { 'data-chart': 'match' },
-        dailyChart({ rows: data.daily, from: r.from, to: r.to, currency: cur, series: MATCH_SERIES }))) : null,
+      m ? kpiTiles(m, r) : section({}, empty(t('ยังไม่มีเงินเข้าในช่วงนี้'), t('เมื่อลูกค้าจ่ายผ่าน KHQR รายการจะขึ้นที่นี่ภายในไม่กี่วินาที'))),
+      m && (data.hourly || data.daily) ? section({}, h('div', { 'data-chart': 'match' }, dashboardTrend(data, cur))) : null,
       h('div', { class: 'grid2' },
         m ? section({ title: t('สัดส่วนการจับคู่'), en: 'Match rate' }, matchShare(m)) : null,
         section({ title: t('คำขอชำระเงิน'), en: 'Requests', aside: t('สร้างในช่วงนี้') }, outcomeBar(data.requests)))));
