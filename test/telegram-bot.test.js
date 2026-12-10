@@ -34,14 +34,41 @@ const upd = ({
 });
 
 /** Fake Bot API with real queue semantics: updates stay until confirmed by offset > update_id. */
-function fakeTelegram({ updates = [], webhookUrl = '', memberStatus = 'administrator', unknownChats = [], events = [] } = {}) {
+/**
+ * getMeFails: getMe answers 502 that many times first. pollErrors: what the first getUpdates calls answer instead
+ * ({ status, description, retry_after } or 'network'). hangPolls: that many getUpdates calls (after pollErrors) never
+ * answer until aborted.
+ */
+function fakeTelegram({
+  updates = [], webhookUrl = '', memberStatus = 'administrator', unknownChats = [], events = [], getMeFails = 0, pollErrors = [], hangPolls = 0,
+} = {}) {
   let pending = [...updates];
   const calls = [];
+  let meFails = getMeFails;
+  const errors = [...pollErrors];
+  let hangs = hangPolls;
   const fetchImpl = async (url, init) => {
     const method = url.slice(url.lastIndexOf('/') + 1);
     const params = JSON.parse(init.body);
     calls.push({ method, params });
     const ok = (result) => ({ status: 200, json: async () => ({ ok: true, result }) });
+    const no = ({ status, description, retry_after: after }) => ({
+      status, json: async () => ({ ok: false, error_code: status, description, ...(after != null ? { parameters: { retry_after: after } } : {}) }),
+    });
+    if (method === 'getMe' && meFails > 0) {
+      meFails--;
+      return no({ status: 502, description: 'Bad Gateway' });
+    }
+    if (method === 'getUpdates' && errors.length) {
+      const e = errors.shift();
+      if (e === 'network') throw new TypeError('fetch failed');
+      return no(e);
+    }
+    if (method === 'getUpdates' && hangs > 0) {
+      hangs--;
+      events.push('hanging');
+      await new Promise((resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }));
+    }
     switch (method) {
       case 'getMe': return ok({ id: 999, is_bot: true, username: 'shop_bot', can_read_all_group_messages: false });
       case 'getWebhookInfo': return ok({ url: webhookUrl, pending_update_count: pending.length });
@@ -134,8 +161,9 @@ function fakeMerchants(links = {
   };
 }
 
-const makeCollector = ({ tg, pipeline, logger = captureLogger(), senderIds = [String(ABA_BOT)], wooriSenderIds = [String(WOORI_BOT)], merchants = fakeMerchants() }) =>
-  new TelegramBotCollector({ config: { tg: { botToken: TOKEN, senderIds, wooriSenderIds } }, pipeline, merchants, logger, api: tg.api });
+const makeCollector = ({ tg, pipeline, logger = captureLogger(), senderIds = [String(ABA_BOT)], wooriSenderIds = [String(WOORI_BOT)], merchants = fakeMerchants(), timing }) =>
+  new TelegramBotCollector({ config: { tg: { botToken: TOKEN, senderIds, wooriSenderIds } }, pipeline, merchants, logger, api: tg.api, timing });
+const FAST = { firstBackoffMs: 20, maxBackoffMs: 50, identifyRetryMs: [200, 200] };
 const replies = (tg) => tg.calls.filter((c) => c.method === 'sendMessage').map((c) => [String(c.params.chat_id), c.params.text]);
 
 test('ABA messages are stored for the account linked to the group; confirmed only after storing', async () => {
@@ -241,9 +269,105 @@ test('channel posts are accepted when the channel itself is the trusted sender',
   assert.deepEqual(pipeline.submitted.map((m) => [m.tgChatId, m.accountId]), [[String(CHANNEL), 1]]);
 });
 
-test('a bot with a webhook cannot long-poll: fatal at start', async () => {
+test('a bot with a webhook cannot long-poll: polling stops and says why, nothing crashes', async () => {
   const hooked = fakeTelegram({ webhookUrl: 'https://example.com/hook' });
-  await assert.rejects(makeCollector({ tg: hooked, pipeline: fakePipeline([]) }).start(), (err) => err.fatal === true);
+  const collector = makeCollector({ tg: hooked, pipeline: fakePipeline([]) });
+  await collector.start();
+  await until(() => collector.status().fatal === 'webhook' && collector.status().polling === false);
+  await collector.stop();
+});
+
+// ---------- a loop that cannot stall ----------
+
+test('polling starts at once even when getMe keeps failing; getMe is retried', async () => {
+  const events = [];
+  const tg = fakeTelegram({ updates: [upd({ id: 70 })], events, getMeFails: 2 });
+  const collector = makeCollector({ tg, pipeline: fakePipeline(events), timing: FAST });
+  await collector.start();
+  await until(() => events.includes('stored:70'));
+  assert.equal(collector.status().bot, null, 'stored before the bot knew its own name');
+  assert.equal(collector.botId, '123456', 'its id comes from the token until getMe answers');
+  await until(() => collector.status().bot === 'shop_bot');
+  assert.equal(collector.botId, 999);
+  assert.equal(tg.calls.filter((c) => c.method === 'getMe').length, 3);
+  assert.equal(collector.recentErrors().filter((e) => e.where === 'getMe').length, 2);
+  await collector.stop();
+});
+
+test('retry_after from getUpdates is honoured and the error is recorded', async () => {
+  const events = [];
+  const tg = fakeTelegram({ updates: [upd({ id: 71 })], events, pollErrors: [{ status: 429, description: 'Too Many Requests: retry after 0', retry_after: 0 }] });
+  const collector = makeCollector({ tg, pipeline: fakePipeline(events), timing: { ...FAST, firstBackoffMs: 60_000, maxBackoffMs: 60_000 } });
+  await collector.start();
+  await until(() => events.includes('stored:71'), 2000); // Telegram's 0 s wins over the 60 s backoff
+  const e = collector.recentErrors().find((x) => x.where === 'getUpdates');
+  assert.equal(e.code, 429);
+  assert.match(e.error, /Too Many Requests/);
+  await collector.stop();
+});
+
+test('reconnect ends a hanging poll and polls again without losing updates', async () => {
+  const events = [];
+  const tg = fakeTelegram({ updates: [upd({ id: 72 })], events, hangPolls: 1 });
+  const pipeline = fakePipeline(events);
+  const collector = makeCollector({ tg, pipeline, timing: FAST });
+  await collector.start();
+  await until(() => events.includes('hanging'));
+  assert.equal(collector.status().phase, 'poll');
+  collector.reconnect();
+  await until(() => events.includes('stored:72'));
+  await until(() => tg.pending().length === 0);
+  await collector.stop();
+  assert.deepEqual(pipeline.submitted.map((m) => m.tgMessageId), [72]);
+});
+
+test('reconnect during the error backoff polls again at once', async () => {
+  const events = [];
+  const tg = fakeTelegram({ updates: [upd({ id: 73 })], events, pollErrors: ['network'] });
+  const collector = makeCollector({ tg, pipeline: fakePipeline(events), timing: { ...FAST, firstBackoffMs: 60_000, maxBackoffMs: 60_000 } });
+  await collector.start();
+  await until(() => collector.status().phase === 'wait');
+  assert.equal(collector.status().consecutiveErrors, 1);
+  collector.reconnect();
+  await until(() => events.includes('stored:73'), 1000);
+  assert.equal(collector.status().consecutiveErrors, 0);
+  await collector.stop();
+});
+
+test('a refused token stops polling and says so; reconnect tries again', async () => {
+  const tg = fakeTelegram({ pollErrors: [{ status: 401, description: 'Unauthorized' }] });
+  const collector = makeCollector({ tg, pipeline: fakePipeline([]), timing: FAST });
+  await collector.start();
+  await until(() => collector.status().fatal === 'unauthorized' && collector.status().polling === false);
+  const polls = tg.calls.filter((c) => c.method === 'getUpdates').length;
+  collector.reconnect();
+  await until(() => tg.calls.filter((c) => c.method === 'getUpdates').length > polls);
+  assert.equal(collector.status().fatal, null);
+  await collector.stop();
+});
+
+test('the phase shows where the loop waits', async () => {
+  const events = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const pipeline = {
+    submitted: [],
+    async submit(m) {
+      this.submitted.push(m);
+      await gate;
+      events.push(`stored:${m.tgMessageId}`);
+      return { status: 'inserted' };
+    },
+  };
+  const tg = fakeTelegram({ updates: [upd({ id: 74 })], events });
+  const collector = makeCollector({ tg, pipeline, timing: FAST });
+  await collector.start();
+  await until(() => collector.status().phase === 'store');
+  assert.ok(Date.parse(collector.status().phaseSince) > 0);
+  release();
+  await until(() => events.includes('stored:74') && collector.status().phase === 'poll');
+  assert.ok(Date.parse(collector.status().lastPollOkAt) > 0);
+  await collector.stop();
 });
 
 test('network errors never leak the bot token', async () => {

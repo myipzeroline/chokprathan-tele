@@ -6,6 +6,10 @@ import { WOORI_BOT_USERNAME, bankName } from './banks.js';
 const API_BASE = 'https://api.telegram.org';
 const LONG_POLL_SEC = 50;
 const ALLOWED_UPDATES = ['message', 'channel_post', 'my_chat_member'];
+// waits after a failed getUpdates (doubling up to the max; Telegram's retry_after wins) and between getMe tries
+const DEFAULT_TIMING = { firstBackoffMs: 1000, maxBackoffMs: 10_000, identifyRetryMs: [3000, 5000, 10_000] };
+const KEEP_ERRORS = 20;
+const WHERE = { poll: 'getUpdates', handle: 'handle', store: 'store' };
 const looksLikeBank = (text) => looksLikeAba(text) || looksLikeWoori(text);
 // what the group still has to do after "/pair", by the bank of the account
 const NEXT_STEP = {
@@ -77,11 +81,18 @@ export function telegramBotConfigProblem(tg) {
  * No loss : an update is confirmed only by asking for offset > update_id, and we do that only after
  *           the batch is stored in MariaDB. A crash before that = Telegram re-delivers (kept 24h),
  *           and the duplicate is absorbed by the pipeline.
+ * No stall: reading starts at once (getMe / getWebhookInfo run alongside, retried), a failed poll waits at most
+ *           maxBackoffMs (or Telegram's retry_after), every wait can be cut short by reconnect(), and status() says
+ *           which step the loop is in and since when; a webhook or a refused token stops it with `fatal` set.
  */
 export class TelegramBotCollector {
   name = 'bot';
   #stop = new AbortController();
   #loop = null;
+  #cycle = null; // the current poll or error wait: reconnect() aborts it
+  #identifying = false;
+  #selfId; // the bot's own id, from its token, until getMe answers
+  #errors = [];
   #offset;
   #connected = new Set();
   #touched = new Map();
@@ -90,7 +101,9 @@ export class TelegramBotCollector {
   #namedWoori = new Set();
 
   /** privateLinks: links a private chat from "/start CODE" (the superadmin's fee report, FeeTelegram). */
-  constructor({ config, pipeline, merchants, logger, api, audit = null, privateLinks = null }) {
+  constructor({ config, pipeline, merchants, logger, api, audit = null, privateLinks = null, timing = {} }) {
+    this.timing = { ...DEFAULT_TIMING, ...timing };
+    this.#selfId = /^(\d+):/.exec(String(config.tg.botToken ?? ''))?.[1] ?? null;
     this.audit = audit;
     this.privateLinks = privateLinks;
     this.api = api ?? new TelegramBotApi(config.tg.botToken);
@@ -102,26 +115,30 @@ export class TelegramBotCollector {
     this.senderBanks = new Map([...config.tg.senderIds.map((id) => [String(id), 'ABA']), ...woori.map((id) => [String(id), 'WOORI'])]);
     this.wooriByName = woori.length === 0;
     this.me = null;
-    this.state = { bot: null, polling: false, received: 0, unrouted: 0, ignoredUntrusted: 0, lastUpdateAt: null, lastError: null };
+    this.state = {
+      bot: null, polling: false, phase: 'idle', phaseSince: null, startedAt: null, lastPollOkAt: null,
+      received: 0, unrouted: 0, ignoredUntrusted: 0, lastUpdateAt: null,
+      consecutiveErrors: 0, lastError: null, lastErrorAt: null, fatal: null,
+    };
   }
 
+  /**
+   * phase: 'poll' (waiting for Telegram), 'handle' (routing a batch), 'store' (waiting for MariaDB), 'wait' (after an
+   * error), 'stopped'; phaseSince says since when. fatal: null | 'webhook' | 'unauthorized' (polling stopped).
+   */
   status() {
     return { ...this.state };
   }
 
+  /** The last failures of getMe / getUpdates / storing, newest first: { at, where, error, code }. */
+  recentErrors() {
+    return this.#errors.map((e) => ({ ...e }));
+  }
+
+  /** Starts reading at once; getMe and the webhook check run alongside and are retried. Never throws. */
   async start() {
-    const me = await this.api.call('getMe');
-    this.me = me;
-    this.state.bot = me.username;
-    const hook = await this.api.call('getWebhookInfo');
-    if (hook.url) {
-      throw Object.assign(new Error(`bot has a webhook (${hook.url}), so long polling cannot run; use a dedicated bot`),
-        { fatal: true });
-    }
-    // Needed to receive other bots' messages (Bot API 10.0+). Idempotent; same switch as in @BotFather.
-    await this.api.call('setMySettings', { can_communicate_with_bots: true }).catch((err) =>
-      this.log.warn({ err: err.message }, 'could not enable Bot-to-Bot Communication Mode; enable it in @BotFather'));
-    this.log.info({ bot: me.username, id: me.id, privacyDisabled: me.can_read_all_group_messages }, 'Telegram bot connected');
+    this.state.startedAt = new Date().toISOString();
+    this.#identify();
     this.#loop = this.#run();
   }
 
@@ -130,40 +147,146 @@ export class TelegramBotCollector {
     await Promise.race([this.#loop, delay(2000)]).catch(() => {});
   }
 
-  async #run() {
-    const signal = this.#stop.signal;
-    this.state.polling = true;
-    let backoff = 1000;
-    while (!signal.aborted) {
-      try {
-        const updates = await this.api.call(
-          'getUpdates',
-          { offset: this.#offset, timeout: LONG_POLL_SEC, allowed_updates: ALLOWED_UPDATES },
-          { timeoutMs: (LONG_POLL_SEC + 15) * 1000, signal },
-        );
-        backoff = 1000;
-        if (!updates.length) continue;
-        // Route each message in arrival order (so the earlier of two equal payments gets the lower id),
-        // but let the pipeline write the whole batch together.
-        const stored = [];
-        for (const u of updates) {
-          const r = await this.#handle(u);
-          if (r) stored.push(r.stored);
+  /**
+   * The superadmin's "reconnect": a hanging poll or an error wait ends and the bot polls again right away (updates
+   * not stored yet are delivered again, nothing is confirmed twice); a stopped loop starts again; getMe is asked again.
+   */
+  reconnect() {
+    if (this.#stop.signal.aborted) return this.status();
+    this.state.fatal = null;
+    this.#cycle?.abort();
+    if (!this.state.polling) this.#loop = this.#run();
+    this.#identify();
+    return this.status();
+  }
+
+  /** The bot's own Telegram id: from getMe, or from its token until getMe has answered. */
+  get botId() {
+    return this.me?.id ?? this.#selfId;
+  }
+
+  #isMe(id) {
+    const me = this.me?.id ?? this.#selfId;
+    return me != null && String(id) === String(me);
+  }
+
+  #phase(phase) {
+    this.state.phase = phase;
+    this.state.phaseSince = new Date().toISOString();
+  }
+
+  #error(where, err) {
+    const at = new Date().toISOString();
+    this.#errors.unshift({ at, where, error: String(err.message), code: err.code ?? null });
+    this.#errors.length = Math.min(this.#errors.length, KEEP_ERRORS);
+    this.state.lastError = `${at} ${err.message}`;
+    this.state.lastErrorAt = at;
+  }
+
+  #fatal(kind, message) {
+    this.state.fatal = kind;
+    this.log.error({ kind }, message);
+    this.#cycle?.abort();
+  }
+
+  /** A wait that stop() — and, given the cycle's signal, reconnect() — cuts short. */
+  #sleep(ms, signal = null) {
+    return delay(ms, undefined, { signal: signal ? AbortSignal.any([this.#stop.signal, signal]) : this.#stop.signal }).catch(() => {});
+  }
+
+  /** getMe (the bot's name and id), the webhook check and bot-to-bot mode; retried until done or fatal. */
+  async #identify() {
+    if (this.#identifying) return;
+    this.#identifying = true;
+    try {
+      for (let attempt = 0; !this.#stop.signal.aborted; attempt++) {
+        try {
+          const me = await this.api.call('getMe');
+          this.me = me;
+          this.state.bot = me.username;
+          const hook = await this.api.call('getWebhookInfo');
+          if (hook.url) {
+            this.#fatal('webhook', `bot has a webhook (${hook.url}), so long polling cannot run; use a dedicated bot`);
+            return;
+          }
+          // Needed to receive other bots' messages (Bot API 10.0+). Idempotent; same switch as in @BotFather.
+          await this.api.call('setMySettings', { can_communicate_with_bots: true }).catch((err) =>
+            this.log.warn({ err: err.message }, 'could not enable Bot-to-Bot Communication Mode; enable it in @BotFather'));
+          this.log.info({ bot: me.username, id: me.id, privacyDisabled: me.can_read_all_group_messages }, 'Telegram bot connected');
+          return;
+        } catch (err) {
+          this.#error('getMe', err);
+          if (err.code === 401 || err.code === 404) {
+            this.#fatal('unauthorized', 'Telegram refused the bot token (TG_BOT_TOKEN)');
+            return;
+          }
+          this.log.warn({ err: err.message, attempt: attempt + 1 }, 'could not reach Telegram (getMe), retrying');
+          const waits = this.timing.identifyRetryMs;
+          await this.#sleep(err.retryAfter != null ? err.retryAfter * 1000 : waits[Math.min(attempt, waits.length - 1)]);
         }
-        await Promise.all(stored); // stored in MariaDB...
-        this.#offset = updates[updates.length - 1].update_id + 1; // ...then confirmed by the next call
-        this.state.lastUpdateAt = new Date().toISOString();
-      } catch (err) {
-        if (signal.aborted) break;
-        this.state.lastError = `${new Date().toISOString()} ${err.message}`;
-        this.log.error({ err: err.message, code: err.code }, err.code === 409
-          ? 'another process is polling this bot token (run a single instance)'
-          : 'getUpdates failed, retrying');
-        await delay(err.retryAfter ? err.retryAfter * 1000 : backoff, undefined, { signal }).catch(() => {});
-        backoff = Math.min(backoff * 2, 30_000);
       }
+    } finally {
+      this.#identifying = false;
     }
-    this.state.polling = false;
+  }
+
+  async #run() {
+    const stop = this.#stop.signal;
+    this.state.polling = true;
+    let backoff = this.timing.firstBackoffMs;
+    try {
+      while (!stop.aborted && !this.state.fatal) {
+        const cycle = new AbortController();
+        this.#cycle = cycle;
+        try {
+          this.#phase('poll');
+          const updates = await this.api.call(
+            'getUpdates',
+            { offset: this.#offset, timeout: LONG_POLL_SEC, allowed_updates: ALLOWED_UPDATES },
+            { timeoutMs: (LONG_POLL_SEC + 15) * 1000, signal: AbortSignal.any([stop, cycle.signal]) },
+          );
+          this.state.lastPollOkAt = new Date().toISOString();
+          this.state.consecutiveErrors = 0;
+          backoff = this.timing.firstBackoffMs;
+          if (!updates.length) continue;
+          // Route each message in arrival order (so the earlier of two equal payments gets the lower id),
+          // but let the pipeline write the whole batch together.
+          this.#phase('handle');
+          const stored = [];
+          for (const u of updates) {
+            const r = await this.#handle(u);
+            if (r) stored.push(r.stored);
+          }
+          this.#phase('store');
+          await Promise.all(stored); // stored in MariaDB...
+          this.#offset = updates[updates.length - 1].update_id + 1; // ...then confirmed by the next call
+          this.state.lastUpdateAt = new Date().toISOString();
+        } catch (err) {
+          if (stop.aborted) break;
+          if (cycle.signal.aborted) continue; // reconnect: poll again now (or leave: fatal)
+          const where = WHERE[this.state.phase] ?? this.state.phase;
+          this.state.consecutiveErrors++;
+          this.#error(where, err);
+          if (err.code === 401 || err.code === 404) {
+            this.#fatal('unauthorized', 'Telegram refused the bot token (TG_BOT_TOKEN): polling stopped');
+            break;
+          }
+          if (err.code === 409 && /webhook/i.test(String(err.message))) {
+            this.#fatal('webhook', 'bot has a webhook, so long polling cannot run; use a dedicated bot');
+            break;
+          }
+          this.log.error({ err: err.message, code: err.code, where }, where !== 'getUpdates'
+            ? 'batch not stored, Telegram will deliver it again'
+            : err.code === 409 ? 'another process is polling this bot token (run a single instance)' : 'getUpdates failed, retrying');
+          this.#phase('wait');
+          await this.#sleep(err.retryAfter != null ? err.retryAfter * 1000 : backoff, cycle.signal);
+          backoff = Math.min(backoff * 2, this.timing.maxBackoffMs);
+        }
+      }
+    } finally {
+      this.state.polling = false;
+      this.#phase('stopped');
+    }
   }
 
   /** 'ABA' | 'WOORI' when a Telegram user / bot / channel is a trusted bank bot, else null. */
@@ -233,7 +356,7 @@ export class TelegramBotCollector {
 
   /** The bot itself was added to or removed from a group (Telegram's my_chat_member update). */
   async #membership(m) {
-    if (!this.me || String(m.new_chat_member?.user?.id) !== String(this.me.id)) return undefined;
+    if (!this.#isMe(m.new_chat_member?.user?.id)) return undefined;
     if (!['group', 'supergroup', 'channel'].includes(m.chat?.type)) return undefined; // private chats: anyone can block a bot
     const inGroup = (s) => ['member', 'administrator', 'creator', 'restricted'].includes(s);
     const now = m.new_chat_member.status;
@@ -268,12 +391,12 @@ export class TelegramBotCollector {
         'linked group was upgraded to a supergroup: link the new group again with a pairing code');
     }
     const joined = msg.new_chat_members ?? [];
-    if (this.me && joined.some((m) => String(m.id) === String(this.me.id)) && !link) {
+    if (joined.some((m) => this.#isMe(m.id)) && !link) {
       // groups created by the platform are linked a moment after the bot joins: only greet if still unlinked
       setTimeout(async () => {
         this.merchants.invalidate?.();
         if (!(await this.merchants.resolveChat(chatId).catch(() => null))) {
-          await this.#reply(chatId, `สวัสดี! ผูกกลุ่มนี้กับบัญชีธนาคารของร้าน: สร้างรหัสในหน้า console แล้วพิมพ์ /pair@${this.me.username} รหัส ในกลุ่มนี้`);
+          await this.#reply(chatId, `สวัสดี! ผูกกลุ่มนี้กับบัญชีธนาคารของร้าน: สร้างรหัสในหน้า console แล้วพิมพ์ /pair${this.me?.username ? `@${this.me.username}` : ''} รหัส ในกลุ่มนี้`);
         }
       }, 5000).unref();
     }

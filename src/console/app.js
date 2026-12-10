@@ -3017,7 +3017,9 @@ const ACTIONS = {
   'payment.link': tk('ผูกเงินเข้ากับ order@@event'), 'payment.unlink': tk('ยกเลิกการผูกเงินกับ order@@event'),
   'transaction.reviewed': tk('ตรวจรายการที่ต้องตรวจแล้ว@@event'), 'transaction.moved': tk('ย้ายรายการเงินไปร้าน/บัญชีอื่น@@event'),
   'telegram.bot_added': tk('บอทถูกเพิ่มเข้ากลุ่ม@@event'), 'telegram.bot_removed': tk('บอทถูกนำออกจากกลุ่ม@@event'), 'telegram.pairing_failed': tk('ผูกกลุ่มไม่สำเร็จ (รหัสผิด)@@event'),
-  'system.start': tk('ระบบเริ่มทำงาน@@event'), 'system.stop': tk('ระบบหยุดทำงาน@@event'), 'audit.verified': tk('ตรวจ log: ถูกต้อง@@event'), 'audit.broken': tk('ตรวจ log: พบความผิดปกติ@@event'),
+  'system.start': tk('ระบบเริ่มทำงาน@@event'), 'system.stop': tk('ระบบหยุดทำงาน@@event'),
+  'system.bot_reconnect': tk('เชื่อมต่อบอท Telegram ใหม่@@event'), 'system.notices_retry': tk('ส่งแจ้งเตือน Telegram ที่ค้างใหม่@@event'),
+  'system.notices_dropped': tk('ทิ้งแจ้งเตือน Telegram ที่ค้าง@@event'), 'system.bot_test': tk('ทดสอบบอทในกลุ่ม Telegram@@event'), 'audit.verified': tk('ตรวจ log: ถูกต้อง@@event'), 'audit.broken': tk('ตรวจ log: พบความผิดปกติ@@event'),
   'logs.export': tk('ส่งออก log@@event'),
   'fee.set': tk('ตั้งค่าธรรมเนียมร้าน@@event'), 'fee.default_set': tk('แก้ค่าธรรมเนียมมาตรฐาน@@event'), 'fee.export': tk('ส่งออกรายงานค่าธรรมเนียม@@event'),
   'fee.backfill': tk('คำนวณค่าธรรมเนียมย้อนหลัง@@event'),
@@ -3253,23 +3255,157 @@ function logsPage(ctx, mid) {
   reload();
 }
 
+const READING = {
+  ok: [tk('ปกติ'), 'b-ok'], starting: [tk('กำลังเชื่อมต่อ'), 'b-info'], stuck: [tk('ค้าง'), 'b-err'], stopped: [tk('หยุด'), 'b-err'], off: [tk('ปิด'), 'b-wait'],
+};
+const SENDING = { ok: [tk('ปกติ'), 'b-ok'], waiting: [tk('กำลังส่ง'), 'b-info'], stuck: [tk('ค้าง'), 'b-err'], off: [tk('ปิด'), 'b-wait'] };
+const PHASES = {
+  idle: tk('ยังไม่เริ่ม'), poll: tk('รอข้อความจาก Telegram'), handle: tk('กำลังอ่านข้อความ'), store: tk('กำลังบันทึกลงฐานข้อมูล'),
+  wait: tk('รอลองใหม่หลังผิดพลาด'), stopped: tk('หยุด'),
+};
+const FATAL = {
+  webhook: tk('บอทนี้มี webhook ตั้งอยู่ จึงดึงข้อความแบบ long polling ไม่ได้ ใช้บอทแยกสำหรับระบบนี้'),
+  unauthorized: tk('Telegram ไม่รับ token ของบอท (TG_BOT_TOKEN)'),
+};
+/** Minutes since an ISO time (0 when unknown). */
+const minutesSince = (iso) => (iso ? Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 60_000)) : 0);
+
+/** One group's sending state: Telegram's wait, the bot cannot post, failures in a row, or fine. */
+function groupState(g) {
+  const n = g.notices;
+  if (g.merchant_status === 'suspended') return badge([t('ร้านถูกระงับ: ไม่ส่ง'), 'b-wait']);
+  if (g.alerts === false) return badge([t('ปิดแจ้งเตือนในกลุ่มนี้'), 'b-wait']);
+  if (!n?.last_error || !n.wait_until) return n?.pending ? badge([t('กำลังส่ง'), 'b-info']) : badge([t('ปกติ'), 'b-ok']);
+  const why = n.last_error_kind === 'rate_limited' ? t('Telegram ให้รอถึง {v}', { v: when(n.wait_until) })
+    : n.last_error_kind === 'chat_blocked' ? t('บอทโพสต์ในกลุ่มนี้ไม่ได้')
+      : t('ส่งไม่สำเร็จ {int} ครั้งติดกัน', { int: int(n.failures) });
+  return h('span', { class: 'stack-xs' }, badge([why, 'b-err']), h('span', { class: 'muted small mono', text: n.last_error }));
+}
+
+/** A plain list table (left-aligned headings; report tables right-align theirs for numbers). */
+function listTable({ head, rows, cols, emptyText }) {
+  return h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
+    h('thead', null, head),
+    h('tbody', null, rows.length ? rows : h('tr', null, h('td', { class: 'muted', colspan: cols, text: emptyText })))));
+}
+
 function systemPage(ctx) {
   const slot = h('div');
   renderShell(ctx, pageFrame({ title: t('สถานะระบบ'), en: 'System' }, slot));
+  const reload = () => fill(slot, () => api('/system'), render, { refresh: true });
+  const act = async (btn, run, done) => {
+    busy(btn, true);
+    try {
+      done(await run());
+      reload();
+    } catch (err) {
+      fail(err);
+    } finally {
+      busy(btn, false);
+    }
+  };
+  const groupName = (g) => (g.platform ? t('แชตแพลตฟอร์ม')
+    : g.unknown ? t('กลุ่มที่ไม่ได้ผูกกับบัญชีแล้ว') : `${g.merchant_name} · ${g.label}`);
+
+  const testGroup = (g, btn) => act(btn, () => api('/system/telegram/test', { method: 'POST', body: { chat_id: g.chat_id } }), ({ data }) => {
+    const m = data.member;
+    modal({
+      title: t('ทดสอบกลุ่ม {v}', { v: groupName(g) }),
+      content: h('dl', { class: 'kv' },
+        h('dt', { text: t('บอทในกลุ่มนี้') }),
+        h('dd', null, m.error ? h('span', { class: 'mono', text: m.error })
+          : [m.status, ' ', badge(m.can_send ? [t('ส่งข้อความได้'), 'b-ok'] : [t('ส่งข้อความไม่ได้'), 'b-err'])]),
+        h('dt', { text: t('ข้อความทดสอบ') }),
+        h('dd', null, data.send.ok ? badge([t('ส่งสำเร็จ'), 'b-ok'])
+          : [badge([t('ส่งไม่สำเร็จ'), 'b-err']), ' ', h('span', { class: 'mono', text: data.send.error })])),
+      actions: [],
+    });
+  });
+
   const render = (d) => {
-    const bot = d.telegram?.bot;
+    const tg = d.telegram ?? {};
     const rowsKv = (pairs) => h('dl', { class: 'kv' }, pairs.filter(Boolean).flatMap(([k, v]) => [h('dt', { text: k }), h('dd', null, v)]));
+    if (!tg.enabled) {
+      return h('div', { class: 'stack' }, section({ title: t('บอท Telegram ของระบบ'), en: 'Platform bot' },
+        h('p', { class: 'callout warn', text: t('ยังไม่ได้ตั้ง TG_BOT_TOKEN บน server ระบบจึงยังไม่อ่านแจ้งเตือนธนาคาร') })));
+    }
+    const bot = tg.bot ?? {};
+    const notices = tg.notices ?? {};
+    const health = tg.health ?? {};
+    const readingText = health.reading === 'ok' ? t('ตอบล่าสุด {v}', { v: when(bot.lastPollOkAt) })
+      : health.reading === 'stopped' ? t(FATAL[bot.fatal] ?? PHASES.stopped)
+        : health.reading === 'stuck' ? t('ไม่ได้อ่านข้อความใหม่ {int} นาที · ตอนนี้: {v}', { int: int(minutesSince(bot.lastPollOkAt ?? bot.startedAt)), v: t(PHASES[bot.phase] ?? bot.phase) })
+          : t(PHASES[bot.phase] ?? '—');
+    const sendingText = notices.paused_until ? t(FATAL.unauthorized)
+      : notices.pending ? t('รอส่ง {int} ข้อความ เก่าสุดรอมา {v} นาที', { int: int(notices.pending), v: int(minutesSince(notices.oldest_pending_at)) })
+        : t('ไม่มีข้อความค้าง');
+    const superButtons = isSuper() ? h('div', { class: 'row-actions' },
+      h('button', {
+        class: 'btn sm primary', type: 'button',
+        on: { click: (e) => act(e.currentTarget, () => api('/system/telegram/reconnect', { method: 'POST' }),
+          ({ data }) => toast(t('เชื่อมต่อบอทใหม่แล้ว ส่งข้อความที่ค้าง {int} ข้อความ', { int: int(data.retried) }))) },
+      }, t('เชื่อมต่อบอทใหม่')),
+      notices.pending ? h('button', {
+        class: 'btn sm danger', type: 'button',
+        on: {
+          click: async (e) => {
+            const btn = e.currentTarget;
+            if (!(await confirmDialog(t('ทิ้งข้อความที่รอส่งทั้งหมด {int} ข้อความ? ข้อความเหล่านี้จะไม่ถูกส่งเข้ากลุ่มอีก', { int: int(notices.pending) }),
+              { title: t('ทิ้งข้อความที่ค้าง'), confirm: t('ทิ้งข้อความ'), danger: true }))) return;
+            act(btn, () => api('/system/telegram/drop', { method: 'POST', body: {} }), ({ data }) => toast(t('ทิ้งแล้ว {int} ข้อความ', { int: int(data.rows) })));
+          },
+        },
+      }, t('ทิ้งข้อความที่ค้าง')) : null) : null;
+
+    const groupRows = (tg.groups ?? []).map((g) => {
+      const n = g.notices ?? {};
+      return h('tr', null,
+        h('td', null, h('strong', { text: groupName(g) }), g.bank ? h('div', { class: 'muted small' }, bankMark(g.bank, 14)) : null),
+        h('td', null, g.title ?? '—', h('div', { class: 'muted small mono', text: g.chat_id })),
+        h('td', { class: 'r', text: n.pending ? int(n.pending) : '—' }),
+        h('td', { text: when(n.last_sent_at) }),
+        h('td', null, groupState(g)),
+        isSuper() ? h('td', { class: 'r' }, h('div', { class: 'row-actions' },
+          h('button', { class: 'btn sm', type: 'button', on: { click: (e) => testGroup(g, e.currentTarget) } }, t('ทดสอบ')),
+          n.pending ? h('button', {
+            class: 'btn sm', type: 'button',
+            on: { click: (e) => act(e.currentTarget, () => api('/system/telegram/retry', { method: 'POST', body: { chat_id: g.chat_id } }),
+              ({ data }) => toast(t('ส่งใหม่ {int} ข้อความ', { int: int(data.rows) }))) },
+          }, t('ส่งที่ค้าง')) : null)) : null);
+    });
+    const names = new Map((tg.groups ?? []).map((g) => [g.chat_id, groupName(g)]));
+    const errorRows = (tg.errors ?? []).map((e) => h('tr', null,
+      h('td', { text: when(e.at) }),
+      h('td', { text: e.side === 'reading' ? t('อ่านข้อความ') : t('ส่งแจ้งเตือน') }),
+      h('td', { text: e.chat_id ? names.get(e.chat_id) ?? e.chat_id : '—' }),
+      h('td', { class: 'mono', text: e.error })));
+
     return h('div', { class: 'stack' },
-      section({ title: t('บอท Telegram ของระบบ'), en: 'Platform bot' },
-        bot ? rowsKv([
+      section({ title: t('บอท Telegram ของระบบ'), en: 'Platform bot', aside: superButtons },
+        rowsKv([
           [t('บอท'), d.bot ? h('a', { href: safeHref(`https://t.me/${d.bot.username}`), target: '_blank', rel: 'noopener', text: `@${d.bot.username}` }) : t('กำลังเชื่อมต่อ')],
-          [t('สถานะ'), badge(bot.polling ? [t('กำลังรับข้อความ'), 'b-ok'] : [t('หยุด'), 'b-err'])],
+          [t('อ่านข้อความธนาคาร'), h('span', null, badge(READING[health.reading] ? [t(READING[health.reading][0]), READING[health.reading][1]] : ['—', 'b-wait']), ' ', readingText)],
+          [t('ส่งแจ้งเตือนเข้ากลุ่ม'), h('span', null, badge(SENDING[health.sending] ? [t(SENDING[health.sending][0]), SENDING[health.sending][1]] : ['—', 'b-wait']), ' ', sendingText)],
           [t('ข้อความธนาคารที่รับ'), int(bot.received)],
           [t('ในกลุ่มที่ยังไม่ผูก'), int(bot.unrouted)],
           [t('ข้อความปลอมที่ถูกทิ้ง'), int(bot.ignoredUntrusted)],
+          [t('ส่งแจ้งเตือนแล้วใน 1 ชั่วโมง'), int(notices.sent_last_hour)],
+          [t('ส่งไม่ได้ (24 ชม.)'), int(notices.failed)],
           [t('อัปเดตล่าสุด'), whenFull(bot.lastUpdateAt)],
           bot.lastError ? [t('ข้อผิดพลาดล่าสุด'), h('span', { class: 'mono', text: bot.lastError })] : null,
-        ]) : h('p', { class: 'callout warn', text: t('ยังไม่ได้ตั้ง TG_BOT_TOKEN บน server ระบบจึงยังไม่อ่านแจ้งเตือนธนาคาร') })),
+        ]),
+        isSuper() ? h('p', { class: 'muted small', text: t('เชื่อมต่อบอทใหม่: เริ่มดึงข้อความจาก Telegram ใหม่ทันที และส่งข้อความที่รอหรือส่งไม่สำเร็จตอนนี้ (ถ้า Telegram สั่งให้รอ ระบบจะรอตามนั้น)') }) : null),
+      section({ title: t('กลุ่ม Telegram'), en: 'Groups', flush: true },
+        listTable({
+          head: h('tr', null, h('th', { text: t('ร้าน · บัญชี') }), h('th', { text: t('กลุ่ม') }), h('th', { class: 'r', text: t('รอส่ง') }),
+            h('th', { text: t('ส่งล่าสุด') }), h('th', { text: t('สถานะ') }), isSuper() ? h('th', { class: 'r', text: '' }) : null),
+          rows: groupRows, cols: isSuper() ? 6 : 5, emptyText: t('ยังไม่มีกลุ่มที่ผูกกับบัญชี'),
+        })),
+      section({ title: t('ข้อผิดพลาดล่าสุดจาก Telegram'), en: 'Recent errors', flush: true },
+        listTable({
+          head: h('tr', null, h('th', { text: t('เวลา') }), h('th', { text: t('ส่วน') }), h('th', { text: t('กลุ่ม') }), h('th', { text: t('ข้อผิดพลาด') })),
+          rows: errorRows, cols: 4, emptyText: t('ไม่มีข้อผิดพลาดตั้งแต่ระบบเริ่มทำงาน'),
+        })),
       section({ title: t('สร้างกลุ่ม Telegram อัตโนมัติ'), en: 'Auto groups' },
         d.auto_groups === 'ready'
           ? h('p', { class: 'callout ok', text: t('พร้อมใช้: ร้านค้ากดสร้างกลุ่มได้เองในหน้าบัญชีธนาคาร') })

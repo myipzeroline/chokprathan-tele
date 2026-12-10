@@ -1,4 +1,3 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import { formatMoney, fromCents, toCents } from './money.js';
 import { bankName } from './banks.js';
 
@@ -44,47 +43,67 @@ export function reviewRouter({ alerts, merchants }) {
   };
 }
 
+/** What a paid notice needs to say (kept as JSON in the outbox until it is sent). */
+export const paidItem = (intent, tx) => ({
+  order_ref: intent.order_ref,
+  pay_amount: intent.pay_amount,
+  amount: intent.amount,
+  currency: intent.currency,
+  trx_id: intent.trx_id,
+  matched_by: intent.matched_by ?? null,
+  payer: tx ? { name: tx.payer_name ?? null, account: tx.payer_account ?? null } : null,
+});
+
+/** One message for the paid notices a group has waiting: the detailed one for a single order, else a summary. */
+export function paidMessage(items) {
+  if (items.length === 1) {
+    const it = items[0];
+    return [
+      `✅ ชำระแล้ว: order ${it.order_ref}`,
+      `${formatMoney(it.pay_amount, it.currency)} (ราคา ${formatMoney(it.amount, it.currency)})`,
+      it.payer ? `จาก ${it.payer.name ?? '-'} ${it.payer.account ? `(${it.payer.account})` : ''}`.trim() : null,
+      `Trx ${it.trx_id}${{ manual: ' · จับคู่ด้วยมือ', late: ' · จ่ายหลัง QR หมดอายุ' }[it.matched_by] ?? ''}`,
+    ].filter(Boolean).join('\n');
+  }
+  const totals = new Map();
+  for (const it of items) totals.set(it.currency, (totals.get(it.currency) ?? 0) + toCents(it.pay_amount));
+  const sum = [...totals].map(([cur, cents]) => formatMoney(fromCents(cents), cur)).join(' + ');
+  const lines = [`✅ ชำระแล้ว ${items.length} order (รวม ${sum})`];
+  for (const it of items.slice(0, 15)) lines.push(`• ${it.order_ref} ${formatMoney(it.pay_amount, it.currency)} ${it.payer?.name ?? ''}`.trim());
+  if (items.length > 15) lines.push(`… และอีก ${items.length - 15} order`);
+  return lines.join('\n');
+}
+
 /**
  * Telegram messages: "paid" notices go to each account's own group (merchant staff), everything that needs
- * a decision goes to the platform admin chat (TG_ALERT_CHAT_ID). One queue per chat; Telegram lets a bot
- * post ~20 messages/minute in a group, so paid notices close together are merged and 429s are retried.
+ * a decision goes to the platform admin chat (TG_ALERT_CHAT_ID). Nothing is sent from here: every message is queued
+ * in the outbox (TelegramOutbox), which sends it, merges a group's waiting paid notices and survives restarts.
  * isMuted(merchantId): a shop whose messages are not sent at all (a suspended shop).
  */
 export class TelegramAlerts {
-  #queues = new Map();
-  #paid = new Map();
+  #pending = new Set();
   #throttled = new Map();
-  #checks = new Set();
 
-  constructor({ api, platformChatId = null, logger, batchMs = 5000, throttleMs = 300_000, now = () => Date.now(), isMuted = async () => false }) {
+  constructor({ outbox, platformChatId = null, logger, throttleMs = 300_000, now = () => Date.now(), isMuted = async () => false }) {
     this.isMuted = isMuted;
-    this.api = api;
+    this.outbox = outbox;
     this.platformChatId = platformChatId || null;
-    this.batchMs = batchMs;
     this.throttleMs = throttleMs;
     this.now = now;
     this.log = logger.child({ mod: 'alerts' });
   }
 
-  send(chatId, text) {
-    if (!chatId) return Promise.resolve();
-    const key = String(chatId);
-    const next = (this.#queues.get(key) ?? Promise.resolve()).then(() => this.#deliver(key, text));
-    this.#queues.set(key, next);
-    return next;
+  #track(promise) {
+    const p = Promise.resolve(promise).catch((err) => this.log.warn({ err: err.message }, 'alert not queued'));
+    this.#pending.add(p);
+    p.finally(() => this.#pending.delete(p));
+    return p;
   }
 
-  async #deliver(chatId, text, attempt = 1) {
-    try {
-      await this.api.call('sendMessage', { chat_id: chatId, text, link_preview_options: { is_disabled: true } });
-    } catch (err) {
-      if (err.code === 429 && attempt <= 5) {
-        await delay((err.retryAfter ?? 5) * 1000);
-        return this.#deliver(chatId, text, attempt + 1);
-      }
-      this.log.warn({ err: err.message, chatId }, 'alert not sent');
-    }
-    return undefined;
+  /** Queues a text message for a chat (the shop's id, when known, goes with it). */
+  send(chatId, text, merchantId = null) {
+    if (!chatId) return Promise.resolve();
+    return this.#track(this.outbox.add({ chatId: String(chatId), merchantId, kind: 'text', body: text }));
   }
 
   /** A plain notice to the platform chat (log checkpoints, log write failures). */
@@ -119,56 +138,13 @@ export class TelegramAlerts {
 
   paid(chatId, intent, tx) {
     if (!chatId) return;
-    const check = this.#muted(intent?.merchant_id).then((muted) => {
-      if (!muted) this.#queuePaid(String(chatId), intent, tx);
-    });
-    this.#checks.add(check);
-    check.finally(() => this.#checks.delete(check));
+    this.#track(this.#muted(intent?.merchant_id).then((muted) => (muted ? undefined
+      : this.outbox.add({ chatId: String(chatId), merchantId: intent?.merchant_id ?? null, kind: 'paid', body: paidItem(intent, tx) }))));
   }
 
-  #queuePaid(key, intent, tx) {
-    let box = this.#paid.get(key);
-    if (!box) {
-      box = { items: [], timer: setTimeout(() => this.#flushPaid(key), this.batchMs) };
-      this.#paid.set(key, box);
-    }
-    box.items.push({ intent, tx });
-  }
-
+  /** Resolves once everything asked for so far is in the outbox (or failed to get there, logged). */
   async flush() {
-    await Promise.all([...this.#checks]);
-    for (const [key, box] of this.#paid) {
-      clearTimeout(box.timer);
-      this.#flushPaid(key);
-    }
-    await Promise.all([...this.#queues.values()]);
-  }
-
-  #flushPaid(key) {
-    const box = this.#paid.get(key);
-    this.#paid.delete(key);
-    const items = box?.items ?? [];
-    if (items.length === 1) this.send(key, this.#paidText(items[0].intent, items[0].tx));
-    else if (items.length > 1) {
-      const totals = new Map();
-      for (const { intent } of items) totals.set(intent.currency, (totals.get(intent.currency) ?? 0) + toCents(intent.pay_amount));
-      const sum = [...totals].map(([cur, cents]) => formatMoney(fromCents(cents), cur)).join(' + ');
-      const lines = [`✅ ชำระแล้ว ${items.length} order (รวม ${sum})`];
-      for (const { intent, tx } of items.slice(0, 15)) {
-        lines.push(`• ${intent.order_ref} ${formatMoney(intent.pay_amount, intent.currency)} ${tx?.payer_name ?? ''}`.trim());
-      }
-      if (items.length > 15) lines.push(`… และอีก ${items.length - 15} order`);
-      this.send(key, lines.join('\n'));
-    }
-  }
-
-  #paidText(intent, tx) {
-    return [
-      `✅ ชำระแล้ว: order ${intent.order_ref}`,
-      `${formatMoney(intent.pay_amount, intent.currency)} (ราคา ${formatMoney(intent.amount, intent.currency)})`,
-      tx ? `จาก ${tx.payer_name ?? '-'} ${tx.payer_account ? `(${tx.payer_account})` : ''}`.trim() : null,
-      `Trx ${intent.trx_id}${{ manual: ' · จับคู่ด้วยมือ', late: ' · จ่ายหลัง QR หมดอายุ' }[intent.matched_by] ?? ''}`,
-    ].filter(Boolean).join('\n');
+    while (this.#pending.size) await Promise.all([...this.#pending]);
   }
 
   /** The shop's own group: money that came in but is not linked to an order yet, and why. */
@@ -180,7 +156,7 @@ export class TelegramAlerts {
       `จาก ${tx.payer_name ?? '-'}${tx.payer_account ? ` (${tx.payer_account})` : ''} · Trx ${tx.trx_id}`,
       `สาเหตุ: ${why}`,
       'ตรวจและผูกได้ในหน้า เงินเข้า > ต้องตรวจ',
-    ].join('\n'));
+    ].join('\n'), tx?.merchant_id ?? null);
   }
 
   async review({ transaction: tx, intent, reason, merchantName = null }) {
@@ -194,7 +170,7 @@ export class TelegramAlerts {
       intent ? `order ที่ใกล้เคียง: ${intent.order_ref} (ต้องจ่าย ${formatMoney(intent.pay_amount, intent.currency)}, สถานะ ${intent.status})` : null,
       'ตรวจและผูกรายการได้ที่หน้า admin',
     ];
-    return this.send(this.platformChatId, lines.filter(Boolean).join('\n'));
+    return this.send(this.platformChatId, lines.filter(Boolean).join('\n'), tx?.merchant_id ?? null);
   }
 
   unparsed({ reason, text, bank = 'ABA' }) {

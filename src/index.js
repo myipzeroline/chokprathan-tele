@@ -11,7 +11,9 @@ import { TelegramBotCollector, TelegramBotApi, telegramBotConfigProblem } from '
 import { TelegramGroupCreator, groupCreatorProblem } from './tg-system.js';
 import { PaymentIntents } from './intents.js';
 import { WebhookDispatcher } from './webhook.js';
-import { TelegramAlerts, reviewRouter } from './alerts.js';
+import { TelegramAlerts, reviewRouter, paidMessage } from './alerts.js';
+import { TelegramOutbox } from './tg-outbox.js';
+import { TelegramPanel } from './tg-panel.js';
 import { createVault } from './security.js';
 import { AuditLog } from './audit.js';
 import { UserService } from './users.js';
@@ -66,9 +68,12 @@ for (let attempt = 1; ; attempt++) {
 }
 
 const botApi = config.tg.botToken ? new TelegramBotApi(config.tg.botToken) : null;
+// every message the platform sends goes through a queue in MariaDB (pf_tg_outbox): nothing is lost on a restart or
+// a Telegram outage, a group's waiting paid notices go out as one message, and no error makes the sender wait
+const outbox = botApi ? new TelegramOutbox({ pool, tables, api: botApi, logger, render: { paid: paidMessage }, tzOffsetMinutes: tz }) : null;
 // a suspended shop gets no Telegram messages (paid notices, reviews, webhook failures)
-const alerts = botApi ? new TelegramAlerts({
-  api: botApi, platformChatId: config.alerts.chatId, logger, isMuted: async (merchantId) => (await merchants.getRow(merchantId))?.status === 'suspended',
+const alerts = outbox ? new TelegramAlerts({
+  outbox, platformChatId: config.alerts.chatId, logger, isMuted: async (merchantId) => (await merchants.getRow(merchantId))?.status === 'suspended',
 }) : null;
 
 const audit = new AuditLog({
@@ -140,7 +145,8 @@ if (config.tg.botToken) {
 } else {
   logger.warn('TG_BOT_TOKEN not set: no ABA notifications will be read');
 }
-const telegramStatus = () => (collector ? { bot: collector.status() } : { enabled: false });
+// the System page: the bot's state and the queue, and the superadmin's buttons (reconnect, send now, drop, test a group)
+const telegramPanel = new TelegramPanel({ collector, outbox, platformChatId: config.alerts.chatId || null });
 const botInfo = () => (collector?.me ? { id: String(collector.me.id), username: collector.me.username } : null);
 
 // Optional: a system Telegram account that creates a group per ABA account automatically
@@ -152,28 +158,20 @@ else groupCreator = new TelegramGroupCreator({ config, logger });
 const app = buildApi({
   config, logger,
   pingDb: () => pool.query('SELECT 1'),
-  users, merchants, apiKeys, intents, reports, audit, webhook, intentBell, groupCreator, telegramStatus, botInfo, requestLog, txAdmin,
+  users, merchants, apiKeys, intents, reports, audit, webhook, intentBell, groupCreator, telegramPanel, botInfo, requestLog, txAdmin,
   feeTelegram,
 });
 await app.listen({ host: config.http.host, port: config.http.port });
 intents.start();
 webhook.start();
+outbox?.start();
 await audit.record({ action: 'system.start', details: { pid: process.pid, node: process.version } });
 
 const superadmin = await users.superadmin().catch(() => null);
 if (!superadmin) logger.warn('no superadmin yet: create one on the server with  npm run superadmin -- --email you@example.com');
 
-async function startCollector(attempt = 1) {
-  try {
-    await collector.start();
-  } catch (err) {
-    logger.error({ err, attempt }, 'Telegram bot failed to start');
-    collector.state.lastError = `${new Date().toISOString()} start failed: ${err.message}`;
-    const needsHuman = err.fatal || err.code === 401;
-    if (!needsHuman) setTimeout(() => startCollector(attempt + 1), Math.min(60_000, 5000 * attempt));
-  }
-}
-if (collector) startCollector();
+// reads at once; getMe / the webhook check run alongside with retries, problems show on the System page
+if (collector) collector.start();
 
 // housekeeping: expired sessions, used API signatures, old idempotency records; once a day: request-log
 // retention, change-log chain check and a checkpoint (chain end) posted to the platform Telegram chat
@@ -201,7 +199,8 @@ async function shutdown(signal) {
   intentBell.close();
   intents.stop();
   webhook.stop();
-  await Promise.race([alerts?.flush(), sleep(3000)]);
+  await Promise.race([alerts?.flush(), sleep(3000)]); // queued in MariaDB: sent after the restart
+  outbox?.stop();
   await collector?.stop();
   await groupCreator?.stop();
   await app.close();

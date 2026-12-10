@@ -43,7 +43,7 @@ const idParam = (name) => ({ type: 'object', properties: { [name]: { type: 'inte
  */
 export function registerConsoleApi(app, deps) {
   const {
-    config, users, merchants, apiKeys, intents, reports, audit, webhook, groupCreator, telegramStatus, botInfo, txAdmin,
+    config, users, merchants, apiKeys, intents, reports, audit, webhook, groupCreator, telegramPanel = null, botInfo, txAdmin,
   } = deps;
   const secure = config.security.cookieSecure;
   const COOKIE = secure ? '__Host-aba_sid' : 'aba_sid';
@@ -384,13 +384,63 @@ export function registerConsoleApi(app, deps) {
     return { ok: true, data: rows, total, page: req.query.page, page_size: req.query.page_size };
   });
 
-  route('GET', '/system', authed(needPlatform('platform.system.view')), async () => ({
-    ok: true,
-    telegram: telegramStatus(),
-    bot: botInfo(),
-    auto_groups: groupCreator ? 'ready' : 'off',
-    uptime_sec: Math.round(process.uptime()),
-  }));
+  // ---------- the platform bot: status for platform staff, recovery for the superadmin ----------
+
+  /** Linked groups (with their shop), the platform chat, and any other chat with notices, each with its notice line. */
+  const telegramGroups = async (telegram) => {
+    const stats = new Map((telegram.notices?.chats ?? []).map((c) => [c.chat_id, c]));
+    const rows = (await merchants.telegramGroups()).map((g) => ({ ...g, notices: stats.get(g.chat_id) ?? null }));
+    if (telegram.platform_chat) rows.unshift({ chat_id: telegram.platform_chat, platform: true, notices: stats.get(telegram.platform_chat) ?? null });
+    const known = new Set(rows.map((r) => r.chat_id));
+    for (const [id, c] of stats) if (!known.has(id) && (c.pending || c.last_error)) rows.push({ chat_id: id, unknown: true, notices: c });
+    return rows;
+  };
+  route('GET', '/system', authed(needPlatform('platform.system.view')), async () => {
+    const telegram = telegramPanel ? await telegramPanel.status() : { enabled: false };
+    if (telegram.enabled) telegram.groups = await telegramGroups(telegram);
+    return {
+      ok: true,
+      telegram,
+      bot: botInfo(),
+      auto_groups: groupCreator ? 'ready' : 'off',
+      uptime_sec: Math.round(process.uptime()),
+    };
+  });
+  const chatBody = (required) => ({
+    body: {
+      type: 'object', additionalProperties: false, required: required ? ['chat_id'] : [],
+      properties: { chat_id: { type: 'string', pattern: '^-?\\d{1,20}$' } },
+    },
+  });
+  const panel = () => {
+    if (!telegramPanel?.enabled) throw new ConsoleError(409, 'telegram_off', 'ยังไม่ได้ตั้งบอท Telegram');
+    return telegramPanel;
+  };
+  const botAction = (action, target, details) => (req) => audit.record({
+    actor: userActor(actor(req)), merchantId: null, action, target, ip: req.ip, details,
+  });
+  route('POST', '/system/telegram/reconnect', authed(superadmin), async (req) => {
+    const r = await panel().reconnect();
+    await botAction('system.bot_reconnect', null, { retried: r.retried })(req);
+    return { ok: true, data: r };
+  });
+  route('POST', '/system/telegram/retry', { ...authed(superadmin), schema: chatBody(false) }, async (req) => {
+    const chatId = req.body?.chat_id ?? null;
+    const r = await panel().retry(chatId);
+    await botAction('system.notices_retry', chatId, { rows: r.rows })(req);
+    return { ok: true, data: r };
+  });
+  route('POST', '/system/telegram/drop', { ...authed(superadmin), schema: chatBody(false) }, async (req) => {
+    const chatId = req.body?.chat_id ?? null;
+    const r = await panel().drop(chatId);
+    await botAction('system.notices_dropped', chatId, { rows: r.rows })(req);
+    return { ok: true, data: r };
+  });
+  route('POST', '/system/telegram/test', { ...authed(superadmin), schema: chatBody(true) }, async (req) => {
+    const r = await panel().test(req.body.chat_id);
+    await botAction('system.bot_test', req.body.chat_id, { sent: r.send.ok, member: r.member.status ?? null, error: r.send.error ?? r.member.error ?? null })(req);
+    return { ok: true, data: r };
+  });
 
   // ---------- merchant scope ----------
 

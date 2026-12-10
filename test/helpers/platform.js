@@ -18,6 +18,9 @@ import { Reports } from '../../src/reports.js';
 import { RequestLog } from '../../src/request-log.js';
 import { TransactionAdmin } from '../../src/transactions.js';
 import { FeeTelegram } from '../../src/fee-telegram.js';
+import { TelegramOutbox } from '../../src/tg-outbox.js';
+import { TelegramPanel } from '../../src/tg-panel.js';
+import { paidMessage } from '../../src/alerts.js';
 import { buildApi } from '../../src/api.js';
 import { crc16 } from '../../src/khqr.js';
 
@@ -110,20 +113,42 @@ export async function startPlatform(prefix, { fetchImpl, intentSettings = {} } =
     async call(method, params) {
       if (tgApi.fail) throw Object.assign(new Error(`${method}: ${tgApi.fail}`), { code: 403 });
       tgSent.push({ method, params });
+      if (method === 'getChatMember') return { status: 'administrator' };
       return { message_id: tgSent.length };
     },
   };
+  // the platform bot on the System page: a stand-in for TelegramBotCollector that is reading fine, and the real
+  // outbox on this run's tables (not started: tests send with runOnce)
+  const since = new Date().toISOString();
+  const bot = {
+    me: { id: 4242, username: 'test_bot' },
+    reconnects: 0,
+    state: {
+      bot: 'test_bot', polling: true, phase: 'poll', phaseSince: since, startedAt: since, lastPollOkAt: since, received: 0, unrouted: 0,
+      ignoredUntrusted: 0, lastUpdateAt: null, consecutiveErrors: 0, lastError: null, lastErrorAt: null, fatal: null,
+    },
+    status() {
+      return { ...this.state, lastPollOkAt: new Date().toISOString() };
+    },
+    recentErrors: () => [],
+    reconnect() {
+      this.reconnects++;
+      return this.status();
+    },
+  };
+  const outbox = new TelegramOutbox({ pool, tables, api: tgApi, logger, render: { paid: paidMessage }, settings: { chatGapMs: 0 }, tzOffsetMinutes: tz });
+  const telegramPanel = new TelegramPanel({ collector: bot, outbox, platformChatId: '-1009999' });
   const feeTelegram = new FeeTelegram({ pool, tables, reports, api: tgApi, botUsername: () => 'fee_test_bot', tzOffsetMinutes: tz, logger, audit });
   const app = buildApi({
     config: testConfig, logger, pingDb: () => pool.query('SELECT 1'),
     users, merchants, apiKeys, intents, reports, audit, webhook, intentBell, requestLog, txAdmin, feeTelegram,
-    groupCreator: null, telegramStatus: () => ({ enabled: false }), botInfo: () => ({ id: '1', username: 'test_bot' }),
+    groupCreator: null, telegramPanel, botInfo: () => ({ id: '1', username: 'test_bot' }),
   });
   await app.ready();
 
   const p = {
     tables, pool, app, users, merchants, apiKeys, intents, pipeline, webhook, reports, audit, vault, paid, reviews, txBell, intentBell, requestLog, txAdmin,
-    feeTelegram, tgApi, tgSent,
+    feeTelegram, tgApi, tgSent, outbox, bot, telegramPanel,
     superadmin: null,
     chatSeq: 0,
 

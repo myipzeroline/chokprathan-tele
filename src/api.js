@@ -34,6 +34,7 @@ const isDbError = (err) =>
  *   /admin, /admin/api/*  console (people; cookie session + CSRF + 2FA)
  *   /pay/*         public payment page for customers
  *   /health        up/down for monitors
+ *   /health/telegram  the platform bot: 200 reading and sending, 503 stuck / stopped (for an uptime monitor)
  */
 export function buildApi(deps) {
   const { config, logger, pingDb } = deps;
@@ -72,6 +73,12 @@ export function buildApi(deps) {
   app.get('/health', async (req, reply) => {
     const ok = await pingDb().then(() => true, () => false);
     return reply.code(ok ? 200 : 503).header('cache-control', 'no-store').send({ ok });
+  });
+  app.get('/health/telegram', async (req, reply) => {
+    const h = deps.telegramPanel
+      ? await deps.telegramPanel.health().catch(() => ({ ok: false, reading: 'error', sending: 'error' }))
+      : { ok: false, reading: 'off', sending: 'off' };
+    return reply.code(h.ok ? 200 : 503).header('cache-control', 'no-store').send(h);
   });
 
   registerMerchantApi(app, deps);

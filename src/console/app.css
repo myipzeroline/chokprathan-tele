@@ -198,6 +198,8 @@ details>summary{cursor:pointer;color:var(--info);width:max-content}
 .b-wait{background:var(--wait-bg);color:var(--wait)}
 .b-err{background:var(--err-bg);color:var(--err)}
 .b-info{background:var(--info-bg);color:var(--info)}
+.row-actions{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:center}
+.stack-xs{display:grid;gap:4px;justify-items:start}
 
 /* ---------- lists & tables ---------- */
 .rows{list-style:none;margin:0;padding:0}

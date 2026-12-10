@@ -485,6 +485,21 @@ export class MerchantService {
     this.#cacheAt = 0;
   }
 
+  /** Every Telegram group linked to an account, with its shop (the System page's list of groups). */
+  async telegramGroups() {
+    const rows = await this.pool.query(
+      `SELECT a.id, a.label, a.bank, a.status, a.tg_chat_id, a.tg_chat_title, a.tg_alerts,
+              m.id AS merchant_id, m.name AS merchant_name, m.status AS merchant_status
+         FROM ${this.t.accounts} a JOIN ${this.t.merchants} m ON m.id = a.merchant_id
+        WHERE a.tg_chat_id IS NOT NULL ORDER BY m.name, a.id`,
+    );
+    return rows.map((r) => ({
+      chat_id: String(r.tg_chat_id), title: r.tg_chat_title ?? null, account_id: r.id, label: r.label, bank: r.bank ?? 'ABA',
+      account_status: r.status, merchant_id: r.merchant_id, merchant_name: r.merchant_name, merchant_status: r.merchant_status,
+      alerts: Boolean(r.tg_alerts),
+    }));
+  }
+
   /**
    * chat id -> { accountId, merchantId, khqrName, bank, accountNumbers, status, alerts }, refreshed every 15 s or after
    * a change. bank / accountNumbers: what the account's QR says, so alerts from another bank's bot or into another

@@ -269,6 +269,26 @@ export function schemaStatements(t) {
       KEY idx_merchant_created (merchant_id, created_at),
       KEY idx_created (created_at)
     ) ${TABLE_OPTIONS}`,
+    `CREATE TABLE IF NOT EXISTS ${t.tgOutbox} (
+      id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      chat_id       BIGINT NOT NULL COMMENT 'Telegram chat: a shop group or the platform chat',
+      merchant_id   BIGINT UNSIGNED NULL,
+      kind          VARCHAR(10) CHARACTER SET ascii NOT NULL COMMENT 'paid (merged with the other paid notices of its chat) | text',
+      body          TEXT NOT NULL COMMENT 'paid: JSON of the order and payment; text: the message',
+      status        VARCHAR(10) CHARACTER SET ascii NOT NULL DEFAULT 'pending' COMMENT 'pending | sent | failed | expired | dropped',
+      attempts      SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+      next_at       DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+      claim_token   CHAR(16) CHARACTER SET ascii NULL COMMENT 'the sender working on it (until claim_until)',
+      claim_until   DATETIME(3) NULL,
+      last_error    VARCHAR(255) NULL,
+      created_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+      sent_at       DATETIME(3) NULL,
+      tg_message_id BIGINT NULL,
+      PRIMARY KEY (id),
+      KEY idx_due (status, next_at),
+      KEY idx_chat (chat_id, status),
+      KEY idx_created (created_at)
+    ) ${TABLE_OPTIONS} COMMENT='Telegram messages the platform sends, kept until sent: a restart or a Telegram outage loses none'`,
   ];
 }
 
