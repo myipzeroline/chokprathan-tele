@@ -13,10 +13,11 @@ export function telegramHealth({ bot, notices, now = Date.now() }) {
   let reading = 'off';
   if (bot) {
     const lastOk = Date.parse(bot.lastPollOkAt ?? '') || 0;
-    const started = Date.parse(bot.startedAt ?? '') || now;
+    // the start, or the superadmin's last reconnect: a fresh chance to connect, with the same grace
+    const since = Math.max(Date.parse(bot.startedAt ?? '') || now, Date.parse(bot.reconnectedAt ?? '') || 0);
     if (bot.fatal || !bot.polling) reading = 'stopped';
     else if (lastOk && now - lastOk <= READ_STUCK_MS) reading = 'ok';
-    else if (!lastOk && now - started <= READ_STUCK_MS) reading = 'starting';
+    else if (lastOk < since && now - since <= READ_STUCK_MS) reading = 'starting';
     else reading = 'stuck';
   }
   let sending = 'off';

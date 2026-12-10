@@ -242,24 +242,28 @@ test('a revoked bot token pauses all sending', async () => {
 
 test('a busy group gets at most one message per gap; what waited goes out merged', async () => {
   const api = fakeApi();
-  const o = make(api, { chatGapMs: 400 });
+  let clock = 1_000_000; // the outbox's own clock: how slow the database is does not matter
+  const o = make(api, { chatGapMs: 400 }, { now: () => clock });
   await o.add({ chatId: A, kind: 'paid', body: { order_ref: '#1' } });
   assert.equal(await o.runOnce(), 1);
   await o.add({ chatId: A, kind: 'paid', body: { order_ref: '#2' } });
   await o.add({ chatId: A, kind: 'paid', body: { order_ref: '#3' } });
+  clock += 399;
   assert.equal(await o.runOnce(), 0);
-  await sleep(450);
+  clock += 1;
   assert.equal(await o.runOnce(), 1);
   assert.deepEqual(api.sent().map((p) => p.text), ['#1', '#2,#3']);
 });
 
 test('sending is capped per second across groups', async () => {
   const api = fakeApi();
-  const o = make(api, { perSecond: 5 });
+  let clock = 1_000_000;
+  const o = make(api, { perSecond: 5 }, { now: () => clock });
   for (let i = 0; i < 12; i++) await o.add({ chatId: `-10010000002${String(i).padStart(2, '0')}`, kind: 'text', body: `g${i}` });
   assert.equal(await o.runOnce(), 5);
+  clock += 999;
   assert.equal(await o.runOnce(), 0);
-  await sleep(1050);
+  clock += 1;
   assert.equal(await o.runOnce(), 5);
 });
 
@@ -368,4 +372,45 @@ test('test reports the bot\'s membership and sends a test message', async () => 
   assert.equal(r2.send.ok, false);
   assert.equal(r2.send.kind, 'chat_blocked');
   assert.match(r2.send.error, /chat not found/);
+});
+
+// ---------- follow-ups ----------
+
+test('a notice that cannot be turned into text fails at once; other groups still go out', async () => {
+  const api = fakeApi();
+  const o = make(api, {}, {
+    render: { paid: (bodies) => { if (bodies.some((b) => b.order_ref === 'boom')) throw new Error('bad body'); return 'fine'; } },
+  });
+  await o.add({ chatId: A, kind: 'paid', body: { order_ref: 'boom' } });
+  await o.add({ chatId: B, kind: 'text', body: 'b' });
+  await o.runOnce();
+  const [ra, rb] = await rows();
+  assert.equal(ra.status, 'failed');
+  assert.match(ra.last_error, /bad body/);
+  assert.equal(rb.status, 'sent');
+  assert.equal(o.recentErrors()[0].kind, 'bad_request');
+  await pool.query(`UPDATE ${T.tgOutbox} SET next_at = NOW(3)`);
+  await o.runOnce();
+  assert.deepEqual(api.sent().map((p) => p.text), ['b'], 'never tried again');
+});
+
+test('a send slot is given back when another sender took the rows first', async () => {
+  // a pool that lets "another sender" drop the rows just before this one claims them
+  let raced = false;
+  const racing = {
+    query: async (sql, params) => {
+      if (!raced && /SET claim_token = \?/.test(sql)) {
+        raced = true;
+        await pool.query(`UPDATE ${T.tgOutbox} SET status = 'dropped' WHERE status = 'pending'`);
+      }
+      return pool.query(sql, params);
+    },
+  };
+  const api = fakeApi();
+  const o = new TelegramOutbox({ pool: racing, tables: T, api, logger: silent, render, settings: { chatGapMs: 0, perSecond: 1 } });
+  await o.add({ chatId: A, kind: 'text', body: 'taken by the other sender' });
+  assert.equal(await o.runOnce(), 0);
+  await o.add({ chatId: B, kind: 'text', body: 'b' });
+  assert.equal(await o.runOnce(), 1, 'the second is sent in the same second');
+  assert.deepEqual(api.sent().map((p) => p.text), ['b']);
 });

@@ -71,7 +71,9 @@ export class TelegramOutbox {
   #lastCleanup = 0;
 
   /** render.paid(bodies) -> text of one message for the paid notices of a group (one body or several). */
-  constructor({ pool, tables, api, logger, render = {}, settings = {}, tzOffsetMinutes = 420 }) {
+  /** now: the clock for pacing and waits (tests pass their own); retry times in the database use its NOW(3). */
+  constructor({ pool, tables, api, logger, render = {}, settings = {}, tzOffsetMinutes = 420, now = () => Date.now() }) {
+    this.now = now;
     this.tz = tzOffsetMinutes;
     this.pool = pool;
     this.t = tables;
@@ -139,7 +141,7 @@ export class TelegramOutbox {
    * before the next try, failures in a row, the last error). Times are ISO strings or null.
    */
   async status() {
-    const now = Date.now();
+    const now = this.now();
     const toIso = (v) => dbTimeToIso(v, this.tz);
     const [t] = await this.pool.query(
       `SELECT SUM(status = 'pending') AS pending, MIN(CASE WHEN status = 'pending' THEN created_at END) AS oldest_pending_at,
@@ -254,12 +256,18 @@ export class TelegramOutbox {
     return now >= this.#pausedUntil && now >= c.waitUntil && now - c.lastSentAt >= this.s.chatGapMs;
   }
 
-  /** Takes one of this second's sends, if any is left. */
+  /** Takes one of this second's sends, if any is left: its time (give it back with #refundSend), or null. */
   #takeSend(now) {
     while (this.#sentTimes.length && now - this.#sentTimes[0] >= 1000) this.#sentTimes.shift();
-    if (this.#sentTimes.length >= this.s.perSecond) return false;
+    if (this.#sentTimes.length >= this.s.perSecond) return null;
     this.#sentTimes.push(now);
-    return true;
+    return now;
+  }
+
+  /** A send that never reached Telegram (rows taken by another sender, a message that cannot be built). */
+  #refundSend(slot) {
+    const i = this.#sentTimes.indexOf(slot);
+    if (i >= 0) this.#sentTimes.splice(i, 1);
   }
 
   async #housekeeping(now) {
@@ -283,7 +291,7 @@ export class TelegramOutbox {
 
   /** One round: at most one message per group. Resolves with the number of messages Telegram accepted. */
   async runOnce() {
-    const now = Date.now();
+    const now = this.now();
     await this.#housekeeping(now);
     if (now < this.#pausedUntil) return 0;
     const due = await this.pool.query(
@@ -306,9 +314,10 @@ export class TelegramOutbox {
     let sent = 0;
     await Promise.all(Array.from({ length: Math.min(this.s.concurrency, batches.length) }, async () => {
       while (batches.length) {
-        const at = Date.now();
-        if (at < this.#pausedUntil || !this.#takeSend(at)) return; // the rest waits for the next round
-        if (await this.#send(batches.shift())) sent++;
+        const at = this.now();
+        const slot = at < this.#pausedUntil ? null : this.#takeSend(at);
+        if (!slot) return; // the rest waits for the next round
+        if (await this.#send(batches.shift(), slot)) sent++;
       }
     }));
     return sent;
@@ -329,13 +338,24 @@ export class TelegramOutbox {
     return { token, rows };
   }
 
-  async #send({ chatId, ids }) {
+  async #send({ chatId, ids }, slot) {
     const { token, rows } = await this.#claim(ids);
-    if (!rows.length) return false;
+    if (!rows.length) {
+      this.#refundSend(slot);
+      return false;
+    }
     const mine = rows.map((r) => r.id);
-    const text = cut(rows[0].kind === 'paid' ? this.render.paid(rows.map((r) => JSON.parse(r.body))) : rows[0].body);
     const chat = this.#chat(chatId);
-    chat.lastSentAt = Date.now();
+    let text;
+    try {
+      text = cut(rows[0].kind === 'paid' ? this.render.paid(rows.map((r) => JSON.parse(r.body))) : rows[0].body);
+    } catch (err) {
+      // a stored notice that cannot become a message never will: failed now, not tried again for a day
+      this.#refundSend(slot);
+      await this.#failed(chatId, chat, new Error(`the message could not be built: ${err.message}`), mine, token, { kind: 'bad_request' });
+      return false;
+    }
+    chat.lastSentAt = this.now();
     try {
       const res = await this.api.call('sendMessage', { chat_id: chatId, text, link_preview_options: { is_disabled: true } });
       chat.failures = 0;
@@ -354,9 +374,8 @@ export class TelegramOutbox {
   }
 
   /** Turns a failed send into a time to try again (or a failed row), never into a wait inside the pump. */
-  async #failed(chatId, chat, err, ids, token) {
-    const c = classifyTelegramError(err);
-    const now = Date.now();
+  async #failed(chatId, chat, err, ids, token, c = classifyTelegramError(err)) {
+    const now = this.now();
     let waitSec = 0;
     if (c.kind !== 'bad_request') chat.failures++;
     if (c.kind === 'rate_limited') waitSec = c.retryAfterSec + 1;
@@ -380,7 +399,7 @@ export class TelegramOutbox {
       [c.kind === 'bad_request' ? 'failed' : 'pending', error, waitSec, ...ids, token],
     );
     this.log.warn({ chatId, kind: c.kind, err: err.message, code: err.code ?? null, waitSec }, c.kind === 'bad_request'
-      ? 'Telegram refused this message; it will not be sent'
+      ? 'this message can never be sent (refused by Telegram, or it could not be built): marked failed'
       : 'Telegram message not sent, will try again');
   }
 }

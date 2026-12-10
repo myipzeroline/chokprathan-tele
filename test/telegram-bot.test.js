@@ -558,3 +558,35 @@ test('a group linked to another account while running connects that account when
   await run([upd({ id: 74, chat: CHAT }), upd({ id: 75, chat: CHAT, from: WOORI_BOT, text: wooriText(75) })], { merchants });
   assert.equal(merchants.calls.filter(([k, chat]) => k === 'connected' && chat === String(CHAT)).length, 2);
 });
+
+test('a storing error that lands after reconnect is still recorded; the update is stored on the next try', async () => {
+  const events = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let first = true;
+  const pipeline = {
+    submitted: [],
+    async submit(m) {
+      this.submitted.push(m);
+      if (first) {
+        first = false;
+        await gate;
+        throw new Error('database down');
+      }
+      events.push(`stored:${m.tgMessageId}`);
+      return { status: 'inserted' };
+    },
+  };
+  const tg = fakeTelegram({ updates: [upd({ id: 75 })], events });
+  const collector = makeCollector({ tg, pipeline, timing: FAST });
+  await collector.start();
+  await until(() => collector.status().phase === 'store');
+  collector.reconnect();
+  assert.ok(Date.parse(collector.status().reconnectedAt) > 0, 'the reconnect time is kept');
+  release();
+  await until(() => events.includes('stored:75'));
+  const e = collector.recentErrors().find((x) => x.where === 'store');
+  assert.ok(e, JSON.stringify(collector.recentErrors()));
+  assert.match(e.error, /database down/);
+  await collector.stop();
+});

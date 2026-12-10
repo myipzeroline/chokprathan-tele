@@ -116,7 +116,7 @@ export class TelegramBotCollector {
     this.wooriByName = woori.length === 0;
     this.me = null;
     this.state = {
-      bot: null, polling: false, phase: 'idle', phaseSince: null, startedAt: null, lastPollOkAt: null,
+      bot: null, polling: false, phase: 'idle', phaseSince: null, startedAt: null, reconnectedAt: null, lastPollOkAt: null,
       received: 0, unrouted: 0, ignoredUntrusted: 0, lastUpdateAt: null,
       consecutiveErrors: 0, lastError: null, lastErrorAt: null, fatal: null,
     };
@@ -154,6 +154,7 @@ export class TelegramBotCollector {
   reconnect() {
     if (this.#stop.signal.aborted) return this.status();
     this.state.fatal = null;
+    this.state.reconnectedAt = new Date().toISOString();
     this.#cycle?.abort();
     if (!this.state.polling) this.#loop = this.#run();
     this.#identify();
@@ -263,8 +264,16 @@ export class TelegramBotCollector {
           this.state.lastUpdateAt = new Date().toISOString();
         } catch (err) {
           if (stop.aborted) break;
-          if (cycle.signal.aborted) continue; // reconnect: poll again now (or leave: fatal)
           const where = WHERE[this.state.phase] ?? this.state.phase;
+          if (cycle.signal.aborted) {
+            // reconnect (or fatal) ended this round: poll again at once. Only the aborted poll itself is no error;
+            // a batch that failed to route or store meanwhile is one (Telegram delivers it again).
+            if (where !== 'getUpdates') {
+              this.state.consecutiveErrors++;
+              this.#error(where, err);
+            }
+            continue;
+          }
           this.state.consecutiveErrors++;
           this.#error(where, err);
           if (err.code === 401 || err.code === 404) {

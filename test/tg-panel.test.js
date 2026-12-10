@@ -28,6 +28,13 @@ test('health: reading and sending, each with its own reason', () => {
   assert.deepEqual(telegramHealth({ bot: null, notices: null, now: T0 }), { ok: false, reading: 'off', sending: 'off' });
 });
 
+test('health: right after a reconnect the bot is connecting, not stuck', () => {
+  const stale = { lastPollOkAt: at(-600_000), startedAt: at(-3_600_000) };
+  assert.equal(telegramHealth({ bot: bot({ ...stale, reconnectedAt: at(-5_000) }), notices: notices(), now: T0 }).reading, 'starting');
+  assert.equal(telegramHealth({ bot: bot({ ...stale, reconnectedAt: at(-91_000) }), notices: notices(), now: T0 }).reading, 'stuck');
+  assert.equal(telegramHealth({ bot: bot({ lastPollOkAt: at(-2_000), reconnectedAt: at(-5_000) }), notices: notices(), now: T0 }).reading, 'ok');
+});
+
 // ---------- console API ----------
 
 let P;

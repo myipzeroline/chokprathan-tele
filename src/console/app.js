@@ -3284,8 +3284,10 @@ function groupState(g) {
 
 /** A plain list table (left-aligned headings; report tables right-align theirs for numbers). */
 function listTable({ head, rows, cols, emptyText }) {
+  const thead = h('thead', null, head);
+  for (const th of thead.querySelectorAll('th')) th.setAttribute('scope', 'col');
   return h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
-    h('thead', null, head),
+    thead,
     h('tbody', null, rows.length ? rows : h('tr', null, h('td', { class: 'muted', colspan: cols, text: emptyText })))));
 }
 
