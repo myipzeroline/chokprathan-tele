@@ -32,7 +32,8 @@ const FORMS = [
     pick: (m) => ({ currency: m[1], amount: m[2], via: m[3], payerAccount: m[4], payerName: m[5], payerBank: null, receiver: null, receiverAccount: null, when: m.slice(6) }),
   },
 ];
-const OUTGOING_RE = new RegExp(String.raw`^Payment (USD|KHR) (${NUM}) from account \d+ to `);
+// money out: "Payment USD 8.00 from account … to …" (guide, 2022), "QR Fund Transfer USD 5.00 from account … to …" (2026)
+const OUTGOING_RE = new RegExp(String.raw`^(?:Payment|QR Fund Transfer) (USD|KHR) (${NUM}) from account \S+ to `);
 const NOTICE_RE = /\bWoori WON Bot\b|Your Telegram Group ID:/;
 
 const clip = (s, max) => (s == null || !s.trim() ? null : s.trim().slice(0, max));

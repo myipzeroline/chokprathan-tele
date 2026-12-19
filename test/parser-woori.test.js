@@ -56,6 +56,15 @@ test('money out and the bot\'s own notices are never payments', () => {
   assert.equal(parseWooriMessage('$1.00 paid by A B (*001) on Nov 30, 05:02 PM via ABA PAY at SHOP. Trx. ID: 1, APV: 1.').ok, false);
 });
 
+test('a QR transfer out of the account (2026 wording) is money out, never a payment to review', () => {
+  const out = (amount, cur, to) => `QR Fund Transfer ${cur} ${amount} from account 11113333 to ${to} on 08-Dec-2026 at 14:22:10 / FT26342AB34D`;
+  assert.deepEqual(parseWooriMessage(out('5.00', 'USD', 'SOK DARA / ABA Bank')), { ok: false, reason: 'outgoing', ignore: true });
+  assert.deepEqual(parseWooriMessage(out('20,000', 'KHR', 'TEST PAYEE / Wing Bank (Cambodia) Plc')), { ok: false, reason: 'outgoing', ignore: true });
+  // the words anywhere but at the start, or without the account it left from, stay for review
+  assert.deepEqual(parseWooriMessage(`Note: ${out('5.00', 'USD', 'X')}`), { ok: false, reason: 'not_a_payment' });
+  assert.deepEqual(parseWooriMessage('QR Fund Transfer USD 5.00 to SOK DARA on 08-Dec-2026 at 14:22:10 / FT26342AB34D'), { ok: false, reason: 'not_a_payment' });
+});
+
 test('an impossible date keeps the payment without a time', () => {
   const r = parseWooriMessage(LIVE.replace('07-Dec-2026', '31-Feb-2026'));
   assert.equal(r.ok, true);

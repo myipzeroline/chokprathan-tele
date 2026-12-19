@@ -154,6 +154,9 @@ test('Woori notices and money out are dropped; unknown Woori text is unparsed wi
   const out = 'Payment USD 8.00 from account 22833537 to Bakong I / Woori Bank (Cambodia) Plc. on 13-Sep-2022 at 01:28:59 / FT22213YKQSC';
   assert.deepEqual(await pipeline.submit({ text: out, source: 'telegram_bot', bank: 'WOORI', tgChatId: '-1', tgMessageId: 2 }),
     { status: 'ignored', reason: 'outgoing' });
+  const qrOut = 'QR Fund Transfer USD 5.00 from account 11113333 to SOK DARA / ABA Bank on 08-Dec-2026 at 14:22:10 / FT26342AB34D';
+  assert.deepEqual(await pipeline.submit({ text: qrOut, source: 'telegram_bot', bank: 'WOORI', tgChatId: '-1', tgMessageId: 4 }),
+    { status: 'ignored', reason: 'outgoing' });
   assert.equal(repo.calls.length, 0, 'nothing written');
   const odd = 'Member sent 22833537/ Merchant Testing/TrueMoney Cambodia on 12-Sep-2022 at 18:40:31/FT22213H2KSC';
   const r = await pipeline.submit({ text: odd, source: 'telegram_bot', bank: 'WOORI', tgChatId: '-1', tgMessageId: 3 });
