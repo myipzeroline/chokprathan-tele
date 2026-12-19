@@ -16,9 +16,18 @@ export function schemaStatements(t) {
       webhook_secret_enc VARCHAR(400) NULL COMMENT 'AES-GCM encrypted',
       created_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
       fee_rate      DECIMAL(6,3) NULL COMMENT 'platform fee % of each received payment for this shop (superadmin only); NULL = the platform default',
+      group_id      BIGINT UNSIGNED NULL COMMENT 'pf_shop_groups.id: one group per shop (staff can be given a group); NULL = none',
       PRIMARY KEY (id),
-      UNIQUE KEY uq_code (code)
+      UNIQUE KEY uq_code (code),
+      KEY idx_group (group_id)
     ) ${TABLE_OPTIONS}`,
+    `CREATE TABLE IF NOT EXISTS ${t.shopGroups} (
+      id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      name          VARCHAR(100) NOT NULL COMMENT 'unique whatever the case',
+      created_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+      PRIMARY KEY (id),
+      UNIQUE KEY uq_name (name)
+    ) ${TABLE_OPTIONS} COMMENT='groups of shops the superadmin gives platform staff (a shop is in one group at most)'`,
     `CREATE TABLE IF NOT EXISTS ${t.accounts} (
       id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
       merchant_id   BIGINT UNSIGNED NOT NULL,
@@ -54,6 +63,7 @@ export function schemaStatements(t) {
       role          VARCHAR(20) CHARACTER SET ascii NULL COMMENT 'shop: owner | manager | developer | viewer | custom; platform staff: platform_admin | platform_support | platform_finance | platform_custom',
       permissions   TEXT NULL COMMENT 'JSON array when role = custom or platform_custom',
       merchant_ids  TEXT NULL COMMENT 'platform staff: JSON array of the only shops they may see; NULL = every shop',
+      group_ids     TEXT NULL COMMENT 'platform staff: JSON array of shop groups they see too; both NULL = every shop',
       status        VARCHAR(12) CHARACTER SET ascii NOT NULL DEFAULT 'active' COMMENT 'active | disabled',
       must_change_password TINYINT(1) NOT NULL DEFAULT 0,
       totp_secret_enc VARCHAR(400) NULL,
@@ -360,6 +370,12 @@ export function upgradeStatements(t) {
     // platform staff the superadmin limits to some shops (everyone before sees every shop: NULL)
     `ALTER TABLE ${t.users}
        ADD COLUMN IF NOT EXISTS merchant_ids TEXT NULL COMMENT 'platform staff: JSON array of the only shops they may see; NULL = every shop' AFTER permissions`,
+    // shop groups: a shop is in one group at most; staff may be given groups next to single shops
+    `ALTER TABLE ${t.merchants}
+       ADD COLUMN IF NOT EXISTS group_id BIGINT UNSIGNED NULL COMMENT 'pf_shop_groups.id: one group per shop (staff can be given a group); NULL = none' AFTER fee_rate`,
+    `ALTER TABLE ${t.merchants} ADD KEY IF NOT EXISTS idx_group (group_id)`,
+    `ALTER TABLE ${t.users}
+       ADD COLUMN IF NOT EXISTS group_ids TEXT NULL COMMENT 'platform staff: JSON array of shop groups they see too; both NULL = every shop' AFTER merchant_ids`,
   ];
 }
 

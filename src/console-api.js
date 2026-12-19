@@ -1,9 +1,11 @@
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import QRCode from 'qrcode';
 import { bankName } from './banks.js';
 import { bankLogoPaths } from './bank-logos.js';
 import {
   can, MERCHANT_PERMISSIONS, ROLES, PLATFORM_PERMISSIONS, PLATFORM_MENUS, PLATFORM_ROLES, ALL_SHOPS_PERMISSIONS, isPlatformUser, isPlatformSide,
-  staffShopIds, seesShop,
+  staffShopIds, seesShop, idList, SHOP_ACCESS_PERMISSIONS,
 } from './rbac.js';
 import { safeEqual, otpauthUri } from './security.js';
 import { Reports } from './reports.js';
@@ -45,6 +47,7 @@ const idParam = (name) => ({ type: 'object', properties: { [name]: { type: 'inte
 export function registerConsoleApi(app, deps) {
   const {
     config, users, merchants, apiKeys, intents, reports, audit, webhook, groupCreator, telegramPanel = null, botInfo, txAdmin,
+    shopAdmin = null,
   } = deps;
   const secure = config.security.cookieSecure;
   const COOKIE = secure ? '__Host-aba_sid' : 'aba_sid';
@@ -119,7 +122,7 @@ export function registerConsoleApi(app, deps) {
   const everyShop = async (req) => {
     if (shopsOf(req) != null) throw new ConsoleError(403, 'forbidden', 'ทำได้เฉพาะผู้ที่เห็นทุกร้าน');
   };
-  const SHOP_ACCESS = ['platform.shops.view', 'platform.shops.edit', 'platform.users.view', 'platform.users.edit'];
+  const SHOP_ACCESS = SHOP_ACCESS_PERMISSIONS;
   /**
    * /m/:mid/... : the superadmin = any merchant; platform staff with shop rights = any merchant, or only those of their
    * list; everyone else = only their own.
@@ -271,8 +274,9 @@ export function registerConsoleApi(app, deps) {
     properties: {
       email: { type: 'string', maxLength: 254 }, name: { type: 'string', maxLength: 150 }, role: { type: 'string', maxLength: 40 },
       permissions: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 60 } }, status: { type: 'string', enum: ['active', 'disabled'] },
-      // the only shops the person may see; null = every shop (also those added later)
+      // the only shops and the shop groups the person may see; both null = every shop (also those added later)
       merchant_ids: { type: ['array', 'null'], maxItems: 1000, items: { type: 'integer', minimum: 1 } },
+      group_ids: { type: ['array', 'null'], maxItems: 1000, items: { type: 'integer', minimum: 1 } },
     },
   };
   const staffTarget = async (id) => {
@@ -359,26 +363,64 @@ export function registerConsoleApi(app, deps) {
     return { ok: true, data: list.map(({ id, code, name, status }) => ({ id, code, name, status })) };
   });
 
+  const groupField = { type: ['integer', 'null'], minimum: 1 };
+  /** A shop's group decides which staff see it: only the superadmin sets it. */
+  const groupBySuperadmin = async (req) => {
+    if (req.body?.group_id !== undefined && !req.user.is_superadmin) throw new ConsoleError(403, 'forbidden', 'เฉพาะ superadmin');
+  };
   // a new shop is in nobody's list: staff limited to some shops cannot add one
   route('POST', '/merchants', {
-    ...authed(needPlatform('platform.merchants.edit'), everyShop),
+    ...authed(needPlatform('platform.merchants.edit'), everyShop, groupBySuperadmin),
     schema: {
       body: {
         type: 'object',
         required: ['name', 'owner_email', 'owner_name'],
         additionalProperties: false, // the shop code is generated
-        properties: { name: { type: 'string' }, owner_email: { type: 'string' }, owner_name: { type: 'string' } },
+        properties: { name: { type: 'string' }, owner_email: { type: 'string' }, owner_name: { type: 'string' }, group_id: groupField },
       },
     },
   }, async (req, reply) => {
-    const r = await merchants.create({ name: req.body.name, owner: { email: req.body.owner_email, name: req.body.owner_name } }, actor(req), req.ip);
+    const r = await merchants.create({
+      name: req.body.name, owner: { email: req.body.owner_email, name: req.body.owner_name }, groupId: req.body.group_id ?? null,
+    }, actor(req), req.ip);
     return reply.code(201).send({ ok: true, data: r.merchant, owner: r.owner.user, temporary_password: r.owner.temporaryPassword });
   });
 
   route('PATCH', '/merchants/:id', {
-    ...authed(needPlatform('platform.merchants.edit'), shopParam),
-    schema: { params: idParam('id'), body: { type: 'object', properties: { name: { type: 'string' }, status: { type: 'string', enum: ['active', 'suspended'] } } } },
-  }, async (req) => ({ ok: true, data: await merchants.update(req.params.id, req.body, actor(req), req.ip) }));
+    ...authed(needPlatform('platform.merchants.edit'), shopParam, groupBySuperadmin),
+    schema: {
+      params: idParam('id'),
+      body: { type: 'object', properties: { name: { type: 'string' }, status: { type: 'string', enum: ['active', 'suspended'] }, group_id: groupField } },
+    },
+  }, async (req) => {
+    const { group_id: groupId, ...changes } = req.body;
+    if (groupId !== undefined) await merchants.setGroup(req.params.id, groupId, actor(req), req.ip);
+    await merchants.update(req.params.id, changes, actor(req), req.ip);
+    return { ok: true, data: await merchants.get(req.params.id, { withGroup: true }) };
+  });
+
+  // ---------- shop groups (the superadmin's; staff see the names of the groups of shops they see) ----------
+
+  route('GET', '/groups', authed(platformSide), async (req) => {
+    const groups = await merchants.listGroups();
+    const shops = shopsOf(req);
+    if (shops == null) return { ok: true, data: groups };
+    // limited staff: their groups and those of the shops they see, counting only the shops they see
+    const seen = new Map();
+    for (const m of await merchants.list()) if (m.group_id != null && shops.includes(m.id)) seen.set(m.group_id, (seen.get(m.group_id) ?? 0) + 1);
+    const mine = new Set(idList(req.user.group_ids) ?? []);
+    return { ok: true, data: groups.filter((g) => seen.has(g.id) || mine.has(g.id)).map((g) => ({ ...g, shops: seen.get(g.id) ?? 0 })) };
+  });
+  const groupBody = { body: { type: 'object', required: ['name'], additionalProperties: false, properties: { name: { type: 'string', maxLength: 200 } } } };
+  route('POST', '/groups', { ...authed(superadmin), schema: groupBody }, async (req, reply) => reply.code(201).send({
+    ok: true, data: await merchants.createGroup(req.body.name, actor(req), req.ip),
+  }));
+  route('PATCH', '/groups/:id', { ...authed(superadmin), schema: { params: idParam('id'), ...groupBody } }, async (req) => ({
+    ok: true, data: await merchants.renameGroup(req.params.id, req.body.name, actor(req), req.ip),
+  }));
+  route('DELETE', '/groups/:id', { ...authed(superadmin), schema: { params: idParam('id') } }, async (req) => ({
+    ok: true, data: await merchants.deleteGroup(req.params.id, actor(req), req.ip),
+  }));
 
   route('POST', '/merchants/:id/owner', {
     ...authed(needPlatform('platform.merchants.edit'), shopParam),
@@ -886,6 +928,11 @@ export function registerConsoleApi(app, deps) {
   route('GET', '/m/:mid/users', scoped('users.view', { schema: { params: idParam('mid') } }),
     async (req) => ({ ok: true, data: await users.listUsers(req.mid) }));
 
+  // the platform's people who see this shop, why, and what they can do there (the superadmin's check)
+  route('GET', '/m/:mid/access', superScoped({ schema: { params: idParam('mid') } }), async (req) => ({
+    ok: true, data: await users.whoSeesShop(await merchants.getRow(req.mid)),
+  }));
+
   route('POST', '/m/:mid/users', scoped('users.manage', {
     schema: {
       params: idParam('mid'),
@@ -1039,6 +1086,48 @@ export function registerConsoleApi(app, deps) {
       await audit.record({ ...entry, merchantId: r.before.merchant_id });
     }
     return { ok: true, data: r.after };
+  });
+
+  // ---------- the superadmin's shop tools: moving a bank account, deleting a shop, their backups ----------
+
+  const tools = () => {
+    if (!shopAdmin) throw new ConsoleError(409, 'tools_off', 'เครื่องมือนี้ยังไม่เปิดใช้');
+    return shopAdmin;
+  };
+  route('GET', '/accounts/:aid/move-preview', {
+    ...authed(superadmin),
+    schema: { params: idParam('aid'), querystring: qs({ merchant_id: { type: 'integer', minimum: 1 } }) },
+  }, async (req) => ({ ok: true, data: await tools().movePreview(req.params.aid, req.query.merchant_id ?? null) }));
+  route('POST', '/accounts/:aid/move', {
+    ...authed(superadmin),
+    schema: {
+      params: idParam('aid'),
+      body: { type: 'object', required: ['merchant_id', 'reason'], additionalProperties: false, properties: { merchant_id: { type: 'integer', minimum: 1 }, reason: reasonField } },
+    },
+  }, async (req) => ({ ok: true, data: await tools().moveAccount(req.params.aid, req.body.merchant_id, { reason: req.body.reason }, actor(req), req.ip) }));
+
+  route('GET', '/merchants/:id/delete-preview', { ...authed(superadmin), schema: { params: idParam('id') } },
+    async (req) => ({ ok: true, data: await tools().deletePreview(req.params.id) }));
+  route('POST', '/merchants/:id/delete', {
+    ...authed(superadmin),
+    schema: {
+      params: idParam('id'),
+      body: { type: 'object', required: ['code', 'reason'], additionalProperties: false, properties: { code: { type: 'string', maxLength: 40 }, reason: reasonField } },
+    },
+  }, async (req) => {
+    const r = await tools().deleteShop(req.params.id, { code: req.body.code, reason: req.body.reason }, actor(req), req.ip);
+    return { ok: true, data: r };
+  });
+
+  route('GET', '/backups', authed(superadmin), async () => ({ ok: true, data: await tools().listBackups() }));
+  route('GET', '/backups/:name', {
+    ...authed(superadmin),
+    schema: { params: { type: 'object', properties: { name: { type: 'string', maxLength: 120 } } } },
+  }, async (req, reply) => {
+    const file = tools().backupFile(req.params.name);
+    if (!file || !(await stat(file).then((st) => st.isFile(), () => false))) throw new ConsoleError(404, 'not_found', 'ไม่พบไฟล์');
+    await audit.record({ actor: userActor(actor(req)), merchantId: null, action: 'backup.download', target: req.params.name, ip: req.ip });
+    return reply.type('application/json').header('content-disposition', `attachment; filename="${req.params.name}"`).send(createReadStream(file));
   });
 
   // ---------- logs ----------

@@ -92,6 +92,9 @@ export const PLATFORM_ROLES = {
   platform_custom: { label: 'กำหนดเอง', permissions: [] },
 };
 
+/** Platform rights that open a shop's pages (inside it: what platformPermissionsOf derives from them). */
+export const SHOP_ACCESS_PERMISSIONS = ['platform.shops.view', 'platform.shops.edit', 'platform.users.view', 'platform.users.edit'];
+
 /** What "see a shop's pages" means in shop permissions: everything read-only, exports included. */
 export const SHOP_VIEW_PERMISSIONS = [
   'overview.view', 'transactions.view', 'transactions.export', 'payments.view', 'reports.view', 'reports.export',
@@ -121,13 +124,26 @@ function parseList(json) {
  */
 export const ALL_SHOPS_PERMISSIONS = ['platform.unrouted.view', 'platform.unrouted.edit', 'platform.system.view'];
 
+const isId = (id) => Number.isSafeInteger(id) && id > 0;
+
+/** A stored JSON list of ids (users.merchant_ids, users.group_ids): null when not set; what cannot be read gives []. */
+export function idList(json) {
+  return json == null ? null : parseList(json).filter(isId);
+}
+
+/** Platform staff the superadmin limited to some shops: a shop list, groups, or both. */
+export const isLimitedStaff = (user) => isPlatformUser(user) && (user.merchant_ids != null || user.group_ids != null);
+
 /**
  * The shops a platform staff member may see: null = every shop, including ones added later (the superadmin; staff
- * without a list), else the ids the superadmin chose (users.merchant_ids). A list that cannot be read opens no shop.
+ * without a list or groups), else the shops the superadmin chose (users.merchant_ids) and those of their groups
+ * (users.group_ids, looked up when the session is checked: user.group_shop_ids). Without that lookup only the
+ * explicit list counts, and a list that cannot be read opens no shop: never more than chosen.
  */
 export function staffShopIds(user) {
-  if (!isPlatformUser(user) || user.merchant_ids == null) return null;
-  return parseList(user.merchant_ids).filter((id) => Number.isSafeInteger(id) && id > 0);
+  if (!isLimitedStaff(user)) return null;
+  const ids = new Set([...idList(user.merchant_ids) ?? [], ...(user.group_shop_ids ?? []).filter(isId)]);
+  return [...ids].sort((a, b) => a - b);
 }
 
 /** Whether a user may see anything of this shop: every page, report, export and log row of it. */
@@ -144,7 +160,7 @@ export function seesShop(user, merchantId) {
 function platformPermissionsOf(user) {
   const keys = user.role === 'platform_custom' ? expandPlatform(parseList(user.permissions)) : PLATFORM_ROLES[user.role].permissions;
   const out = new Set(keys);
-  if (staffShopIds(user) != null) for (const p of ALL_SHOPS_PERMISSIONS) out.delete(p);
+  if (isLimitedStaff(user)) for (const p of ALL_SHOPS_PERMISSIONS) out.delete(p);
   // shop rights that follow from the platform rights, so every shop page and route works unchanged
   if (out.has('platform.shops.edit')) for (const p of ALL) out.add(p);
   else if (out.has('platform.shops.view')) for (const p of SHOP_VIEW_PERMISSIONS) out.add(p);

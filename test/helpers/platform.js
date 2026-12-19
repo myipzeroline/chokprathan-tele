@@ -1,5 +1,8 @@
 // Whole platform wired like src/index.js, on throw-away tables in the MariaDB from .env (dropped by close()).
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import pino from 'pino';
 import { config, tableNames } from '../../src/config.js';
 import { createPool } from '../../src/db.js';
@@ -17,6 +20,7 @@ import { ApiKeyService } from '../../src/apikeys.js';
 import { Reports } from '../../src/reports.js';
 import { RequestLog } from '../../src/request-log.js';
 import { TransactionAdmin } from '../../src/transactions.js';
+import { ShopAdmin } from '../../src/shop-admin.js';
 import { FeeTelegram } from '../../src/fee-telegram.js';
 import { TelegramOutbox } from '../../src/tg-outbox.js';
 import { TelegramPanel } from '../../src/tg-panel.js';
@@ -77,8 +81,10 @@ export async function startPlatform(prefix, { fetchImpl, intentSettings = {} } =
     http: { ...config.http, publicBaseUrl: 'http://pay.test', trustProxy: 'loopback,uniquelocal,cloudflare' },
   };
   const audit = new AuditLog({ pool, tables, logger, tzOffsetMinutes: tz });
+  const backupDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zzbackups-')), 'backups');
   const users = new UserService({ pool, tables, vault, settings: testConfig.security, tzOffsetMinutes: tz, logger, audit });
   const merchants = new MerchantService({ pool, tables, vault, tzOffsetMinutes: tz, logger, audit, users });
+  const shopAdmin = new ShopAdmin({ pool, tables, audit, merchants, backupDir, logger, sweepMs: null });
   const apiKeys = new ApiKeyService({ pool, tables, vault, settings: testConfig.security, tzOffsetMinutes: tz, logger, audit });
   const reports = new Reports({ pool, tables, tzOffsetMinutes: tz });
   const requestLog = new RequestLog({ pool, tables, logger, tzOffsetMinutes: tz, flushMs: 20 });
@@ -141,14 +147,14 @@ export async function startPlatform(prefix, { fetchImpl, intentSettings = {} } =
   const feeTelegram = new FeeTelegram({ pool, tables, reports, api: tgApi, botUsername: () => 'fee_test_bot', tzOffsetMinutes: tz, logger, audit });
   const app = buildApi({
     config: testConfig, logger, pingDb: () => pool.query('SELECT 1'),
-    users, merchants, apiKeys, intents, reports, audit, webhook, intentBell, requestLog, txAdmin, feeTelegram,
+    users, merchants, apiKeys, intents, reports, audit, webhook, intentBell, requestLog, txAdmin, feeTelegram, shopAdmin,
     groupCreator: null, telegramPanel, botInfo: () => ({ id: '1', username: 'test_bot' }),
   });
   await app.ready();
 
   const p = {
     tables, pool, app, users, merchants, apiKeys, intents, pipeline, webhook, reports, audit, vault, paid, reviews, txBell, intentBell, requestLog, txAdmin,
-    feeTelegram, tgApi, tgSent, outbox, bot, telegramPanel,
+    feeTelegram, tgApi, tgSent, outbox, bot, telegramPanel, shopAdmin, backupDir,
     superadmin: null,
     chatSeq: 0,
 
@@ -244,6 +250,7 @@ export async function startPlatform(prefix, { fetchImpl, intentSettings = {} } =
       await requestLog.stop();
       await pool.query(`DROP TABLE IF EXISTS ${Object.values(tables).join(', ')}`);
       await pool.end();
+      fs.rmSync(path.dirname(backupDir), { recursive: true, force: true });
     },
   };
   return p;

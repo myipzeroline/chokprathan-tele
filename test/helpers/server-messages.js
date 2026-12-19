@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { thaiLiterals } from './thai-literals.js';
 
 export const SERVER_FILES = ['users.js', 'rbac.js', 'console-api.js', 'console-logs.js', 'merchants.js', 'transactions.js',
-  'apikeys.js', 'qrdecode.js', 'time.js', 'security.js', 'audit.js', 'webhook.js', 'reports.js'];
+  'apikeys.js', 'qrdecode.js', 'time.js', 'security.js', 'audit.js', 'webhook.js', 'reports.js', 'shop-admin.js'];
 
 export function serverMessages() {
   const keys = new Set();

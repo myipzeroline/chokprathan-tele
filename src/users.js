@@ -3,7 +3,8 @@ import {
   newTotpSecret, verifyTotp, otpauthUri,
 } from './security.js';
 import {
-  resolveRole, canAssign, permissionsOf, resolvePlatformRole, isPlatformUser, isOwnerLike, staffShopIds, seesShop,
+  resolveRole, canAssign, permissionsOf, resolvePlatformRole, isPlatformUser, isOwnerLike, seesShop, idList, isLimitedStaff,
+  SHOP_ACCESS_PERMISSIONS,
 } from './rbac.js';
 import { userActor, diffChanges } from './audit.js';
 import { toDbTime, dbTimeToIso, fromDbTime } from './time.js';
@@ -58,7 +59,10 @@ export class UserService {
     role: u.is_superadmin ? 'superadmin' : u.role,
     permissions: [...permissionsOf(u)],
     custom_permissions: u.role === 'custom' || u.role === 'platform_custom' ? JSON.parse(u.permissions || '[]') : undefined,
-    merchant_ids: isPlatformUser(u) ? staffShopIds(u) : undefined, // platform staff: null = every shop
+    // platform staff: the shops and groups the superadmin chose (both null = every shop)
+    merchant_ids: isPlatformUser(u) ? idList(u.merchant_ids) : undefined,
+    group_ids: isPlatformUser(u) ? idList(u.group_ids) : undefined,
+    limited: isPlatformUser(u) ? isLimitedStaff(u) : undefined,
     status: u.status,
     totp_enabled: Boolean(u.totp_enabled),
     must_change_password: Boolean(u.must_change_password),
@@ -94,15 +98,33 @@ export class UserService {
     return n;
   }
 
-  /** The shops a staff member may see as stored (JSON of sorted ids), or null = every shop; only shops that exist. */
-  async #cleanShopList(list) {
+  /** A chosen list of shop or group ids as stored (JSON of sorted ids), or null = not chosen; only rows that exist. */
+  async #cleanIds(list, table, missing) {
     if (list == null) return null;
     const ids = [...new Set((Array.isArray(list) ? list : [list]).map(Number))].sort((a, b) => a - b);
-    if (!ids.length) throw bad('เลือกอย่างน้อย 1 ร้าน หรือให้เห็นทุกร้าน');
     if (ids.some((id) => !Number.isSafeInteger(id) || id < 1)) throw bad('รหัสร้านไม่ถูกต้อง');
-    const found = await this.pool.query(`SELECT id FROM ${this.t.merchants} WHERE id IN (${ids.map(() => '?').join(', ')})`, ids);
-    if (found.length !== ids.length) throw bad('ไม่พบร้านค้าบางร้านที่เลือก');
+    if (!ids.length) return '[]';
+    const found = await this.pool.query(`SELECT id FROM ${table} WHERE id IN (${ids.map(() => '?').join(', ')})`, ids);
+    if (found.length !== ids.length) throw bad(missing);
     return JSON.stringify(ids);
+  }
+
+  /**
+   * What a staff member sees, as stored: both null = every shop; otherwise at least one shop or group (an empty
+   * choice is refused: it would open nothing by mistake, and never every shop).
+   */
+  #checkScope(shops, groups) {
+    if (shops == null && groups == null) return;
+    if (!(JSON.parse(shops ?? '[]').length + JSON.parse(groups ?? '[]').length)) throw bad('เลือกอย่างน้อย 1 กลุ่มหรือ 1 ร้าน หรือให้เห็นทุกร้าน');
+  }
+  #shopIds = (list) => this.#cleanIds(list, this.t.merchants, 'ไม่พบร้านค้าบางร้านที่เลือก');
+  #groupIds = (list) => this.#cleanIds(list, this.t.shopGroups, 'ไม่พบกลุ่มที่เลือก');
+
+  /** The shops of a staff member's groups (their sessions carry them: user.group_shop_ids). */
+  async #groupShops(groupIds) {
+    if (!groupIds?.length) return [];
+    const rows = await this.pool.query(`SELECT id FROM ${this.t.merchants} WHERE group_id IN (${groupIds.map(() => '?').join(', ')})`, groupIds);
+    return rows.map((r) => Number(r.id));
   }
 
   // ---------- accounts ----------
@@ -188,25 +210,57 @@ export class UserService {
     }
   }
 
+  /**
+   * The platform's people (any status) whose scope takes in this shop: why (every shop / this shop / its group) and
+   * what their rights open there (its pages, changes in it, the all-shops pages that count it, the logs). The
+   * superadmin first, then by name.
+   */
+  async whoSeesShop(merchant) {
+    const rows = await this.pool.query(`SELECT * FROM ${this.t.users} WHERE merchant_id IS NULL ORDER BY is_superadmin DESC, name, id`);
+    const out = [];
+    for (const u of rows) {
+      if (!u.is_superadmin && !isPlatformUser(u)) continue;
+      let via = 'all';
+      if (isLimitedStaff(u)) {
+        if ((idList(u.merchant_ids) ?? []).includes(Number(merchant.id))) via = 'shop';
+        else if (merchant.group_id != null && (idList(u.group_ids) ?? []).includes(Number(merchant.group_id))) via = 'group';
+        else continue;
+      }
+      const p = permissionsOf(u);
+      out.push({
+        id: u.id, name: u.name, email: u.email, role: u.is_superadmin ? 'superadmin' : u.role, status: u.status, superadmin: Boolean(u.is_superadmin),
+        via, group_id: via === 'group' ? Number(merchant.group_id) : null,
+        opens_shop: SHOP_ACCESS_PERMISSIONS.some((k) => p.has(k)), edits_shop: p.has('platform.shops.edit'),
+        reports: p.has('platform.reports.view') || p.has('platform.overview.view'), logs: p.has('platform.logs.view'),
+      });
+    }
+    return out;
+  }
+
   /** Everyone who works for the platform (superadmin + staff, any status): shown anonymised to shops. */
   async platformUserIds() {
     return (await this.pool.query(`SELECT id FROM ${this.t.users} WHERE merchant_id IS NULL`)).map((r) => Number(r.id));
   }
 
-  /** merchant_ids: the only shops the staff member may see (null or left out: every shop, also those added later). */
-  async createPlatformUser({ email, name, role, permissions, merchant_ids: merchantIds = null }, actor) {
+  /**
+   * merchant_ids / group_ids: the only shops and the shop groups the staff member may see (both null or left out:
+   * every shop, also those added later).
+   */
+  async createPlatformUser({ email, name, role, permissions, merchant_ids: merchantIds = null, group_ids: groupIds = null }, actor) {
     if (!actor?.is_superadmin) throw new AuthError(403, 'forbidden', 'เฉพาะ superadmin');
     if (presetWithList(role, permissions)) throw PRESET_WITH_LIST();
     const resolved = resolvePlatformRole(role, permissions);
-    const shops = await this.#cleanShopList(merchantIds);
+    const shops = await this.#shopIds(merchantIds);
+    const groups = await this.#groupIds(groupIds);
+    this.#checkScope(shops, groups);
     const temp = temporaryPassword();
     const cleanEmail = this.#cleanEmail(email);
     let res;
     try {
       res = await this.pool.query(
-        `INSERT INTO ${this.t.users} (email, name, password_hash, merchant_id, role, permissions, merchant_ids, must_change_password)
-         VALUES (?, ?, ?, NULL, ?, ?, ?, 1)`,
-        [cleanEmail, this.#cleanName(name), await hashPassword(temp), resolved.role, resolved.permissions, shops],
+        `INSERT INTO ${this.t.users} (email, name, password_hash, merchant_id, role, permissions, merchant_ids, group_ids, must_change_password)
+         VALUES (?, ?, ?, NULL, ?, ?, ?, ?, 1)`,
+        [cleanEmail, this.#cleanName(name), await hashPassword(temp), resolved.role, resolved.permissions, shops, groups],
       );
     } catch (err) {
       if (err.errno === 1062) throw new AuthError(409, 'email_taken', 'อีเมลนี้มีผู้ใช้แล้ว');
@@ -217,6 +271,7 @@ export class UserService {
       details: {
         role: resolved.role, kind: 'platform', ...(resolved.permissions && { permissions: JSON.parse(resolved.permissions) }),
         ...(shops && { merchant_ids: JSON.parse(shops) }),
+        ...(groups && { group_ids: JSON.parse(groups) }),
       },
     });
     return { user: this.publicUser(await this.getById(res.insertId)), temporaryPassword: temp };
@@ -247,9 +302,13 @@ export class UserService {
       sets.push('status = ?');
       params.push(changes.status);
     }
-    if (changes.merchant_ids !== undefined) {
-      sets.push('merchant_ids = ?');
-      params.push(await this.#cleanShopList(changes.merchant_ids));
+    if (changes.merchant_ids !== undefined || changes.group_ids !== undefined) {
+      // a list left out stays as stored
+      const shops = changes.merchant_ids === undefined ? u.merchant_ids : await this.#shopIds(changes.merchant_ids);
+      const groups = changes.group_ids === undefined ? u.group_ids : await this.#groupIds(changes.group_ids);
+      this.#checkScope(shops, groups);
+      sets.push('merchant_ids = ?', 'group_ids = ?');
+      params.push(shops, groups);
     }
     if (!sets.length) return this.publicUser(u);
     try {
@@ -260,9 +319,10 @@ export class UserService {
     }
     const fresh = await this.getById(id);
     // the shop list as ids in the log (null = every shop), like the other values
-    const shopsOf = (x) => ({ ...x, merchant_ids: staffShopIds(x) });
-    const diff = diffChanges(shopsOf(u), shopsOf(fresh), ['name', 'email', 'role', 'permissions', 'status', 'merchant_ids']);
-    if (diff?.email || diff?.role || diff?.permissions || diff?.status || diff?.merchant_ids) {
+    // the shop list and groups as ids in the log (null = not chosen), like the other values
+    const shopsOf = (x) => ({ ...x, merchant_ids: idList(x.merchant_ids), group_ids: idList(x.group_ids) });
+    const diff = diffChanges(shopsOf(u), shopsOf(fresh), ['name', 'email', 'role', 'permissions', 'status', 'merchant_ids', 'group_ids']);
+    if (diff?.email || diff?.role || diff?.permissions || diff?.status || diff?.merchant_ids || diff?.group_ids) {
       await this.pool.query(`DELETE FROM ${this.t.sessions} WHERE user_id = ?`, [id]); // rights changed: sign in again
     }
     if (diff) await this.audit?.record({ actor: userActor(actor), merchantId: null, action: 'user.update', target: u.email, changes: diff });
@@ -492,7 +552,28 @@ export class UserService {
     if (now - fromDbTime(s.last_seen_at, this.tz).getTime() > 60_000) {
       await this.pool.query(`UPDATE ${this.t.sessions} SET last_seen_at = NOW(3) WHERE id = ?`, [id]);
     }
+    // staff given shop groups: the groups' shops as they are now (a shop put into a group is seen at once)
+    if (isPlatformUser(u) && u.group_ids != null) u.group_shop_ids = await this.#groupShops(idList(u.group_ids));
     return { session: s, user: u };
+  }
+
+  /**
+   * A deleted group leaves every staff member who had it; their sessions end (what they see changed). left_empty: no
+   * shop and no group remain, so they see no shop at all (never every shop).
+   */
+  async dropGroup(groupId, actor, ip = null) {
+    const rows = await this.pool.query(`SELECT * FROM ${this.t.users} WHERE merchant_id IS NULL AND group_ids IS NOT NULL`);
+    const out = [];
+    for (const u of rows) {
+      const before = idList(u.group_ids);
+      if (!before.includes(groupId)) continue;
+      const after = before.filter((id) => id !== groupId);
+      await this.pool.query(`UPDATE ${this.t.users} SET group_ids = ? WHERE id = ?`, [JSON.stringify(after), u.id]);
+      await this.pool.query(`DELETE FROM ${this.t.sessions} WHERE user_id = ?`, [u.id]);
+      await this.audit?.record({ actor: userActor(actor), merchantId: null, action: 'user.update', target: u.email, ip, changes: { group_ids: [before, after] } });
+      out.push({ id: u.id, email: u.email, name: u.name, left_empty: !after.length && !(idList(u.merchant_ids) ?? []).length });
+    }
+    return out;
   }
 
   async logout(token) {

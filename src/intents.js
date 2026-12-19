@@ -140,15 +140,16 @@ export class PaymentIntents {
         const { qr, md5 } = buildDynamicKhqr(template, { amount: payAmount, currency: p.currency, createdAt: created, expiresAt: expires });
         let res;
         try {
-          // INSERT … SELECT: only while the account still has the QR this request was built from
+          // INSERT … SELECT: only while the account still has the QR this request was built from and still belongs to
+          // the shop; the shared lock waits for an account move in progress (ShopAdmin.moveAccount), then sees its result
           res = await retrying(() => this.pool.query(
             `INSERT INTO ${this.t.intents}
                (merchant_id, account_id, bank, public_id, order_ref, customer_ref, currency, amount, pay_amount, status, pending_slot,
                 qr_string, qr_md5, return_url, metadata, created_via, created_at, expires_at)
              SELECT ?, ?, bank, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?
-               FROM ${this.t.accounts} WHERE id = ? AND khqr_template = ?`,
+               FROM ${this.t.accounts} WHERE id = ? AND khqr_template = ? AND merchant_id = ? LOCK IN SHARE MODE`,
             [merchantId, account.id, newPublicId(), p.orderRef, p.customerRef, p.currency, p.amount, payAmount, qr, md5,
-              p.returnUrl, p.metadata, createdVia, this.#db(created), this.#db(expires), account.id, template],
+              p.returnUrl, p.metadata, createdVia, this.#db(created), this.#db(expires), account.id, template, merchantId],
           ));
         } catch (err) {
           if (err.errno !== ER_DUP_ENTRY) throw err;
@@ -157,7 +158,7 @@ export class PaymentIntents {
           throw err;
         }
         inserted = res.affectedRows === 1;
-        if (!inserted) template = await this.#currentTemplate(account.id, attempt); // the QR was replaced meanwhile
+        if (!inserted) template = await this.#currentTemplate(account.id, attempt, merchantId); // the QR was replaced (or the account moved)
       }
       if (!inserted) continue;
       const intent = this.toDto(await this.#rowByOrder(merchantId, p.orderRef));
@@ -191,10 +192,14 @@ export class PaymentIntents {
     return a ?? null;
   }
 
-  /** The account's QR right now, after a payment request found it replaced (gives up after 3 tries). */
-  async #currentTemplate(accountId, attempt) {
-    const acc = attempt < 3 ? await this.#account(accountId) : null;
-    if (!acc?.khqr_template) throw new IntentError(409, 'account_changed', 'the account QR changed meanwhile; try again');
+  /**
+   * The account's QR right now, after a payment request found it replaced (gives up after 3 tries); an account that
+   * now belongs to another shop (moved by the superadmin) is not this shop's any more.
+   */
+  async #currentTemplate(accountId, attempt, merchantId) {
+    const acc = await this.#account(accountId);
+    if (acc && acc.merchant_id !== merchantId) throw new IntentError(404, 'account_not_found', 'no such account in this shop');
+    if (attempt >= 3 || !acc?.khqr_template) throw new IntentError(409, 'account_changed', 'the account QR changed meanwhile; try again');
     return acc.khqr_template;
   }
 
@@ -220,9 +225,9 @@ export class PaymentIntents {
                     qr_string = ?, qr_md5 = ?, created_at = ?, expires_at = ?, renewals = renewals + ?,
                     customer_ref = COALESCE(?, customer_ref), return_url = COALESCE(?, return_url), metadata = COALESCE(?, metadata)
               WHERE id = ? AND status <> 'paid'
-                AND EXISTS (SELECT 1 FROM ${this.t.accounts} a WHERE a.id = ? AND a.khqr_template = ?)`,
+                AND EXISTS (SELECT 1 FROM ${this.t.accounts} a WHERE a.id = ? AND a.khqr_template = ? AND a.merchant_id = ? LOCK IN SHARE MODE)`,
             [acc.id, acc.bank, p.currency, p.amount, payAmount, qr, md5, kept ? row.created_at : this.#db(created), this.#db(expires),
-              countRenewal ? 1 : 0, p.customerRef ?? null, p.returnUrl ?? null, p.metadata ?? null, row.id, acc.id, acc.khqr_template],
+              countRenewal ? 1 : 0, p.customerRef ?? null, p.returnUrl ?? null, p.metadata ?? null, row.id, acc.id, acc.khqr_template, row.merchant_id],
           ));
         } catch (err) {
           if (err.errno === ER_DUP_ENTRY && /uq_account_pending_amount/.test(err.message)) break; // next amount
@@ -235,7 +240,7 @@ export class PaymentIntents {
           return this.toDto(fresh);
         }
         if (fresh.status === 'paid') return this.toDto(fresh); // paid meanwhile: return that state
-        acc = { ...acc, khqr_template: await this.#currentTemplate(acc.id, attempt) }; // the QR was replaced meanwhile
+        acc = { ...acc, khqr_template: await this.#currentTemplate(acc.id, attempt, row.merchant_id) }; // the QR was replaced (or the account moved)
       }
     }
     throw new IntentError(503, 'no_free_amount', `all unique amounts near ${p.amount} ${p.currency} are in use; try again shortly`);

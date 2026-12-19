@@ -71,6 +71,9 @@ export class MerchantService {
     code: m.code,
     name: m.name,
     status: m.status,
+    // the platform's views only (list(), get(id, { withGroup })): a shop's own people never see its group
+    group_id: m.group_name === undefined ? undefined : m.group_id ?? null,
+    group_name: m.group_name === undefined ? undefined : m.group_name ?? null,
     webhook_url: m.webhook_url,
     webhook_secret_set: Boolean(m.webhook_secret_enc),
     created_at: dbTimeToIso(m.created_at, this.tz),
@@ -80,9 +83,9 @@ export class MerchantService {
 
   async list() {
     const rows = await this.pool.query(
-      `SELECT m.*, (SELECT COUNT(*) FROM ${this.t.accounts} a WHERE a.merchant_id = m.id) AS accounts,
+      `SELECT m.*, g.name AS group_name, (SELECT COUNT(*) FROM ${this.t.accounts} a WHERE a.merchant_id = m.id) AS accounts,
               (SELECT COUNT(*) FROM ${this.t.users} u WHERE u.merchant_id = m.id) AS users
-         FROM ${this.t.merchants} m ORDER BY m.id`,
+         FROM ${this.t.merchants} m LEFT JOIN ${this.t.shopGroups} g ON g.id = m.group_id ORDER BY m.id`,
     );
     return rows.map(this.publicMerchant);
   }
@@ -92,22 +95,26 @@ export class MerchantService {
     return m ?? null;
   }
 
-  async get(id) {
-    const m = await this.getRow(id);
+  async get(id, { withGroup = false } = {}) {
+    const [m] = withGroup
+      ? await this.pool.query(`SELECT m.*, g.name AS group_name FROM ${this.t.merchants} m LEFT JOIN ${this.t.shopGroups} g ON g.id = m.group_id WHERE m.id = ?`, [id])
+      : [await this.getRow(id)];
     if (!m) throw notFound();
     return this.publicMerchant(m);
   }
 
-  async create({ name, owner }, actor, ip = null) {
+  /** groupId: the shop's group (the superadmin's choice; the route checks who asks). */
+  async create({ name, owner, groupId = null }, actor, ip = null) {
     const cleanName = String(name ?? '').trim();
     if (!cleanName || cleanName.length > 150) throw bad('ชื่อร้านต้องยาว 1-150 ตัวอักษร');
     if (!owner?.email || !owner?.name) throw bad('ต้องระบุอีเมลและชื่อเจ้าของร้าน');
+    if (groupId != null) await this.#chosenGroup(groupId);
     let res;
     let cleanCode;
     for (let attempt = 1; !res; attempt++) {
       cleanCode = this.newCode();
       try {
-        res = await this.pool.query(`INSERT INTO ${this.t.merchants} (code, name) VALUES (?, ?)`, [cleanCode, cleanName]);
+        res = await this.pool.query(`INSERT INTO ${this.t.merchants} (code, name, group_id) VALUES (?, ?, ?)`, [cleanCode, cleanName, groupId]);
       } catch (err) {
         if (err.errno !== 1062 || attempt >= 5) throw err; // a taken code: draw another
       }
@@ -120,8 +127,98 @@ export class MerchantService {
       await this.pool.query(`DELETE FROM ${this.t.merchants} WHERE id = ?`, [merchantId]);
       throw err;
     }
-    await this.audit?.record({ actor: userActor(actor), merchantId, action: 'merchant.create', target: cleanCode, ip });
+    await this.audit?.record({
+      actor: userActor(actor), merchantId, action: 'merchant.create', target: cleanCode, ip, ...(groupId != null && { details: { group_id: groupId } }),
+    });
     return { merchant: await this.get(merchantId), owner: ownerResult };
+  }
+
+  // ---------- shop groups (the superadmin's; a shop is in one group at most) ----------
+
+  #cleanGroupName(name) {
+    const n = String(name ?? '').trim().replace(/\s+/g, ' ');
+    if (!n || n.length > 100) throw bad('ชื่อกลุ่มต้องยาว 1-100 ตัวอักษร');
+    return n;
+  }
+
+  async #groupRow(id) {
+    const [g] = await this.pool.query(`SELECT * FROM ${this.t.shopGroups} WHERE id = ?`, [id]);
+    return g ?? null;
+  }
+
+  /** A group named in a request (a shop's group, a staff member's groups): it must exist. */
+  async #chosenGroup(id) {
+    const g = await this.#groupRow(id);
+    if (!g) throw bad('ไม่พบกลุ่มที่เลือก');
+    return g;
+  }
+
+  /** Every group by name, with how many shops it holds. */
+  async listGroups() {
+    const rows = await this.pool.query(
+      `SELECT g.id, g.name, g.created_at, (SELECT COUNT(*) FROM ${this.t.merchants} m WHERE m.group_id = g.id) AS shops
+         FROM ${this.t.shopGroups} g ORDER BY g.name, g.id`,
+    );
+    return rows.map((g) => ({ id: g.id, name: g.name, shops: Number(g.shops), created_at: dbTimeToIso(g.created_at, this.tz) }));
+  }
+
+  async #saveGroupName(sql, params) {
+    try {
+      return await this.pool.query(sql, params);
+    } catch (err) {
+      if (err.errno === 1062) throw new MerchantError(409, 'group_exists', 'มีกลุ่มชื่อนี้แล้ว');
+      throw err;
+    }
+  }
+
+  async createGroup(name, actor, ip = null) {
+    const clean = this.#cleanGroupName(name);
+    const res = await this.#saveGroupName(`INSERT INTO ${this.t.shopGroups} (name) VALUES (?)`, [clean]);
+    await this.audit?.record({ actor: userActor(actor), merchantId: null, action: 'group.create', target: clean, ip });
+    return (await this.listGroups()).find((g) => g.id === Number(res.insertId));
+  }
+
+  async renameGroup(id, name, actor, ip = null) {
+    const g = await this.#groupRow(id);
+    if (!g) throw notFound();
+    const clean = this.#cleanGroupName(name);
+    if (clean !== g.name) {
+      await this.#saveGroupName(`UPDATE ${this.t.shopGroups} SET name = ? WHERE id = ?`, [clean, id]);
+      await this.audit?.record({ actor: userActor(actor), merchantId: null, action: 'group.rename', target: clean, ip, changes: { name: [g.name, clean] } });
+    }
+    return (await this.listGroups()).find((x) => x.id === Number(id));
+  }
+
+  /**
+   * The group goes; its shops keep everything but the group, staff lose it from their groups (UserService.dropGroup,
+   * which ends their sessions). Returns how many shops left it and the staff it was taken from.
+   */
+  async deleteGroup(id, actor, ip = null) {
+    const g = await this.#groupRow(id);
+    if (!g) throw notFound();
+    const res = await this.pool.query(`UPDATE ${this.t.merchants} SET group_id = NULL WHERE group_id = ?`, [id]);
+    await this.pool.query(`DELETE FROM ${this.t.shopGroups} WHERE id = ?`, [id]);
+    const staff = await this.users.dropGroup(Number(id), actor, ip);
+    await this.audit?.record({
+      actor: userActor(actor), merchantId: null, action: 'group.delete', target: g.name, ip,
+      details: { shops: res.affectedRows, staff: staff.map((s) => s.email) },
+    });
+    return { shops: res.affectedRows, staff };
+  }
+
+  /** A shop's group (null: none); logged in the shop. */
+  async setGroup(merchantId, groupId, actor, ip = null) {
+    const m = await this.getRow(merchantId);
+    if (!m) throw notFound();
+    if (groupId != null) await this.#chosenGroup(groupId);
+    const next = groupId ?? null;
+    if ((m.group_id ?? null) !== next) {
+      await this.pool.query(`UPDATE ${this.t.merchants} SET group_id = ? WHERE id = ?`, [next, merchantId]);
+      await this.audit?.record({
+        actor: userActor(actor), merchantId, action: 'merchant.update', target: m.code, ip, changes: { group_id: [m.group_id ?? null, next] },
+      });
+    }
+    return this.get(merchantId);
   }
 
   /**

@@ -101,9 +101,8 @@ const isSuper = () => Boolean(S.me?.user?.is_superadmin);
 /** The superadmin or a platform staff member (their menus follow their platform rights). */
 const isPlatformSide = () => Boolean(S.me?.user?.is_superadmin || S.me?.user?.kind === 'platform');
 const can = (perm) => Boolean(S.me?.user?.permissions?.includes(perm));
-/** Platform staff the superadmin limited to some shops (null: every shop). The server keeps every route to them. */
-const myShopIds = () => (S.me?.user?.kind === 'platform' ? S.me.user.merchant_ids ?? null : null);
-const isLimited = () => myShopIds() != null;
+/** Platform staff the superadmin limited to some shops or groups. The server keeps every route to them. */
+const isLimited = () => Boolean(S.me?.user?.limited);
 /** A right, or rights joined by "+" that are all needed (a menu entry / page that needs two rights). */
 const allowed = (perm) => perm.split('+').every(can);
 /** A platform menu entry: its right, or the superadmin alone for SUPERADMIN entries. */
@@ -971,6 +970,13 @@ async function merchantInfo(mid) {
   if (!data) throw new Error(t('ไม่มีร้านค้านี้'));
   S.merchantCache.set(mid, { at: Date.now(), data });
   return data;
+}
+
+/** Shop groups (platform side; limited staff get theirs only). */
+async function loadGroups(force = false) {
+  if (!isPlatformSide()) return [];
+  if (!S.groups || force) S.groups = (await api('/groups')).data;
+  return S.groups;
 }
 
 async function loadMerchants(force = false) {
@@ -2613,23 +2619,33 @@ const SHOP_FILTERS = [['', tk('ทั้งหมด')], ['active', tk('ใช�
 
 function merchantsPage(ctx) {
   const list = h('div');
-  const { state, save } = listQuery(ctx, { status: '' }, { status: SHOP_FILTERS.map(([k]) => k) });
+  const { state, save } = listQuery(ctx, { status: '', group: '' }, { status: SHOP_FILTERS.map(([k]) => k) });
   let all = null;
+  let groups = [];
   const redraw = () => {
     if (all) list.replaceChildren(render(all));
   };
+  const inGroup = (m) => !state.group || (state.group === 'none' ? m.group_id == null : String(m.group_id) === state.group);
+  const groupSel = h('select', { class: 'inp', 'aria-label': t('กลุ่ม'), hidden: true, on: { change: (e) => { state.group = e.target.value; state.page = 1; save(); redraw(); } } });
+  const fillGroupSel = () => {
+    groupSel.replaceChildren(h('option', { value: '', text: t('ทุกกลุ่ม') }),
+      ...groups.map((g) => h('option', { value: String(g.id), text: g.name, selected: String(g.id) === state.group })),
+      h('option', { value: 'none', text: t('ไม่มีกลุ่ม'), selected: state.group === 'none' }));
+    groupSel.hidden = !groups.length;
+  };
   const render = (shops) => {
     if (!shops.length) return empty(t('ยังไม่มีร้านค้า'), t('กด "เพิ่มร้านค้า" เพื่อเริ่ม'));
-    const found = shops.filter((m) => (!state.status || m.status === state.status) && matches(state.q, m.name, m.code));
+    const found = shops.filter((m) => (!state.status || m.status === state.status) && inGroup(m) && matches(state.q, m.name, m.code, m.group_name));
     if (!found.length) return state.q ? noMatch(state.q) : empty(t('ไม่มีร้านค้าในสถานะนี้'));
     const { rows, pager: nav } = localPage(found, { state, save, redraw });
     const fees = isSuper(); // the server sends fee settings to the superadmin only
     return h('div', null, h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
-      h('thead', null, h('tr', null, [t('ร้านค้า'), t('รหัส'), t('สถานะ'), t('บัญชีธนาคาร'), t('ผู้ใช้'), ...(fees ? [t('ค่าธรรมเนียม')] : []), t('สร้างเมื่อ'), '']
-        .map((label, i) => h('th', { class: i >= 3 && i <= 4 ? 'r' : null, text: label })))),
+      h('thead', null, h('tr', null, [t('ร้านค้า'), t('รหัส'), t('กลุ่ม'), t('สถานะ'), t('บัญชีธนาคาร'), t('ผู้ใช้'), ...(fees ? [t('ค่าธรรมเนียม')] : []), t('สร้างเมื่อ'), '']
+        .map((label, i) => h('th', { class: i >= 4 && i <= 5 ? 'r' : null, text: label })))),
       h('tbody', null, rows.map((m) => h('tr', null,
         h('td', null, canOpenShops() ? h('a', { href: `#/m/${m.id}`, text: m.name }) : m.name),
         h('td', { class: 'mono nowrap', text: m.code }),
+        h('td', { class: m.group_name ? null : 'muted', text: m.group_name ?? '—' }),
         h('td', null, badge(m.status === 'active' ? [t('ใช้งาน'), 'b-ok'] : [t('ระงับ@@status'), 'b-err'])),
         h('td', { class: 'r num', text: int(m.accounts) }),
         h('td', { class: 'r num', text: int(m.users) }),
@@ -2637,6 +2653,8 @@ function merchantsPage(ctx) {
         h('td', { class: 'nowrap', text: whenFull(m.created_at) }),
         h('td', null, h('div', { class: 'actions' },
           fees ? h('button', { class: 'btn sm', type: 'button', on: { click: () => feeDialog(m, S.feeDefault, reload) } }, t('ตั้งค่าธรรมเนียม')) : null,
+          isSuper() ? h('button', { class: 'btn sm', type: 'button', on: { click: () => shopGroupDialog(m, groups, reload) } }, t('ตั้งกลุ่ม')) : null,
+          isSuper() && m.status !== 'active' ? h('button', { class: 'btn sm danger', type: 'button', on: { click: () => deleteShopDialog(m, reload).catch(fail) } }, t('ลบร้าน')) : null,
           m.users === 0 && can('platform.merchants.edit') ? h('button', {
             class: 'btn sm primary', type: 'button',
             on: { click: () => ownerDialog(m, reload) },
@@ -2650,11 +2668,14 @@ function merchantsPage(ctx) {
             on: { click: () => toggleMerchant(m) },
           }, m.status === 'active' ? t('ระงับ') : t('เปิดใช้งาน')) : null))))))), nav);
   };
-  const keep = (shops) => {
+  const keep = ([shops, gs]) => {
     all = shops;
+    groups = gs;
+    fillGroupSel();
     return render(shops);
   };
-  const reload = () => fill(list, () => loadMerchants(true), keep, { refresh: true });
+  const load = () => Promise.all([loadMerchants(true), loadGroups(true).catch(() => [])]);
+  const reload = () => fill(list, load, keep, { refresh: true });
   const toggleMerchant = async (m) => {
     const suspend = m.status === 'active';
     const ok = await confirmDialog(suspend
@@ -2672,13 +2693,139 @@ function merchantsPage(ctx) {
   };
   // a new shop is in nobody's list: staff limited to some shops cannot add one (the server refuses it too)
   const addBtn = can('platform.merchants.edit') && !isLimited()
-    ? h('button', { class: 'btn primary', type: 'button', on: { click: () => createMerchantDialog(reload) } }, t('เพิ่มร้านค้า')) : null;
-  renderShell(ctx, pageFrame({ title: t('ร้านค้า'), en: 'Merchants', actions: addBtn },
+    ? h('button', { class: 'btn primary', type: 'button', on: { click: () => createMerchantDialog(reload, groups) } }, t('เพิ่มร้านค้า')) : null;
+  const groupsBtn = isSuper() ? h('button', { class: 'btn', type: 'button', on: { click: () => groupsDialog(reload).catch(fail) } }, t('จัดการกลุ่ม')) : null;
+  const backups = isSuper() ? h('div') : null;
+  renderShell(ctx, pageFrame({ title: t('ร้านค้า'), en: 'Merchants', actions: [groupsBtn, addBtn] },
     h('div', { class: 'toolbar' },
       searchBox({ value: state.q, placeholder: t('ค้นหาชื่อร้านหรือรหัสร้าน'), onSearch: (q) => { state.q = q; state.page = 1; save(); redraw(); } }),
-      filterChips(SHOP_FILTERS.map(([k, label]) => [k, t(label)]), state.status, (k) => { state.status = k; state.page = 1; save(); redraw(); })),
-    section({ flush: true }, list)));
-  fill(list, () => loadMerchants(true), keep);
+      filterChips(SHOP_FILTERS.map(([k, label]) => [k, t(label)]), state.status, (k) => { state.status = k; state.page = 1; save(); redraw(); }),
+      groupSel),
+    section({ flush: true }, list),
+    backups ? section({ title: t('ไฟล์ backup'), en: 'Backups', sub: t('ร้านที่ลบและบัญชีที่ย้าย'), flush: true }, backups) : null));
+  fill(list, load, keep);
+  if (backups) fill(backups, () => api('/backups'), ({ data }) => backupList(data));
+}
+
+/** The superadmin's backup files (deleted shops, moved accounts), each a download. */
+function backupList(rows) {
+  if (!rows.length) return empty(t('ยังไม่มีไฟล์ backup'));
+  return h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
+    h('thead', null, h('tr', null, [t('ไฟล์'), t('ประเภท'), t('ขนาด'), t('เมื่อ')].map((label) => h('th', { text: label })))),
+    h('tbody', null, rows.map((b) => h('tr', null,
+      h('td', null, h('a', { href: `/admin/api/backups/${encodeURIComponent(b.name)}`, download: b.name, class: 'mono small', text: b.name })),
+      h('td', { text: b.kind === 'shop' ? t('ลบร้าน') : t('ย้ายบัญชี') }),
+      h('td', { class: 'nowrap', text: `${int(Math.max(1, Math.round(b.size / 1024)))} KB` }),
+      h('td', { class: 'nowrap', text: whenFull(b.at) }))))));
+}
+
+/** The superadmin deletes a suspended shop: what goes, who loses it, type its code, a reason; then the backup file. */
+async function deleteShopDialog(merchant, onDone) {
+  const { data: p } = await api(`/merchants/${merchant.id}/delete-preview`);
+  const c = p.counts;
+  const sums = p.money.map((x) => money(x.total, x.currency)).join(' · ');
+  const losing = p.staff.map((u) => u.name);
+  const blind = p.staff.filter((u) => u.left_empty).map((u) => u.name);
+  const code = input({ name: 'code', required: true, autocomplete: 'off', 'aria-label': t('รหัสร้าน') });
+  const submit = h('button', { class: 'btn danger', type: 'submit', disabled: true }, t('ลบร้านถาวร'));
+  code.addEventListener('input', () => { submit.disabled = code.value.trim().toUpperCase() !== merchant.code; });
+  const form = h('form', { class: 'form', novalidate: true },
+    h('p', { class: 'callout err', text: t('จะลบถาวร: บัญชีธนาคาร {accounts} · ผู้ใช้ {users} · API key {keys} · คำขอชำระเงิน {requests} · เงินเข้า {payments} รายการ{v} · ข้อความที่อ่านไม่ออก {unparsed} · ข้อความรอส่ง {notices}', {
+      accounts: int(c.accounts), users: int(c.users), keys: int(c.api_keys), requests: int(c.requests), payments: int(c.payments), v: sums ? ` (${sums})` : '',
+      unparsed: int(c.unparsed), notices: int(c.notices),
+    }) }),
+    losing.length ? h('p', { class: 'note', text: t('ทีมงานที่จะเสียร้านนี้จากรายการ: {v}', { v: losing.join(', ') }) }) : null,
+    blind.length ? h('p', { class: 'note', text: t('และจะไม่เห็นร้านไหนเลย: {v}', { v: blind.join(', ') }) }) : null,
+    h('p', { class: 'note', text: t('ระบบเก็บทุกแถวไว้ในไฟล์ backup บน server (ไม่รวมรหัสผ่านและ secret) log การเปลี่ยนแปลงและ log คำขอยังอยู่ เงินและค่าธรรมเนียมของร้านนี้จะหายจากทุกรายงาน รวมรายงานย้อนหลัง') }),
+    field(t('พิมพ์รหัสร้าน {code} เพื่อยืนยัน', { code: merchant.code }), code),
+    field(t('เหตุผล'), h('textarea', { class: 'inp', name: 'reason', rows: 2, maxlength: 500, required: true })),
+    formMsg(),
+    h('div', { class: 'modal-foot' }, submit));
+  const m = modal({ title: t('ลบร้าน {name}', { name: merchant.name }), content: form });
+  onSubmit(form, async (fd) => {
+    const reason = String(fd.get('reason') ?? '').trim();
+    if (reason.length < 3) throw new Error(t('ใส่เหตุผลอย่างน้อย 3 ตัวอักษร'));
+    const { data } = await api(`/merchants/${merchant.id}/delete`, { method: 'POST', body: { code: String(fd.get('code')).trim(), reason } });
+    m.close();
+    S.merchantCache.delete(merchant.id);
+    S.merchants = null;
+    onDone();
+    modal({
+      title: t('ลบร้าน {name} แล้ว', { name: merchant.name }),
+      content: h('div', { class: 'stack' },
+        h('p', { class: 'note', text: t('ไฟล์ backup อยู่บน server และดาวน์โหลดได้จากหน้านี้ทุกเมื่อ') }),
+        h('a', { class: 'btn primary', href: `/admin/api/backups/${encodeURIComponent(data.backup)}`, download: data.backup }, t('ดาวน์โหลด backup'))),
+    });
+  });
+}
+
+/** The superadmin puts a shop into a group (or none): staff given the group see it at once. */
+function shopGroupDialog(merchant, groups, onDone) {
+  const sel = h('select', { class: 'inp', name: 'group_id' }, h('option', { value: '', text: t('ไม่มีกลุ่ม') }),
+    groups.map((g) => h('option', { value: String(g.id), text: g.name, selected: g.id === merchant.group_id })));
+  const form = h('form', { class: 'form', novalidate: true },
+    field(t('กลุ่ม'), sel, groups.length ? t('ทีมงานที่ได้กลุ่มนี้จะเห็นร้านนี้ทันที') : t('ยังไม่มีกลุ่ม สร้างได้ที่ "จัดการกลุ่ม"')),
+    formMsg(),
+    h('div', { class: 'modal-foot' }, h('button', { class: 'btn primary', type: 'submit' }, t('บันทึก'))));
+  const m = modal({ title: t('กลุ่มของร้าน {name}', { name: merchant.name }), content: form });
+  onSubmit(form, async (fd) => {
+    const groupId = fd.get('group_id') ? Number(fd.get('group_id')) : null;
+    if (groupId !== (merchant.group_id ?? null)) await api(`/merchants/${merchant.id}`, { method: 'PATCH', body: { group_id: groupId } });
+    m.close();
+    toast(t('บันทึกกลุ่มแล้ว'));
+    onDone();
+  });
+}
+
+/** The superadmin's groups: add, rename, delete (naming the staff who lose the group, and who would see no shop). */
+async function groupsDialog(onDone) {
+  const box = h('div', { class: 'stack' });
+  const m = modal({ title: t('จัดการกลุ่ม'), content: box });
+  const draw = async () => {
+    const [groups, people] = await Promise.all([loadGroups(true), api('/users').then((r) => r.data)]);
+    const staff = people.filter((u) => u.kind === 'platform');
+    const rows = groups.map((g) => {
+      const name = input({ value: g.name, maxlength: 100, 'aria-label': t('ชื่อกลุ่ม') });
+      const save = h('button', { class: 'btn sm', type: 'button' }, t('บันทึก'));
+      save.addEventListener('click', () => act(save, async () => {
+        await api(`/groups/${g.id}`, { method: 'PATCH', body: { name: name.value } });
+        toast(t('บันทึกแล้ว'));
+      }));
+      const del = h('button', { class: 'btn sm danger', type: 'button' }, t('ลบ'));
+      del.addEventListener('click', async () => {
+        const losing = staff.filter((u) => (u.group_ids ?? []).includes(g.id));
+        const blind = losing.filter((u) => !(u.merchant_ids ?? []).length && (u.group_ids ?? []).length === 1);
+        const text = [t('ลบกลุ่ม "{v}"? ร้าน {int} ร้านในกลุ่มนี้จะไม่มีกลุ่ม', { v: g.name, int: int(g.shops) }),
+          losing.length ? t('ทีมงานที่จะเสียกลุ่มนี้ (ต้องเข้าระบบใหม่): {v}', { v: losing.map((u) => u.name).join(', ') }) : null,
+          blind.length ? t('และจะไม่เห็นร้านไหนเลย: {v}', { v: blind.map((u) => u.name).join(', ') }) : null].filter(Boolean).join(' ');
+        if (!(await confirmDialog(text, { title: t('ลบกลุ่ม'), confirm: t('ลบกลุ่ม'), danger: true }))) return;
+        await act(del, () => api(`/groups/${g.id}`, { method: 'DELETE' }));
+      });
+      return h('li', { class: 'group-row' }, name, h('span', { class: 'muted small nowrap', text: t('{int} ร้าน', { int: int(g.shops) }) }), save, del);
+    });
+    const add = input({ maxlength: 100, placeholder: t('ชื่อกลุ่มใหม่'), 'aria-label': t('ชื่อกลุ่มใหม่') });
+    const addBtn = h('button', { class: 'btn sm primary', type: 'button' }, t('เพิ่มกลุ่ม'));
+    addBtn.addEventListener('click', () => act(addBtn, () => api('/groups', { method: 'POST', body: { name: add.value } })));
+    box.replaceChildren(
+      h('p', { class: 'note', text: t('ร้านหนึ่งอยู่ได้ 1 กลุ่ม ทีมงานที่ได้กลุ่มจะเห็นทุกร้านในกลุ่ม รวมร้านที่เพิ่มเข้ากลุ่มภายหลัง') }),
+      groups.length ? h('ul', { class: 'group-list' }, rows) : empty(t('ยังไม่มีกลุ่ม')),
+      h('div', { class: 'group-row' }, add, addBtn));
+  };
+  // an action, then the list again (and the page behind it)
+  async function act(btn, run) {
+    busy(btn, true);
+    try {
+      await run();
+      await draw();
+      onDone?.();
+    } catch (err) {
+      fail(err);
+    } finally {
+      busy(btn, false);
+    }
+  }
+  await draw();
+  return m;
 }
 
 /** An owner for a shop that has none (whoever may add shops may add their owners). */
@@ -2707,17 +2854,22 @@ function ownerDialog(merchant, onDone) {
   email.focus();
 }
 
-function createMerchantDialog(onDone) {
+function createMerchantDialog(onDone, groups = []) {
   const name = input({ name: 'name', required: true, maxlength: 150 });
+  // the superadmin puts the new shop into a group right away
+  const groupSel = isSuper() && groups.length ? h('select', { class: 'inp', name: 'group_id' }, h('option', { value: '', text: t('ไม่มีกลุ่ม') }),
+    groups.map((g) => h('option', { value: String(g.id), text: g.name }))) : null;
   const form = h('form', { class: 'form', novalidate: true },
     field(t('ชื่อร้าน'), name, t('ระบบสร้างรหัสร้านให้เอง (เช่น M7K2Q9XD) ใช้ในรายงานและ CSV')),
+    groupSel ? field(t('กลุ่ม'), groupSel) : null,
     field(t('อีเมลเจ้าของร้าน'), input({ name: 'owner_email', type: 'email', required: true })),
     field(t('ชื่อเจ้าของร้าน'), input({ name: 'owner_name', required: true, maxlength: 150 })),
     formMsg(),
     h('div', { class: 'modal-foot' }, h('button', { class: 'btn primary', type: 'submit' }, t('สร้างร้านค้า'))));
   const m = modal({ title: t('เพิ่มร้านค้า'), content: form });
   onSubmit(form, async (fd) => {
-    const r = await api('/merchants', { method: 'POST', body: Object.fromEntries(fd) });
+    const { group_id: groupId, ...body } = Object.fromEntries(fd);
+    const r = await api('/merchants', { method: 'POST', body: groupId ? { ...body, group_id: Number(groupId) } : body });
     m.close();
     onDone?.();
     revealDialog({
@@ -2743,10 +2895,11 @@ function staffRoleText(u) {
   return menus.length ? `${roleLabel(u.role)}: ${menus.join(', ')}` : roleLabel(u.role);
 }
 
-/** The shops a staff member sees, for the staff table: "every shop", or up to three names and how many more. */
-function staffShopsText(u, names) {
-  if (u.is_superadmin || u.merchant_ids == null) return h('span', { text: t('ทุกร้าน') });
-  const all = u.merchant_ids.map((id) => names.get(id) ?? `#${id}`);
+/** What a staff member sees, for the staff table: "every shop", or up to three groups / shops and how many more. */
+function staffShopsText(u, names, groupNames) {
+  if (u.is_superadmin || !u.limited) return h('span', { text: t('ทุกร้าน') });
+  const all = [...(u.group_ids ?? []).map((id) => t('กลุ่ม {v}', { v: groupNames.get(id) ?? `#${id}` })), ...(u.merchant_ids ?? []).map((id) => names.get(id) ?? `#${id}`)];
+  if (!all.length) return h('span', { class: 'muted', text: t('ไม่เห็นร้านไหน') });
   const shown = all.slice(0, 3).join(', ');
   return h('span', { title: all.join(', '), text: all.length > 3 ? t('{v} และอีก {int} ร้าน', { v: shown, int: int(all.length - 3) }) : shown });
 }
@@ -2831,7 +2984,7 @@ async function usersPage(ctx) {
   };
   const table = (head, rows) => h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
     h('thead', null, h('tr', null, head.map((label) => h('th', { text: label })))), h('tbody', null, rows)));
-  const draw = ({ users, names }) => {
+  const draw = ({ users, names, groupNames }) => {
     const keep = (u) => (!state.status || u.status === state.status) && matches(state.q, u.name, u.email, u.kind === 'shop' ? names.get(u.merchant_id) : null);
     const staff = users.filter((u) => u.kind !== 'shop' && keep(u));
     const shop = users.filter((u) => u.kind === 'shop' && keep(u));
@@ -2844,7 +2997,7 @@ async function usersPage(ctx) {
       isLimited() ? null : section({ title: t('ทีมงานแพลตฟอร์ม'), flush: true }, !staff.length ? none() : table([t('ชื่อ'), t('บทบาท'), t('ร้านที่เห็น'), '2FA', t('สถานะ'), t('เข้าระบบล่าสุด'), ''], staff.map((u) => h('tr', null,
         h('td', null, h('div', { text: u.name }), h('div', { class: 'muted small', text: u.email })),
         h('td', { text: staffRoleText(u) }),
-        h('td', null, staffShopsText(u, names)),
+        h('td', null, staffShopsText(u, names, groupNames)),
         h('td', null, badge(u.totp_enabled ? [t('เปิด'), 'b-ok'] : [t('ยังไม่ตั้ง'), 'b-wait'])),
         h('td', null, statusBadge(u)),
         h('td', { class: 'nowrap', text: whenFull(u.last_login_at) }),
@@ -2859,8 +3012,8 @@ async function usersPage(ctx) {
         h('td', null, shopActions(u))))), shopPage.pager] : filtered ? none() : empty(t('ยังไม่มีพนักงานร้าน'))));
   };
   fill(list, async () => {
-    const [users, merchants] = await Promise.all([api('/users'), loadMerchants()]);
-    return { users: users.data, names: new Map(merchants.map((m) => [m.id, m.name])) };
+    const [users, merchants, groups] = await Promise.all([api('/users'), loadMerchants(), loadGroups(true).catch(() => [])]);
+    return { users: users.data, names: new Map(merchants.map((m) => [m.id, m.name])), groupNames: new Map(groups.map((g) => [g.id, g.name])) };
   }, (loaded) => {
     data = loaded;
     return draw(loaded);
@@ -2935,61 +3088,95 @@ function platformRoleFields(initialRole = 'platform_finance', initialPerms = [])
 }
 
 /**
- * Which shops a staff member sees: every shop (also those added later), or the ones ticked. value() → null | [ids];
- * none ticked is refused here as on the server.
+ * Which shops a staff member sees: every shop (also those added later), or the groups and shops ticked (a ticked
+ * group's shops show ticked and locked: they come with the group, also those added to it later).
+ * initial: null = every shop, else { merchant_ids, group_ids }. value() → null | { merchant_ids, group_ids }; nothing
+ * ticked is refused here as on the server.
  */
-function shopScopeFields(merchants, initial = null, { onChange = () => {} } = {}) {
+function shopScopeFields(merchants, groups, initial = null, { onChange = () => {} } = {}) {
   const every = h('input', { type: 'radio', name: 'shop_scope', value: 'all', checked: initial == null });
   const some = h('input', { type: 'radio', name: 'shop_scope', value: 'some', checked: initial != null });
-  const chosen = new Set(initial ?? []);
+  const chosenShops = new Set(initial?.merchant_ids ?? []);
+  const chosenGroups = new Set(initial?.group_ids ?? []);
+  const groupPicks = groups.map((g) => {
+    const box = h('input', { type: 'checkbox', value: g.id, checked: chosenGroups.has(g.id), 'aria-label': g.name });
+    return { g, box, row: h('label', { class: 'check' }, box, h('span', null, g.name, ' ', h('span', { class: 'small muted', text: t('({int} ร้าน)', { int: int(g.shops) }) }))) };
+  });
+  const groupName = new Map(groups.map((g) => [g.id, g.name]));
   const picks = merchants.map((m) => {
-    const box = h('input', { type: 'checkbox', value: m.id, checked: chosen.has(m.id), 'aria-label': m.name });
+    const box = h('input', { type: 'checkbox', value: m.id, checked: chosenShops.has(m.id), 'aria-label': m.name });
+    const via = h('span', { class: 'small muted', hidden: true });
     return {
-      m, box,
-      row: h('label', { class: 'check' }, box, h('span', null, m.name, ' ', h('span', { class: 'mono small muted', text: m.code })),
+      m, box, via,
+      row: h('label', { class: 'check' }, box, h('span', null, m.name, ' ', h('span', { class: 'mono small muted', text: m.code }), ' ', via),
         m.status === 'active' ? null : badge([t('ระงับ@@status'), 'b-err'])),
     };
   });
+  const tickedGroups = () => new Set(groupPicks.filter((x) => x.box.checked).map((x) => x.g.id));
+  // a shop of a ticked group: ticked and locked, saved through the group
+  const lockGroupShops = () => {
+    const ticked = tickedGroups();
+    for (const x of picks) {
+      const covered = x.m.group_id != null && ticked.has(x.m.group_id);
+      x.box.disabled = covered;
+      if (covered) x.box.checked = true;
+      else if (x.box.dataset.covered === '1') x.box.checked = chosenShops.has(x.m.id);
+      x.box.dataset.covered = covered ? '1' : '';
+      x.via.hidden = !covered;
+      x.via.textContent = covered ? t('(ผ่านกลุ่ม {v})', { v: groupName.get(x.m.group_id) ?? '' }) : '';
+    }
+  };
+  for (const x of groupPicks) x.box.addEventListener('change', lockGroupShops);
+  for (const x of picks) x.box.addEventListener('change', () => (x.box.checked ? chosenShops.add(x.m.id) : chosenShops.delete(x.m.id)));
   const filter = merchants.length > 8 ? h('input', { class: 'inp', type: 'search', placeholder: t('ค้นหาชื่อร้านหรือรหัสร้าน'), 'aria-label': t('ค้นหาร้าน') }) : null;
   filter?.addEventListener('input', () => {
     for (const x of picks) x.row.hidden = !matches(filter.value.trim(), x.m.name, x.m.code);
   });
   const picker = h('div', { class: 'stack shop-picker', hidden: initial == null },
+    groupPicks.length ? h('div', { class: 'stack' }, h('span', { class: 'small', text: t('กลุ่มร้าน') }), h('div', { class: 'checks shop-picks' }, groupPicks.map((x) => x.row))) : null,
+    h('span', { class: 'small', text: t('ร้าน') }),
     filter,
     h('div', { class: 'checks shop-picks' }, picks.map((x) => x.row)),
-    h('p', { class: 'note', text: t('คนที่เห็นเฉพาะบางร้าน: หน้าภาพรวม รายงานรวม ผู้ใช้ และ log จะนับเฉพาะร้านที่เลือก ไม่เห็นเงินเข้าที่ยังไม่ระบุร้านและสถานะระบบ และเพิ่มร้านใหม่ไม่ได้ (ร้านใหม่ต้องมาติ๊กเพิ่มที่นี่)') }));
+    h('p', { class: 'note', text: t('คนที่เห็นเฉพาะบางร้าน: หน้าภาพรวม รายงานรวม ผู้ใช้ และ log จะนับเฉพาะร้านที่เลือก ไม่เห็นเงินเข้าที่ยังไม่ระบุร้านและสถานะระบบ และเพิ่มร้านใหม่ไม่ได้ (ร้านใหม่ต้องมาติ๊กเพิ่มที่นี่ หรือใส่เข้ากลุ่มที่เขาได้)') }));
   const sync = () => {
     picker.hidden = !some.checked;
     onChange(some.checked);
   };
   every.addEventListener('change', sync);
   some.addEventListener('change', sync);
+  lockGroupShops();
   sync();
   return {
     el: h('div', { class: 'field shop-scope', role: 'radiogroup', 'aria-label': t('ร้านที่เห็น') },
       h('span', { text: t('ร้านที่เห็น') }),
       h('label', { class: 'check' }, every, h('span', { text: t('ทุกร้าน (รวมร้านที่เพิ่มภายหลัง)') })),
-      h('label', { class: 'check' }, some, h('span', { text: t('เฉพาะร้านที่เลือก') })),
+      h('label', { class: 'check' }, some, h('span', { text: t('เฉพาะกลุ่มหรือร้านที่เลือก') })),
       picker),
     value: () => {
       if (every.checked) return null;
-      const ids = picks.filter((x) => x.box.checked).map((x) => x.m.id);
-      if (!ids.length) throw new Error(t('เลือกอย่างน้อย 1 ร้าน หรือให้เห็นทุกร้าน'));
-      return ids;
+      const groupIds = [...tickedGroups()].sort((a, b) => a - b);
+      const shopIds = picks.filter((x) => x.box.checked && !x.box.disabled).map((x) => x.m.id);
+      if (!groupIds.length && !shopIds.length) throw new Error(t('เลือกอย่างน้อย 1 กลุ่มหรือ 1 ร้าน หรือให้เห็นทุกร้าน'));
+      return { merchant_ids: shopIds, group_ids: groupIds };
     },
   };
 }
 
+/** What the staff dialogs send for a scope (null = every shop). */
+const scopeBody = (v) => ({ merchant_ids: v?.merchant_ids ?? null, group_ids: v?.group_ids ?? null });
+/** A staff member's scope as the dialogs hold it: null = every shop. */
+const scopeOf = (u) => (u.limited ? { merchant_ids: u.merchant_ids ?? [], group_ids: u.group_ids ?? [] } : null);
+
 /** Superadmin and staff with "users: edit" add shop staff; only the superadmin adds platform staff. */
 async function addUserDialog(onDone) {
-  const merchants = await loadMerchants();
+  const [merchants, groups] = await Promise.all([loadMerchants(), isSuper() ? loadGroups(true) : []]);
   const kind = isSuper() ? h('select', { class: 'inp', name: 'kind' },
     h('option', { value: 'shop', text: t('พนักงานร้าน') }), h('option', { value: 'platform', text: t('ทีมงานแพลตฟอร์ม') })) : null;
   const shopSel = h('select', { class: 'inp', name: 'merchant_id' }, h('option', { value: '', text: t('เลือกร้าน') }),
     merchants.map((m) => h('option', { value: m.id, text: `${m.name} (${m.code})` })));
   const shopRole = roleFields('viewer', []);
   const staffRole = isSuper() ? platformRoleFields('platform_finance', []) : null;
-  const staffShops = isSuper() ? shopScopeFields(merchants, null, { onChange: (on) => staffRole.setLimited(on) }) : null;
+  const staffShops = isSuper() ? shopScopeFields(merchants, groups, null, { onChange: (on) => staffRole.setLimited(on) }) : null;
   const shopPart = h('div', { class: 'stack' }, field(t('ร้าน'), shopSel), shopRole.el);
   const staffPart = staffRole ? h('div', { class: 'stack', hidden: true }, staffRole.el, staffShops.el,
     h('p', { class: 'note', text: t('ทีมงานแพลตฟอร์มต้องตั้ง 2FA ตอนเข้าระบบครั้งแรก') })) : null;
@@ -3010,7 +3197,7 @@ async function addUserDialog(onDone) {
     const platform = kind?.value === 'platform';
     let r;
     if (platform) {
-      r = await api('/platform-users', { method: 'POST', body: { ...who, ...staffRole.value(), merchant_ids: staffShops.value() } });
+      r = await api('/platform-users', { method: 'POST', body: { ...who, ...staffRole.value(), ...scopeBody(staffShops.value()) } });
     } else {
       if (!fd.get('merchant_id')) throw new Error(t('เลือกร้านที่จะเพิ่มพนักงาน'));
       const body = { ...who, role: fd.get('role') };
@@ -3031,7 +3218,8 @@ async function addUserDialog(onDone) {
 
 async function platformUserDialog(u, onDone) {
   const roleUi = platformRoleFields(u.role, u.custom_permissions ?? []);
-  const shopsUi = shopScopeFields(await loadMerchants(), u.merchant_ids ?? null, { onChange: (on) => roleUi.setLimited(on) });
+  const [merchants, groups] = await Promise.all([loadMerchants(), loadGroups(true)]);
+  const shopsUi = shopScopeFields(merchants, groups, scopeOf(u), { onChange: (on) => roleUi.setLimited(on) });
   const form = h('form', { class: 'form', novalidate: true },
     field(t('อีเมล'), input({ name: 'email', type: 'email', required: true, value: u.email }), t('เปลี่ยนอีเมล สิทธิ์ ร้านที่เห็น หรือสถานะแล้ว ผู้ใช้ต้องเข้าระบบใหม่')),
     field(t('ชื่อ'), input({ name: 'name', required: true, maxlength: 150, value: u.name })),
@@ -3055,8 +3243,8 @@ async function platformUserDialog(u, onDone) {
       body.role = rv.role;
       if (rv.permissions) body.permissions = rv.permissions;
     }
-    const shops = shopsUi.value();
-    if (JSON.stringify(shops) !== JSON.stringify(u.merchant_ids ?? null)) body.merchant_ids = shops; // both sorted by id
+    const scope = shopsUi.value();
+    if (JSON.stringify(scope) !== JSON.stringify(scopeOf(u))) Object.assign(body, scopeBody(scope)); // ids sorted on both sides
     if (fd.get('status') !== u.status) body.status = fd.get('status');
     if (Object.keys(body).length) await api(`/platform-users/${u.id}`, { method: 'PATCH', body });
     m.close();
@@ -4427,6 +4615,8 @@ function accountBlock(ctx, a, { manage, pairing, reload }) {
         },
       },
     }, t('ยกเลิกการผูกกลุ่ม')) : null,
+    // the superadmin: an account added to the wrong shop (and never used there) goes to the right one
+    isSuper() ? h('button', { class: 'btn sm', type: 'button', on: { click: () => moveAccountDialog(ctx, a, reload).catch(fail) } }, t('ย้ายไปร้านอื่น')) : null,
     h('button', {
       class: `btn sm${a.status === 'disabled' ? '' : ' danger'}`, type: 'button',
       on: {
@@ -4449,6 +4639,46 @@ function accountBlock(ctx, a, { manage, pairing, reload }) {
       linked ? [h('dt', { text: t('กลุ่ม Telegram') }), h('dd', null, a.telegram.title ?? '—', ' ', h('span', { class: 'mono muted', text: a.telegram.chat_id }))] : null,
       h('dt', { text: t('แจ้งเตือนล่าสุด') }), h('dd', { text: whenFull(a.last_notification_at) })),
     controls);
+}
+
+/** The superadmin moves an unused account (its payments and messages along, the same Telegram group) to another shop. */
+async function moveAccountDialog(ctx, a, reload) {
+  const shops = (await loadMerchants()).filter((m) => m.id !== ctx.merchant.id);
+  const sel = h('select', { class: 'inp', name: 'merchant_id', required: true }, h('option', { value: '', text: t('เลือกร้านปลายทาง') }),
+    shops.map((m) => h('option', { value: String(m.id), text: `${m.name} (${m.code})` })));
+  const preview = h('div', { class: 'callout', text: t('เลือกร้านปลายทางเพื่อดูว่าจะย้ายอะไรบ้าง') });
+  const submit = h('button', { class: 'btn primary', type: 'submit', disabled: true }, t('ย้ายบัญชี'));
+  const show = async () => {
+    submit.disabled = true;
+    if (!sel.value) return;
+    const { data } = await api(`/accounts/${a.id}/move-preview?merchant_id=${sel.value}`);
+    if (data.why === 'has_requests') {
+      preview.className = 'callout err';
+      preview.textContent = t('บัญชีนี้มีคำขอชำระเงินของร้านเดิมแล้ว ย้ายไม่ได้');
+      return;
+    }
+    const sums = data.payments.money.map((x) => money(x.total, x.currency)).join(' · ');
+    preview.className = 'callout';
+    preview.textContent = t('จะย้ายไปด้วย: เงินเข้า {int} รายการ{v} และข้อความที่อ่านไม่ออก {int2} รายการ กลุ่ม Telegram, QR และชื่อบัญชีเดิมยังใช้ต่อ ค่าธรรมเนียมของเงินที่ย้ายคิดตามอัตราของร้านใหม่',
+      { int: int(data.payments.count), v: sums ? ` (${sums})` : '', int2: int(data.unparsed) });
+    submit.disabled = !data.can_move;
+  };
+  sel.addEventListener('change', () => show().catch(fail));
+  const form = h('form', { class: 'form', novalidate: true },
+    h('p', { class: 'note', text: t('ใช้เมื่อเพิ่มบัญชีผิดร้าน: ย้ายได้เฉพาะบัญชีที่ร้านนี้ยังไม่เคยสร้างคำขอชำระเงิน') }),
+    field(t('ย้ายไปร้าน'), sel), preview,
+    field(t('เหตุผล'), h('textarea', { class: 'inp', name: 'reason', rows: 2, maxlength: 500, required: true })),
+    formMsg(),
+    h('div', { class: 'modal-foot' }, submit));
+  const m = modal({ title: t('ย้ายบัญชี {label} ไปร้านอื่น', { label: a.label }), content: form });
+  onSubmit(form, async (fd) => {
+    const reason = String(fd.get('reason') ?? '').trim();
+    if (reason.length < 3) throw new Error(t('ใส่เหตุผลอย่างน้อย 3 ตัวอักษร'));
+    await api(`/accounts/${a.id}/move`, { method: 'POST', body: { merchant_id: Number(fd.get('merchant_id')), reason } });
+    m.close();
+    toast(t('ย้ายบัญชีไป {name} แล้ว', { name: shops.find((x) => String(x.id) === fd.get('merchant_id'))?.name ?? '' }));
+    reload();
+  });
 }
 
 function renameAccount(ctx, a, reload) {
@@ -4979,10 +5209,30 @@ function teamPage(ctx) {
           u.totp_enabled ? h('button', { class: 'btn sm', type: 'button', on: { click: () => resetTwoFactor(ctx, u, load) } }, t('รีเซ็ต 2FA')) : null)
           : u.id === S.me.user.id ? h('span', { class: 'muted small', text: t('คุณ') }) : null))))));
   });
+  // the superadmin: the platform's people who see this shop, and why
+  const access = isSuper() ? h('div') : null;
   renderShell(ctx, pageFrame({ title: t('พนักงานและสิทธิ์'), en: 'Team', crumb: crumbFor(ctx), actions: addBtn },
     h('p', { class: 'note', text: t('ทุกคนใช้บัญชีของตัวเอง ระบบบันทึกว่าใครทำอะไรในหน้า "บันทึก (log)" ปิดบัญชีเมื่อพนักงานลาออกเพื่อออกจากระบบทุกเครื่องทันที') }),
-    section({ flush: true }, slot)));
+    section({ flush: true }, slot),
+    access ? section({ title: t('ทีมงานแพลตฟอร์มที่เห็นร้านนี้'), en: 'Platform access', flush: true }, access) : null));
   load();
+  if (access) fill(access, async () => [(await api(`${ctx.base}/access`)).data, await loadGroups().catch(() => [])], ([rows, groups]) => accessTable(rows, groups));
+}
+
+/** Who on the platform sees a shop (superadmin): why, and what they can do there. */
+function accessTable(rows, groups) {
+  const groupName = new Map(groups.map((g) => [g.id, g.name]));
+  const why = (r) => (r.via === 'shop' ? t('เลือกร้านนี้') : r.via === 'group' ? t('กลุ่ม {v}', { v: groupName.get(r.group_id) ?? `#${r.group_id}` }) : t('ทุกร้าน'));
+  const does = (r) => [r.opens_shop ? (r.edits_shop ? t('เปิดและแก้ไขในร้าน') : t('เปิดดูในร้าน')) : null,
+    r.reports ? t('ยอดในหน้ารวม') : null, r.logs ? 'log' : null].filter(Boolean).join(' · ') || '—';
+  return h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
+    h('thead', null, h('tr', null, [t('ชื่อ'), t('บทบาท'), t('เห็นเพราะ'), t('ทำได้'), t('สถานะ')].map((label) => h('th', { text: label })))),
+    h('tbody', null, rows.map((r) => h('tr', null,
+      h('td', null, h('div', { text: r.name }), h('div', { class: 'muted small', text: r.email })),
+      h('td', { text: r.superadmin ? 'Superadmin' : staffRoleText({ role: r.role, custom_permissions: null }) }),
+      h('td', { text: why(r) }),
+      h('td', { text: does(r) }),
+      h('td', null, badge(r.status === 'active' ? [t('ใช้งาน'), 'b-ok'] : [t('ปิดใช้งาน@@status'), 'b-err'])))))));
 }
 
 function userDialog(ctx, user, onDone, { role: presetRole = 'viewer' } = {}) {

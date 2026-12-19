@@ -88,6 +88,10 @@ export const config = {
     // HTTP request log retention; the change log (pf_audit) is kept forever
     requestLogDays: int('REQUEST_LOG_DAYS', 180),
   },
+  // the superadmin's shop tools (moving an account, deleting a shop) keep a JSON copy of every row they touch here
+  backups: {
+    dir: path.resolve(ROOT, str('BACKUP_DIR', './data/backups')),
+  },
   alerts: {
     // platform staff chat: payments that need review, unreadable ABA messages, webhook failures
     chatId: str('TG_ALERT_CHAT_ID'),
@@ -135,5 +139,6 @@ export function tableNames(prefix = config.db.tablePrefix) {
     requestLog: `${prefix}pf_request_log`,
     settings: `${prefix}pf_settings`,
     tgOutbox: `${prefix}pf_tg_outbox`,
+    shopGroups: `${prefix}pf_shop_groups`,
   };
 }

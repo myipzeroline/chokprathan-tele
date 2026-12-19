@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   PLATFORM_PERMISSIONS, PLATFORM_ROLES, PLATFORM_MENUS, permissionsOf, resolvePlatformRole, canAssign, isPlatformUser,
-  isPlatformSide, isOwnerLike, resolveRole, staffShopIds, seesShop,
+  isPlatformSide, isOwnerLike, resolveRole, staffShopIds, seesShop, isLimitedStaff,
 } from '../src/rbac.js';
 
 const staff = (role, permissions = null) => ({ role, merchant_id: null, is_superadmin: 0, permissions });
@@ -107,4 +107,18 @@ test('a shop list takes away the menus about every shop and keeps the rest', () 
     'platform.logs.view', 'payments.manage']) assert.equal(listed.has(k), true, k);
   const every = permissionsOf(staff('platform_admin'));
   assert.equal(every.has('platform.unrouted.edit') && every.has('platform.system.view'), true, 'without a list nothing changes');
+});
+
+test("a group's shops add to a staff member's list; groups alone limit too", () => {
+  const both = { ...staff('platform_admin'), merchant_ids: '[3]', group_ids: '[9]', group_shop_ids: [5, 3] };
+  assert.deepEqual(staffShopIds(both), [3, 5]);
+  assert.equal(isLimitedStaff(both), true);
+  assert.equal(seesShop(both, 5), true);
+  // the group's shops not looked up (a user object straight from the table): its explicit list only, never more
+  const groupsOnly = { ...staff('platform_admin'), merchant_ids: null, group_ids: '[9]' };
+  assert.deepEqual(staffShopIds(groupsOnly), []);
+  assert.equal(isLimitedStaff(groupsOnly), true);
+  assert.equal(permissionsOf(groupsOnly).has('platform.system.view'), false);
+  assert.equal(isLimitedStaff(staff('platform_admin')), false);
+  assert.equal(isLimitedStaff({ is_superadmin: 1, merchant_id: null, role: null, group_ids: '[9]' }), false);
 });

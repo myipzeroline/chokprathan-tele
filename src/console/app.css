@@ -161,6 +161,10 @@ select.inp{padding-right:28px}
 .shop-picks{max-height:240px;overflow:auto;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surface)}
 .shop-picks .check{align-items:center}
 .shop-picks .check input{margin-top:0}
+/* the superadmin's shop groups (manage dialog) */
+.group-list{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.group-row{display:flex;gap:8px;align-items:center}
+.group-row .inp{flex:1 1 auto;min-width:0}
 .form{display:grid;gap:14px}
 .form-msg{font-size:13.5px;color:var(--err)}
 .form-msg:empty{display:none}

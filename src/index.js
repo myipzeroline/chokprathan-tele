@@ -25,6 +25,7 @@ import { TransactionAdmin } from './transactions.js';
 import { Maintenance } from './maintenance.js';
 import { FeeTelegram } from './fee-telegram.js';
 import { FxRates } from './fx.js';
+import { ShopAdmin } from './shop-admin.js';
 
 const logger = pino({ level: config.logLevel });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -85,6 +86,8 @@ requestLog.start();
 const txAdmin = new TransactionAdmin({ pool, tables, tzOffsetMinutes: tz, logger });
 const users = new UserService({ pool, tables, vault, settings: config.security, tzOffsetMinutes: tz, logger, audit, issuer: BRAND.name });
 const merchants = new MerchantService({ pool, tables, vault, tzOffsetMinutes: tz, logger, audit, users });
+// the superadmin's account moves and shop deletes, with their backups
+const shopAdmin = new ShopAdmin({ pool, tables, audit, merchants, backupDir: config.backups.dir, logger });
 const apiKeys = new ApiKeyService({ pool, tables, vault, settings: config.security, tzOffsetMinutes: tz, logger, audit });
 const reports = new Reports({ pool, tables, tzOffsetMinutes: tz });
 
@@ -159,7 +162,7 @@ const app = buildApi({
   config, logger,
   pingDb: () => pool.query('SELECT 1'),
   users, merchants, apiKeys, intents, reports, audit, webhook, intentBell, groupCreator, telegramPanel, botInfo, requestLog, txAdmin,
-  feeTelegram,
+  feeTelegram, shopAdmin,
 });
 await app.listen({ host: config.http.host, port: config.http.port });
 intents.start();
