@@ -38,7 +38,7 @@ export class UserService {
     this.pool = pool;
     this.t = tables;
     this.vault = vault;
-    this.s = { sessionIdleMin: 30, sessionMaxHours: 12, ...settings };
+    this.s = { sessionIdleMin: 60, sessionMaxHours: 12, ...settings };
     this.tz = tzOffsetMinutes;
     this.log = logger.child({ mod: 'users' });
     this.audit = audit;

@@ -75,7 +75,7 @@ export const config = {
   },
   security: {
     masterKey: str('MASTER_KEY'), // 32 random bytes, base64 (npm run genkey). Encrypts secrets stored in the DB.
-    sessionIdleMin: int('SESSION_IDLE_MIN', 30),
+    sessionIdleMin: int('SESSION_IDLE_MIN', 60),
     sessionMaxHours: int('SESSION_MAX_HOURS', 12),
     cookieSecure: bool('COOKIE_SECURE', true),
     apiClockSkewSec: int('API_CLOCK_SKEW_SEC', 300),
