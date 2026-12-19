@@ -30,7 +30,10 @@ const AMOUNT_EDGES = { USD: [0, 5, 10, 20, 50, 100, 500, 1000], KHR: [0, 10_000,
 
 export { DayRangeError as ReportError };
 
-/** Read models for the console: overviews, daily reports, transaction lists and CSV export. merchantId null = all. */
+/**
+ * Read models for the console: overviews, daily reports, transaction lists and CSV export. merchantId null = all;
+ * shops (a platform staff member's list of shop ids, null = every shop) keeps the all-shops views to those shops.
+ */
 export class Reports {
   constructor({ pool, tables, tzOffsetMinutes }) {
     this.pool = pool;
@@ -45,12 +48,23 @@ export class Reports {
     return dayRange(f, to ?? today);
   }
 
-  #scope(merchantId, column = 'merchant_id') {
-    return merchantId == null ? { sql: '', params: [] } : { sql: ` AND ${column} = ?`, params: [merchantId] };
+  /** The shop condition: one shop, the shops of a list (none when it is empty), both, or neither (every shop). */
+  #scope(merchantId, column = 'merchant_id', shops = null) {
+    const parts = [];
+    const params = [];
+    if (merchantId != null) {
+      parts.push(`${column} = ?`);
+      params.push(merchantId);
+    }
+    if (shops != null) {
+      parts.push(shops.length ? `${column} IN (${shops.map(() => '?').join(', ')})` : 'FALSE');
+      params.push(...shops);
+    }
+    return { sql: parts.map((p) => ` AND ${p}`).join(''), params };
   }
 
-  async summary(merchantId = null) {
-    const s = this.#scope(merchantId);
+  async summary(merchantId = null, { shops = null } = {}) {
+    const s = this.#scope(merchantId, 'merchant_id', shops);
     const money = await this.pool.query(
       `SELECT currency,
               SUM(received_at >= CURDATE()) AS today_count,
@@ -88,7 +102,8 @@ export class Reports {
       unlinked_today: Number(open.unlinked_today ?? 0),
       flagged_today: Number(open.flagged_today ?? 0),
     };
-    if (merchantId == null) {
+    // money in groups no account owns belongs to no shop: only for those who see every shop
+    if (merchantId == null && shops == null) {
       const [u] = await this.pool.query(
         `SELECT COUNT(*) AS n FROM ${this.t.tx} WHERE merchant_id IS NULL AND received_at >= CURDATE() - INTERVAL 29 DAY`);
       out.unrouted_month = Number(u.n);
@@ -96,9 +111,10 @@ export class Reports {
     return out;
   }
 
-  /** Superadmin: totals per merchant for a date range. */
-  async byMerchant({ from, to }) {
+  /** The platform: totals per merchant for a date range (shops: only those). */
+  async byMerchant({ from, to, shops = null }) {
     const r = this.range(from, to);
+    const s = this.#scope(null, 'm.id', shops);
     const rows = await this.pool.query(
       `SELECT m.id AS merchant_id, m.name, m.code, m.status, x.currency,
               COUNT(x.id) AS count, COALESCE(SUM(x.amount), 0) AS total,
@@ -106,8 +122,9 @@ export class Reports {
               COALESCE(SUM(IF(x.intent_id IS NOT NULL, x.amount, 0)), 0) AS linked_total
          FROM ${this.t.merchants} m
          LEFT JOIN ${this.t.tx} x ON x.merchant_id = m.id AND x.received_at >= ? AND x.received_at < ?
+        WHERE TRUE${s.sql}
         GROUP BY m.id, x.currency ORDER BY m.name, x.currency DESC`,
-      [r.fromTs, r.toTs],
+      [r.fromTs, r.toTs, ...s.params],
     );
     return { range: { from: r.from, to: r.to }, rows: rows.map((x) => ({ ...x, count: Number(x.count), linked_count: Number(x.linked_count) })) };
   }
@@ -125,9 +142,9 @@ export class Reports {
    * A shop's dashboard also lists its bank accounts (`accounts`) and, in each currency, the same money per account
    * with its requests and its latest payment (`money[].accounts`, see #accountRows); the rows add up to the entry.
    */
-  async dashboard({ merchantId = null, from, to, daily: withDaily = true, topShops = merchantId == null, withFees = false }) {
+  async dashboard({ merchantId = null, shops = null, from, to, daily: withDaily = true, topShops = merchantId == null, withFees = false }) {
     const r = this.range(from, to);
-    const s = this.#scope(merchantId);
+    const s = this.#scope(merchantId, 'merchant_id', shops);
     const inRange = `received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL${s.sql}`;
     const args = [r.fromTs, r.toTs, ...s.params];
     const open = needsReview();
@@ -168,7 +185,7 @@ export class Reports {
               SUM(status = 'cancelled') AS cancelled
          FROM ${this.t.intents} WHERE created_at >= ? AND created_at < ?${s.sql}`,
       args,
-    ), withDaily ? series('%Y-%m-%d', 'day', [r.fromTs, r.toTs]) : null, withFees ? this.#feeDays(merchantId) : null, extra]);
+    ), withDaily ? series('%Y-%m-%d', 'day', [r.fromTs, r.toTs]) : null, withFees ? this.#feeDays(merchantId, shops) : null, extra]);
     // a shop: its accounts, and per account and currency the money and requests of the range; the join leaves a
     // payment (or request) whose account is missing or another shop's without one, so those add up in one row.
     // Asked after the queries above, so a dashboard never holds more pool connections at once than those need; only
@@ -220,15 +237,16 @@ export class Reports {
       for (const m of out.money) m.accounts = this.#accountRows(list, groups, reqs, m.currency);
     }
     if (topShops) {
-      const shops = await this.pool.query(
+      const ts = this.#scope(merchantId, 'x.merchant_id', shops);
+      const top = await this.pool.query(
         `SELECT x.merchant_id, m.name, x.currency, COUNT(*) AS count, SUM(x.amount) AS total
            FROM ${this.t.tx} x JOIN ${this.t.merchants} m ON m.id = x.merchant_id
-          WHERE x.received_at >= ? AND x.received_at < ?
+          WHERE x.received_at >= ? AND x.received_at < ?${ts.sql}
           GROUP BY x.merchant_id, x.currency ORDER BY SUM(x.amount) DESC, m.name`,
-        [r.fromTs, r.toTs],
+        [r.fromTs, r.toTs, ...ts.params],
       );
       const kept = new Map();
-      out.top_shops = shops.filter((x) => {
+      out.top_shops = top.filter((x) => {
         const k = (kept.get(x.currency) ?? 0) + 1;
         kept.set(x.currency, k);
         return k <= 5;
@@ -259,9 +277,9 @@ export class Reports {
   }
 
   /** Per day x account x currency. */
-  async daily({ merchantId = null, from, to }) {
+  async daily({ merchantId = null, shops = null, from, to }) {
     const r = this.range(from, to);
-    const s = this.#scope(merchantId, 'x.merchant_id');
+    const s = this.#scope(merchantId, 'x.merchant_id', shops);
     const rows = await this.pool.query(
       `SELECT DATE_FORMAT(x.received_at, '%Y-%m-%d') AS day, x.merchant_id, m.name AS merchant_name, x.account_id,
               a.label AS account_label, x.currency, COUNT(*) AS count, SUM(x.amount) AS total,
@@ -288,8 +306,8 @@ export class Reports {
   }
 
   /** Currencies with received payments or requests in the range (for the currency switch), USD before KHR. */
-  async #currencies(merchantId, r) {
-    const s = this.#scope(merchantId);
+  async #currencies(merchantId, r, shops = null) {
+    const s = this.#scope(merchantId, 'merchant_id', shops);
     const rows = await this.pool.query(
       `SELECT currency FROM ${this.t.tx} WHERE received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL${s.sql}
        UNION SELECT currency FROM ${this.t.intents} WHERE created_at >= ? AND created_at < ?${s.sql}`,
@@ -299,8 +317,8 @@ export class Reports {
   }
 
   /** Received payments by group (or in all when group is null), currency only, shops' payments only (withFees: their fees). */
-  #received(r, { merchantId, currency, group = null, withFees = false }) {
-    const s = this.#scope(merchantId);
+  #received(r, { merchantId, shops = null, currency, group = null, withFees = false }) {
+    const s = this.#scope(merchantId, 'merchant_id', shops);
     return this.pool.query(
       `SELECT ${group ? `${group} AS gid, ` : ''}${RECEIVED_SQL}${withFees ? FEES_SQL : ''} FROM ${this.t.tx}
         WHERE received_at >= ? AND received_at < ? AND merchant_id IS NOT NULL AND currency = ?${s.sql}${group ? ` GROUP BY ${group}` : ''}`,
@@ -309,8 +327,8 @@ export class Reports {
   }
 
   /** Requests created in the range by group (or in all), currency only. */
-  #requested(r, { merchantId, currency, group = null }) {
-    const s = this.#scope(merchantId);
+  #requested(r, { merchantId, shops = null, currency, group = null }) {
+    const s = this.#scope(merchantId, 'merchant_id', shops);
     return this.pool.query(
       `SELECT ${group ? `${group} AS gid, ` : ''}COUNT(*) AS created, SUM(status = 'paid') AS paid FROM ${this.t.intents}
         WHERE created_at >= ? AND created_at < ? AND currency = ?${s.sql}${group ? ` GROUP BY ${group}` : ''}`,
@@ -323,13 +341,13 @@ export class Reports {
    * shop, or per shop with activity on the platform, against the same-length period before. withFees: the
    * platform fees of each part (the superadmin only).
    */
-  async reportDaily({ merchantId = null, from, to, currency = null, withFees = false }) {
+  async reportDaily({ merchantId = null, shops = null, from, to, currency = null, withFees = false }) {
     const r = this.range(from, to);
     const prev = this.#previous(r);
-    const currencies = await this.#currencies(merchantId, r);
+    const currencies = await this.#currencies(merchantId, r, shops);
     const cur = currency ?? currencies[0] ?? 'USD';
     const group = merchantId == null ? 'merchant_id' : 'account_id';
-    const q = { merchantId, currency: cur };
+    const q = { merchantId, shops, currency: cur };
     const [now, before, reqs, [tNow], [tPrev], [tReq]] = await Promise.all([
       this.#received(r, { ...q, group, withFees }), this.#received(prev, { ...q, group }), this.#requested(r, { ...q, group }),
       this.#received(r, { ...q, withFees }), this.#received(prev, q), this.#requested(r, q),
@@ -356,16 +374,16 @@ export class Reports {
    * Monthly report: every day of the month (YYYY-MM, default this month), and the days elapsed for averages.
    * withFees: the platform fees of each part (the superadmin only).
    */
-  async reportMonthly({ merchantId = null, month = null, currency = null, withFees = false }) {
+  async reportMonthly({ merchantId = null, shops = null, month = null, currency = null, withFees = false }) {
     const today = new Date(Date.now() + this.tz * 60_000).toISOString().slice(0, 10);
     const m = month ?? today.slice(0, 7);
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(m)) throw new DayRangeError('เดือนต้องเป็นรูปแบบ YYYY-MM');
     const [y, mo] = m.split('-').map(Number);
     const last = new Date(Date.UTC(y, mo, 0)).getUTCDate();
     const r = dayRange(`${m}-01`, `${m}-${String(last).padStart(2, '0')}`);
-    const currencies = await this.#currencies(merchantId, r);
+    const currencies = await this.#currencies(merchantId, r, shops);
     const cur = currency ?? currencies[0] ?? 'USD';
-    const q = { merchantId, currency: cur };
+    const q = { merchantId, shops, currency: cur };
     const [recv, reqs, [tRecv], [tReq]] = await Promise.all([
       this.#received(r, { ...q, group: "DATE_FORMAT(received_at, '%Y-%m-%d')", withFees }),
       this.#requested(r, { ...q, group: "DATE_FORMAT(created_at, '%Y-%m-%d')" }),
@@ -385,29 +403,27 @@ export class Reports {
 
   /**
    * Statement: received payments with the running total of the period (before and after each one), newest first
-   * on screen (oldestFirst for the CSV). shopId: the platform's shop filter. withOrders: each linked payment's
+   * on screen (oldestFirst for the CSV). shopId: the platform's shop filter (shops: a staff member's list). withOrders: each linked payment's
    * customer ref and request id, which are payment-request data. withFees: each payment's platform fee and the
    * period's fee total (the superadmin only).
    */
   async reportStatement({
-    merchantId = null, shopId = null, accountId = null, from, to, currency = null, page = 1, pageSize = 50, oldestFirst = false, limit = null,
-    withOrders = false, withFees = false,
+    merchantId = null, shopId = null, shops = null, accountId = null, from, to, currency = null, page = 1, pageSize = 50, oldestFirst = false,
+    limit = null, withOrders = false, withFees = false,
   }) {
     const r = this.range(from, to);
     const scopeId = merchantId ?? shopId;
-    const currencies = await this.#currencies(scopeId, r);
+    const currencies = await this.#currencies(scopeId, r, shops);
     const cur = currency ?? currencies[0] ?? 'USD';
     const where = ['x.received_at >= ?', 'x.received_at < ?', 'x.merchant_id IS NOT NULL', 'x.currency = ?'];
     const params = [r.fromTs, r.toTs, cur];
-    if (scopeId != null) {
-      where.push('x.merchant_id = ?');
-      params.push(scopeId);
-    }
     if (accountId) {
       where.push('x.account_id = ?');
       params.push(accountId);
     }
-    const w = where.join(' AND ');
+    const s = this.#scope(scopeId, 'x.merchant_id', shops);
+    const w = `${where.join(' AND ')}${s.sql}`;
+    params.push(...s.params);
     const [{ n, total, fees }] = await this.pool.query(
       `SELECT COUNT(*) AS n, SUM(x.amount) AS total${withFees ? ', SUM(x.fee) AS fees' : ''} FROM ${this.t.tx} x WHERE ${w}`, params);
     const dir = oldestFirst ? 'ASC' : 'DESC';
@@ -461,12 +477,12 @@ export class Reports {
    * Amounts: requests (kind 'requests', by price and outcome) or received payments (kind 'received', by amount and
    * match) grouped by amount: totals, ranges (per currency) and the 20 most frequent amounts.
    */
-  async reportAmounts({ merchantId = null, shopId = null, from, to, currency = null, kind = 'requests' }) {
+  async reportAmounts({ merchantId = null, shopId = null, shops = null, from, to, currency = null, kind = 'requests' }) {
     const r = this.range(from, to);
     const scopeId = merchantId ?? shopId;
-    const currencies = await this.#currencies(scopeId, r);
+    const currencies = await this.#currencies(scopeId, r, shops);
     const cur = currency ?? currencies[0] ?? 'USD';
-    const s = this.#scope(scopeId);
+    const s = this.#scope(scopeId, 'merchant_id', shops);
     const keys = kind === 'received' ? ['matched', 'unmatched', 'review'] : ['paid', 'cancelled', 'expired', 'pending'];
     const groups = kind === 'received'
       ? await this.pool.query(
@@ -540,11 +556,11 @@ export class Reports {
    * Today's fees so far and yesterday's whole day (local days) of all shops or one, for the superadmin's "today"
    * tiles: a function of the currency giving { today: { day, fee }, yesterday: { day, fee } }.
    */
-  async #feeDays(merchantId = null) {
+  async #feeDays(merchantId = null, shops = null) {
     const today = new Date(Date.now() + this.tz * 60_000).toISOString().slice(0, 10);
     const yesterday = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
     const two = this.range(yesterday, today);
-    const s = this.#scope(merchantId);
+    const s = this.#scope(merchantId, 'merchant_id', shops);
     const start = `${today} 00:00:00.000`;
     const rows = await this.pool.query(
       `SELECT currency, SUM(IF(received_at >= ?, fee, 0)) AS today_fee, SUM(IF(received_at < ?, fee, 0)) AS yesterday_fee

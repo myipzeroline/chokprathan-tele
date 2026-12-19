@@ -40,25 +40,33 @@ const SHOP_API_KINDS = ['api', 'webhook_out'];
 const feesHidden = (req) => (req.user?.is_superadmin ? {} : { hiddenActions: ['fee.'], hiddenPaths: ['/admin/api/fees'] });
 
 /**
- * Log viewer endpoints. The superadmin and platform staff with the logs right: every shop, both logs, CSV,
- * chain check. Shop staff: their own shop only; page views of the platform (superadmin and staff) are left
- * out and its changes are shown as platform staff.
+ * Log viewer endpoints. The superadmin and platform staff with the logs right: every shop, both logs, CSV, chain
+ * check. Shop staff: their own shop only. Staff limited to some shops: the rows of those shops only (no platform
+ * rows, no chain check). Shop staff and limited staff do not see the platform's people: their page views are left out
+ * and their changes are shown as platform staff (a limited staff member's own rows aside).
  */
 export function registerLogRoutes(h, { audit, requestLog, users }) {
-  const { route, authed, needPlatform, session, merchantScope, needAny, csv, actor, idParam } = h;
+  const { route, authed, needPlatform, session, merchantScope, needAny, csv, actor, idParam, shopsOf, assertShop, everyShop } = h;
   const canReadLogs = needPlatform('platform.logs.view');
+  // the shop filter of the platform log: only a shop the user sees
+  const shopFilter = async (req) => {
+    if (req.query.merchant_id != null) assertShop(req, req.query.merchant_id);
+  };
 
-  const changeFilters = (req) => ({
-    merchantId: req.query.merchant_id, actorType: req.query.actor_type, actorId: req.query.actor_id, action: req.query.action, from: req.query.from,
-    to: req.query.to, q: req.query.q, beforeId: req.query.before_id, limit: req.query.limit, hiddenActions: feesHidden(req).hiddenActions,
+  /** The platform's own people the viewer does not see by name: none for the superadmin and staff who see every shop. */
+  const hiddenActors = async (req) => (isPlatformSide(req.user) && shopsOf(req) == null
+    ? [] : (await users.platformUserIds()).filter((id) => id !== req.user.id));
+  const changeFilters = async (req) => ({
+    merchantId: req.query.merchant_id, merchantIds: shopsOf(req), actorType: req.query.actor_type, actorId: req.query.actor_id,
+    action: req.query.action, from: req.query.from, to: req.query.to, q: req.query.q, beforeId: req.query.before_id, limit: req.query.limit,
+    hiddenActions: feesHidden(req).hiddenActions, platformActorIds: await hiddenActors(req),
   });
-  const requestFilters = (req) => ({
-    merchantId: req.query.merchant_id, kinds: req.query.kind ? [req.query.kind] : null, actorType: req.query.actor_type, actorId: req.query.actor_id,
-    status: req.query.status, from: req.query.from, to: req.query.to, q: req.query.q, includeBackground: Boolean(req.query.background),
-    beforeId: req.query.before_id, limit: req.query.limit, hiddenPaths: feesHidden(req).hiddenPaths,
+  const requestFilters = async (req) => ({
+    merchantId: req.query.merchant_id, merchantIds: shopsOf(req), kinds: req.query.kind ? [req.query.kind] : null, actorType: req.query.actor_type,
+    actorId: req.query.actor_id, status: req.query.status, from: req.query.from, to: req.query.to, q: req.query.q,
+    includeBackground: Boolean(req.query.background), beforeId: req.query.before_id, limit: req.query.limit, hiddenPaths: feesHidden(req).hiddenPaths,
+    excludeActorIds: await hiddenActors(req),
   });
-  /** The platform side looking at a shop sees everything; shop staff do not see the platform's own people. */
-  const hiddenActors = async (req) => (isPlatformSide(req.user) ? [] : users.platformUserIds());
 
   async function exportAll(list, filters) {
     const rows = [];
@@ -89,21 +97,22 @@ export function registerLogRoutes(h, { audit, requestLog, users }) {
 
   // ---------- platform (superadmin and staff with platform.logs.view) ----------
 
-  route('GET', '/logs/changes', { ...authed(canReadLogs), schema: { querystring: query(changeProps, true) } },
-    async (req) => ({ ok: true, data: await audit.list(changeFilters(req)) }));
+  route('GET', '/logs/changes', { ...authed(canReadLogs, shopFilter), schema: { querystring: query(changeProps, true) } },
+    async (req) => ({ ok: true, data: await audit.list(await changeFilters(req)) }));
 
-  route('GET', '/logs/changes.csv', { ...authed(canReadLogs), schema: { querystring: query(changeProps, true) } },
-    (req, reply) => sendChanges(req, reply, changeFilters(req), null));
+  route('GET', '/logs/changes.csv', { ...authed(canReadLogs, shopFilter), schema: { querystring: query(changeProps, true) } },
+    async (req, reply) => sendChanges(req, reply, await changeFilters(req), null));
 
-  route('GET', '/logs/requests', { ...authed(canReadLogs), schema: { querystring: query(requestProps, true) } }, async (req) => {
+  route('GET', '/logs/requests', { ...authed(canReadLogs, shopFilter), schema: { querystring: query(requestProps, true) } }, async (req) => {
     await requestLog.flush();
-    return { ok: true, data: await requestLog.list(requestFilters(req)) };
+    return { ok: true, data: await requestLog.list(await requestFilters(req)) };
   });
 
-  route('GET', '/logs/requests.csv', { ...authed(canReadLogs), schema: { querystring: query(requestProps, true) } },
-    (req, reply) => sendRequests(req, reply, requestFilters(req), null));
+  route('GET', '/logs/requests.csv', { ...authed(canReadLogs, shopFilter), schema: { querystring: query(requestProps, true) } },
+    async (req, reply) => sendRequests(req, reply, await requestFilters(req), null));
 
-  route('POST', '/logs/verify', authed(canReadLogs), async (req) => {
+  // the whole chain, every shop's rows and the platform's: not for staff limited to some shops
+  route('POST', '/logs/verify', authed(canReadLogs, everyShop), async (req) => {
     const result = await audit.verify();
     await audit.record({
       actor: userActor(actor(req)), merchantId: null, action: result.ok ? 'audit.verified' : 'audit.broken',
@@ -116,9 +125,9 @@ export function registerLogRoutes(h, { audit, requestLog, users }) {
 
   const shopChanges = { preHandler: [session, merchantScope, needAny('audit.view')], schema: { params: idParam('mid'), querystring: query(changeProps, false) } };
   const shopRequests = { preHandler: [session, merchantScope, needAny('audit.view', 'api_logs.view')], schema: { params: idParam('mid'), querystring: query(requestProps, false) } };
-  const shopChangeFilters = async (req) => ({ ...changeFilters(req), merchantId: req.mid, platformActorIds: await hiddenActors(req) });
+  const shopChangeFilters = async (req) => ({ ...(await changeFilters(req)), merchantId: req.mid });
   const shopRequestFilters = async (req) => {
-    const f = { ...requestFilters(req), merchantId: req.mid, excludeActorIds: await hiddenActors(req) };
+    const f = { ...(await requestFilters(req)), merchantId: req.mid };
     if (!can(req.user, 'audit.view')) {
       // developers: their API calls and webhooks only, not what other staff did in the console
       f.kinds = req.query.kind ? (SHOP_API_KINDS.includes(req.query.kind) ? [req.query.kind] : ['none']) : SHOP_API_KINDS;

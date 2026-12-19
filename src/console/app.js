@@ -101,6 +101,9 @@ const isSuper = () => Boolean(S.me?.user?.is_superadmin);
 /** The superadmin or a platform staff member (their menus follow their platform rights). */
 const isPlatformSide = () => Boolean(S.me?.user?.is_superadmin || S.me?.user?.kind === 'platform');
 const can = (perm) => Boolean(S.me?.user?.permissions?.includes(perm));
+/** Platform staff the superadmin limited to some shops (null: every shop). The server keeps every route to them. */
+const myShopIds = () => (S.me?.user?.kind === 'platform' ? S.me.user.merchant_ids ?? null : null);
+const isLimited = () => myShopIds() != null;
 /** A right, or rights joined by "+" that are all needed (a menu entry / page that needs two rights). */
 const allowed = (perm) => perm.split('+').every(can);
 /** A platform menu entry: its right, or the superadmin alone for SUPERADMIN entries. */
@@ -584,7 +587,10 @@ function merchantHome(mid) {
 function home() {
   if (!isPlatformSide()) return merchantHome(S.me.user.merchant_id);
   const first = PLATFORM_NAV.find(([, , perm]) => navAllowed(perm));
-  return first ? first[0] : '/account';
+  if (first) return first[0];
+  // staff with rights inside shops only (no platform menu): the first shop they may open
+  const shop = canOpenShops() ? S.merchants?.[0] : null;
+  return shop ? merchantHome(shop.id) : '/account';
 }
 
 /** Menu entries grouped under their section titles, in the order the sections first appear. */
@@ -691,8 +697,16 @@ function renderShell(ctx, pageEl) {
     h('aside', { class: 'side' }, sideContent(ctx)),
     h('div', { class: 'main' }, top, h('main', { id: 'content' }, pageEl)),
     drawer));
+  if (!ctx.merchant && isLimited() && PLATFORM_NAV.some(([p]) => p === ctx.path)) pageEl.querySelector('.page-head')?.after(shopsNote());
   setTabTitle(pageEl.dataset?.tab, ctx.merchant?.name);
   window.scrollTo(0, 0);
+}
+
+/** Platform pages of staff limited to some shops: totals, lists and logs there cover these shops only. */
+function shopsNote() {
+  const names = (S.merchants ?? []).map((m) => m.name);
+  return h('p', { class: 'callout shops-note', 'data-shops-note': '' },
+    t('คุณเห็นเฉพาะร้านที่ได้รับสิทธิ์ ({int} ร้าน): {v} ยอดรวม รายการ และ log ในหน้านี้นับเฉพาะร้านเหล่านี้', { int: int(names.length), v: names.join(', ') }));
 }
 
 /** A button with a small panel under it; a click elsewhere or Esc closes it. */
@@ -2656,7 +2670,9 @@ function merchantsPage(ctx) {
       fail(err);
     }
   };
-  const addBtn = can('platform.merchants.edit') ? h('button', { class: 'btn primary', type: 'button', on: { click: () => createMerchantDialog(reload) } }, t('เพิ่มร้านค้า')) : null;
+  // a new shop is in nobody's list: staff limited to some shops cannot add one (the server refuses it too)
+  const addBtn = can('platform.merchants.edit') && !isLimited()
+    ? h('button', { class: 'btn primary', type: 'button', on: { click: () => createMerchantDialog(reload) } }, t('เพิ่มร้านค้า')) : null;
   renderShell(ctx, pageFrame({ title: t('ร้านค้า'), en: 'Merchants', actions: addBtn },
     h('div', { class: 'toolbar' },
       searchBox({ value: state.q, placeholder: t('ค้นหาชื่อร้านหรือรหัสร้าน'), onSearch: (q) => { state.q = q; state.page = 1; save(); redraw(); } }),
@@ -2727,6 +2743,14 @@ function staffRoleText(u) {
   return menus.length ? `${roleLabel(u.role)}: ${menus.join(', ')}` : roleLabel(u.role);
 }
 
+/** The shops a staff member sees, for the staff table: "every shop", or up to three names and how many more. */
+function staffShopsText(u, names) {
+  if (u.is_superadmin || u.merchant_ids == null) return h('span', { text: t('ทุกร้าน') });
+  const all = u.merchant_ids.map((id) => names.get(id) ?? `#${id}`);
+  const shown = all.slice(0, 3).join(', ');
+  return h('span', { title: all.join(', '), text: all.length > 3 ? t('{v} และอีก {int} ร้าน', { v: shown, int: int(all.length - 3) }) : shown });
+}
+
 const USER_FILTERS = [['', tk('ทั้งหมด')], ['active', tk('ใช้งาน')], ['disabled', tk('ปิดใช้งาน@@status')]];
 
 async function usersPage(ctx) {
@@ -2740,7 +2764,7 @@ async function usersPage(ctx) {
   const editShopUsers = can('platform.users.edit');
   const addBtn = editShopUsers || isSuper() ? h('button', { class: 'btn primary', type: 'button', on: { click: () => addUserDialog(reload).catch(fail) } }, t('เพิ่มผู้ใช้')) : null;
   renderShell(ctx, pageFrame({ title: t('ผู้ใช้ทั้งหมด'), en: 'Users', actions: addBtn },
-    h('p', { class: 'note', text: t('ทีมงานแพลตฟอร์มเห็นเฉพาะเมนูที่ได้รับสิทธิ์และต้องใช้ 2FA ทุกการกระทำถูกบันทึกใน log') }),
+    h('p', { class: 'note', text: t('ทีมงานแพลตฟอร์มเห็นเฉพาะเมนูและร้านที่ได้รับสิทธิ์ และต้องใช้ 2FA ทุกการกระทำถูกบันทึกใน log') }),
     h('div', { class: 'toolbar' },
       searchBox({ value: state.q, placeholder: t('ค้นหาชื่อ อีเมล หรือร้านค้า'), onSearch: (q) => { state.q = q; state.page = 1; save(); redraw(); } }),
       filterChips(USER_FILTERS.map(([k, label]) => [k, t(label)]), state.status, (k) => { state.status = k; state.page = 1; save(); redraw(); })),
@@ -2762,7 +2786,7 @@ async function usersPage(ctx) {
     if (u.is_superadmin) return h('span', { class: 'muted small', text: u.id === S.me.user.id ? t('คุณ') : '' });
     if (!isSuper()) return null;
     return h('div', { class: 'actions' },
-      h('button', { class: 'btn sm', type: 'button', on: { click: () => platformUserDialog(u, reload) } }, t('แก้ไข')),
+      h('button', { class: 'btn sm', type: 'button', on: { click: () => platformUserDialog(u, reload).catch(fail) } }, t('แก้ไข')),
       h('button', {
         class: 'btn sm', type: 'button',
         on: {
@@ -2816,9 +2840,11 @@ async function usersPage(ctx) {
     // shop staff can run long: they get pages; the platform team is a handful of people
     const shopPage = localPage(shop, { state, save, redraw });
     return h('div', { class: 'stack' },
-      section({ title: t('ทีมงานแพลตฟอร์ม'), flush: true }, !staff.length ? none() : table([t('ชื่อ'), t('บทบาท'), '2FA', t('สถานะ'), t('เข้าระบบล่าสุด'), ''], staff.map((u) => h('tr', null,
+      // staff limited to some shops get the people of those shops only, not the platform team
+      isLimited() ? null : section({ title: t('ทีมงานแพลตฟอร์ม'), flush: true }, !staff.length ? none() : table([t('ชื่อ'), t('บทบาท'), t('ร้านที่เห็น'), '2FA', t('สถานะ'), t('เข้าระบบล่าสุด'), ''], staff.map((u) => h('tr', null,
         h('td', null, h('div', { text: u.name }), h('div', { class: 'muted small', text: u.email })),
         h('td', { text: staffRoleText(u) }),
+        h('td', null, staffShopsText(u, names)),
         h('td', null, badge(u.totp_enabled ? [t('เปิด'), 'b-ok'] : [t('ยังไม่ตั้ง'), 'b-wait'])),
         h('td', null, statusBadge(u)),
         h('td', { class: 'nowrap', text: whenFull(u.last_login_at) }),
@@ -2852,10 +2878,19 @@ function platformRoleFields(initialRole = 'platform_finance', initialPerms = [])
     boxes.set(key, b);
     return b;
   };
-  const rows = meta.menus.map((mn) => h('tr', null,
-    h('td', { text: t(mn.label) }),
-    h('td', { class: 'c' }, box(mn.view)),
-    h('td', { class: 'c' }, mn.edit ? box(mn.edit) : h('span', { class: 'muted', text: '—' }))));
+  // menus about every shop: marked while the shop field says "chosen shops" (those rights do not apply then)
+  const allShops = new Set(meta.all_shops ?? []);
+  const offRows = [];
+  const rows = meta.menus.map((mn) => {
+    const off = allShops.has(mn.view) || (mn.edit && allShops.has(mn.edit))
+      ? h('span', { class: 'off-hint small muted', hidden: true, text: t('ใช้ไม่ได้เมื่อเห็นเฉพาะบางร้าน') }) : null;
+    const tr = h('tr', null,
+      h('td', null, h('span', { text: t(mn.label) }), off),
+      h('td', { class: 'c' }, box(mn.view)),
+      h('td', { class: 'c' }, mn.edit ? box(mn.edit) : h('span', { class: 'muted', text: '—' })));
+    if (off) offRows.push({ tr, off });
+    return tr;
+  });
   const checked = () => [...boxes].filter(([, b]) => b.checked).map(([k]) => k);
   const setTo = (keys) => {
     for (const [k, b] of boxes) b.checked = keys.includes(k);
@@ -2889,6 +2924,59 @@ function platformRoleFields(initialRole = 'platform_finance', initialPerms = [])
         h('tbody', null, rows))),
     ],
     value: () => (select.value === 'platform_custom' ? { role: 'platform_custom', permissions: checked() } : { role: select.value }),
+    /** The shop field chose "chosen shops" (true) or every shop (false). */
+    setLimited: (on) => {
+      for (const { tr, off } of offRows) {
+        tr.classList.toggle('is-off', on);
+        off.hidden = !on;
+      }
+    },
+  };
+}
+
+/**
+ * Which shops a staff member sees: every shop (also those added later), or the ones ticked. value() → null | [ids];
+ * none ticked is refused here as on the server.
+ */
+function shopScopeFields(merchants, initial = null, { onChange = () => {} } = {}) {
+  const every = h('input', { type: 'radio', name: 'shop_scope', value: 'all', checked: initial == null });
+  const some = h('input', { type: 'radio', name: 'shop_scope', value: 'some', checked: initial != null });
+  const chosen = new Set(initial ?? []);
+  const picks = merchants.map((m) => {
+    const box = h('input', { type: 'checkbox', value: m.id, checked: chosen.has(m.id), 'aria-label': m.name });
+    return {
+      m, box,
+      row: h('label', { class: 'check' }, box, h('span', null, m.name, ' ', h('span', { class: 'mono small muted', text: m.code })),
+        m.status === 'active' ? null : badge([t('ระงับ@@status'), 'b-err'])),
+    };
+  });
+  const filter = merchants.length > 8 ? h('input', { class: 'inp', type: 'search', placeholder: t('ค้นหาชื่อร้านหรือรหัสร้าน'), 'aria-label': t('ค้นหาร้าน') }) : null;
+  filter?.addEventListener('input', () => {
+    for (const x of picks) x.row.hidden = !matches(filter.value.trim(), x.m.name, x.m.code);
+  });
+  const picker = h('div', { class: 'stack shop-picker', hidden: initial == null },
+    filter,
+    h('div', { class: 'checks shop-picks' }, picks.map((x) => x.row)),
+    h('p', { class: 'note', text: t('คนที่เห็นเฉพาะบางร้าน: หน้าภาพรวม รายงานรวม ผู้ใช้ และ log จะนับเฉพาะร้านที่เลือก ไม่เห็นเงินเข้าที่ยังไม่ระบุร้านและสถานะระบบ และเพิ่มร้านใหม่ไม่ได้ (ร้านใหม่ต้องมาติ๊กเพิ่มที่นี่)') }));
+  const sync = () => {
+    picker.hidden = !some.checked;
+    onChange(some.checked);
+  };
+  every.addEventListener('change', sync);
+  some.addEventListener('change', sync);
+  sync();
+  return {
+    el: h('div', { class: 'field shop-scope', role: 'radiogroup', 'aria-label': t('ร้านที่เห็น') },
+      h('span', { text: t('ร้านที่เห็น') }),
+      h('label', { class: 'check' }, every, h('span', { text: t('ทุกร้าน (รวมร้านที่เพิ่มภายหลัง)') })),
+      h('label', { class: 'check' }, some, h('span', { text: t('เฉพาะร้านที่เลือก') })),
+      picker),
+    value: () => {
+      if (every.checked) return null;
+      const ids = picks.filter((x) => x.box.checked).map((x) => x.m.id);
+      if (!ids.length) throw new Error(t('เลือกอย่างน้อย 1 ร้าน หรือให้เห็นทุกร้าน'));
+      return ids;
+    },
   };
 }
 
@@ -2901,8 +2989,9 @@ async function addUserDialog(onDone) {
     merchants.map((m) => h('option', { value: m.id, text: `${m.name} (${m.code})` })));
   const shopRole = roleFields('viewer', []);
   const staffRole = isSuper() ? platformRoleFields('platform_finance', []) : null;
+  const staffShops = isSuper() ? shopScopeFields(merchants, null, { onChange: (on) => staffRole.setLimited(on) }) : null;
   const shopPart = h('div', { class: 'stack' }, field(t('ร้าน'), shopSel), shopRole.el);
-  const staffPart = staffRole ? h('div', { class: 'stack', hidden: true }, staffRole.el,
+  const staffPart = staffRole ? h('div', { class: 'stack', hidden: true }, staffRole.el, staffShops.el,
     h('p', { class: 'note', text: t('ทีมงานแพลตฟอร์มต้องตั้ง 2FA ตอนเข้าระบบครั้งแรก') })) : null;
   kind?.addEventListener('change', () => {
     shopPart.hidden = kind.value === 'platform';
@@ -2921,7 +3010,7 @@ async function addUserDialog(onDone) {
     const platform = kind?.value === 'platform';
     let r;
     if (platform) {
-      r = await api('/platform-users', { method: 'POST', body: { ...who, ...staffRole.value() } });
+      r = await api('/platform-users', { method: 'POST', body: { ...who, ...staffRole.value(), merchant_ids: staffShops.value() } });
     } else {
       if (!fd.get('merchant_id')) throw new Error(t('เลือกร้านที่จะเพิ่มพนักงาน'));
       const body = { ...who, role: fd.get('role') };
@@ -2940,12 +3029,14 @@ async function addUserDialog(onDone) {
   });
 }
 
-function platformUserDialog(u, onDone) {
+async function platformUserDialog(u, onDone) {
   const roleUi = platformRoleFields(u.role, u.custom_permissions ?? []);
+  const shopsUi = shopScopeFields(await loadMerchants(), u.merchant_ids ?? null, { onChange: (on) => roleUi.setLimited(on) });
   const form = h('form', { class: 'form', novalidate: true },
-    field(t('อีเมล'), input({ name: 'email', type: 'email', required: true, value: u.email }), t('เปลี่ยนอีเมล สิทธิ์ หรือสถานะแล้ว ผู้ใช้ต้องเข้าระบบใหม่')),
+    field(t('อีเมล'), input({ name: 'email', type: 'email', required: true, value: u.email }), t('เปลี่ยนอีเมล สิทธิ์ ร้านที่เห็น หรือสถานะแล้ว ผู้ใช้ต้องเข้าระบบใหม่')),
     field(t('ชื่อ'), input({ name: 'name', required: true, maxlength: 150, value: u.name })),
     roleUi.el,
+    shopsUi.el,
     field(t('สถานะ'), h('select', { class: 'inp', name: 'status' },
       h('option', { value: 'active', text: t('ใช้งาน'), selected: u.status === 'active' }),
       h('option', { value: 'disabled', text: t('ปิดใช้งาน (ออกจากระบบทุกเครื่องทันที)'), selected: u.status !== 'active' }))),
@@ -2964,6 +3055,8 @@ function platformUserDialog(u, onDone) {
       body.role = rv.role;
       if (rv.permissions) body.permissions = rv.permissions;
     }
+    const shops = shopsUi.value();
+    if (JSON.stringify(shops) !== JSON.stringify(u.merchant_ids ?? null)) body.merchant_ids = shops; // both sorted by id
     if (fd.get('status') !== u.status) body.status = fd.get('status');
     if (Object.keys(body).length) await api(`/platform-users/${u.id}`, { method: 'PATCH', body });
     m.close();
@@ -3221,8 +3314,8 @@ function logsPage(ctx, mid) {
     tabs.append(h('button', { class: 'tab', type: 'button', role: 'tab', 'data-tab': key, 'aria-selected': String(tab === key), on: { click: () => showTab(key) } }, label));
   }
 
-  // integrity of the change log (superadmin)
-  const chain = mid ? null : h('div', { class: 'chain' });
+  // integrity of the change log (the whole chain: not for staff limited to some shops)
+  const chain = mid || isLimited() ? null : h('div', { class: 'chain' });
   if (chain) {
     const status = h('span', { class: 'muted', text: t('ตรวจว่ามีใครแก้หรือลบ log หรือไม่: ระบบตรวจเองทุกวัน หรือกดตรวจตอนนี้') });
     const btn = h('button', { class: 'btn sm', type: 'button' }, t('ตรวจตอนนี้'));

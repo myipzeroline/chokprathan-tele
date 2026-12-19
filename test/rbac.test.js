@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   PLATFORM_PERMISSIONS, PLATFORM_ROLES, PLATFORM_MENUS, permissionsOf, resolvePlatformRole, canAssign, isPlatformUser,
-  isPlatformSide, isOwnerLike, resolveRole,
+  isPlatformSide, isOwnerLike, resolveRole, staffShopIds, seesShop,
 } from '../src/rbac.js';
 
 const staff = (role, permissions = null) => ({ role, merchant_id: null, is_superadmin: 0, permissions });
@@ -74,4 +74,37 @@ test('built-in object names are not roles', () => {
     assert.equal(permissionsOf({ role: name, merchant_id: 3, is_superadmin: 0 }).size, 0, name);
     assert.equal(canAssign({ role: 'owner', merchant_id: 3, is_superadmin: 0 }, name, null), false, name);
   }
+});
+
+test('a staff member with a shop list sees those shops only; a broken list opens none', () => {
+  const every = staff('platform_admin');
+  const listed = { ...staff('platform_admin'), merchant_ids: '[3,7]' };
+  assert.equal(staffShopIds(every), null);
+  assert.deepEqual(staffShopIds(listed), [3, 7]);
+  assert.equal(seesShop(every, 4), true);
+  assert.equal(seesShop(listed, 3), true);
+  assert.equal(seesShop(listed, 7), true);
+  assert.equal(seesShop(listed, 4), false);
+  // what cannot be read as shop ids never widens the list
+  assert.deepEqual(staffShopIds({ ...staff('platform_admin'), merchant_ids: 'not json' }), []);
+  assert.deepEqual(staffShopIds({ ...staff('platform_admin'), merchant_ids: '{"3":true}' }), []);
+  assert.deepEqual(staffShopIds({ ...staff('platform_admin'), merchant_ids: '[3,"7",-1,2.5,0]' }), [3]);
+  assert.equal(seesShop({ ...staff('platform_admin'), merchant_ids: 'not json' }, 3), false);
+  // the superadmin always sees every shop, a shop's own user only that shop, whatever the column holds
+  const root = { is_superadmin: 1, merchant_id: null, role: null, merchant_ids: '[3]' };
+  assert.equal(staffShopIds(root), null);
+  assert.equal(seesShop(root, 4), true);
+  const owner = { is_superadmin: 0, merchant_id: 5, role: 'owner', merchant_ids: '[3]' };
+  assert.equal(seesShop(owner, 5), true);
+  assert.equal(seesShop(owner, 3), false);
+  assert.equal(seesShop(null, 3), false);
+});
+
+test('a shop list takes away the menus about every shop and keeps the rest', () => {
+  const listed = permissionsOf({ ...staff('platform_admin'), merchant_ids: '[3]' });
+  for (const k of ['platform.unrouted.view', 'platform.unrouted.edit', 'platform.system.view']) assert.equal(listed.has(k), false, k);
+  for (const k of ['platform.overview.view', 'platform.reports.view', 'platform.merchants.edit', 'platform.shops.edit', 'platform.users.edit',
+    'platform.logs.view', 'payments.manage']) assert.equal(listed.has(k), true, k);
+  const every = permissionsOf(staff('platform_admin'));
+  assert.equal(every.has('platform.unrouted.edit') && every.has('platform.system.view'), true, 'without a list nothing changes');
 });

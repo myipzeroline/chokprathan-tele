@@ -53,6 +53,7 @@ export function schemaStatements(t) {
       merchant_id   BIGINT UNSIGNED NULL,
       role          VARCHAR(20) CHARACTER SET ascii NULL COMMENT 'shop: owner | manager | developer | viewer | custom; platform staff: platform_admin | platform_support | platform_finance | platform_custom',
       permissions   TEXT NULL COMMENT 'JSON array when role = custom or platform_custom',
+      merchant_ids  TEXT NULL COMMENT 'platform staff: JSON array of the only shops they may see; NULL = every shop',
       status        VARCHAR(12) CHARACTER SET ascii NOT NULL DEFAULT 'active' COMMENT 'active | disabled',
       must_change_password TINYINT(1) NOT NULL DEFAULT 0,
       totp_secret_enc VARCHAR(400) NULL,
@@ -356,6 +357,9 @@ export function upgradeStatements(t) {
        ADD COLUMN IF NOT EXISTS bank VARCHAR(10) CHARACTER SET ascii NOT NULL DEFAULT 'ABA' COMMENT 'bank whose Telegram bot sent it: ABA | WOORI' AFTER account_id`,
     `ALTER TABLE ${t.intents}
        ADD COLUMN IF NOT EXISTS bank VARCHAR(10) CHARACTER SET ascii NOT NULL DEFAULT 'ABA' COMMENT 'bank of its account: ABA | WOORI' AFTER account_id`,
+    // platform staff the superadmin limits to some shops (everyone before sees every shop: NULL)
+    `ALTER TABLE ${t.users}
+       ADD COLUMN IF NOT EXISTS merchant_ids TEXT NULL COMMENT 'platform staff: JSON array of the only shops they may see; NULL = every shop' AFTER permissions`,
   ];
 }
 

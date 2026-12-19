@@ -2,7 +2,8 @@ import QRCode from 'qrcode';
 import { bankName } from './banks.js';
 import { bankLogoPaths } from './bank-logos.js';
 import {
-  can, MERCHANT_PERMISSIONS, ROLES, PLATFORM_PERMISSIONS, PLATFORM_MENUS, PLATFORM_ROLES, isPlatformUser, isPlatformSide,
+  can, MERCHANT_PERMISSIONS, ROLES, PLATFORM_PERMISSIONS, PLATFORM_MENUS, PLATFORM_ROLES, ALL_SHOPS_PERMISSIONS, isPlatformUser, isPlatformSide,
+  staffShopIds, seesShop,
 } from './rbac.js';
 import { safeEqual, otpauthUri } from './security.js';
 import { Reports } from './reports.js';
@@ -104,12 +105,30 @@ export function registerConsoleApi(app, deps) {
   const platformSide = async (req) => {
     if (!isPlatformSide(req.user)) throw new ConsoleError(403, 'forbidden', 'ไม่มีสิทธิ์ทำรายการนี้');
   };
+  /**
+   * The shops a platform request may see: null = every shop, else the staff member's list. Lists, reports, exports
+   * and logs of every shop keep to it.
+   */
+  const shopsOf = (req) => staffShopIds(req.user);
+  /** A shop a platform route names (in its path or a filter) must be one the user sees; to anyone else it does not exist. */
+  const assertShop = (req, merchantId) => {
+    if (!seesShop(req.user, merchantId)) throw new ConsoleError(404, 'not_found', 'ไม่พบร้านค้า');
+  };
+  const shopParam = async (req) => assertShop(req, req.params.id);
+  /** Routes about every shop at once (money of no shop yet, the bot all shops share, a new shop): never for a list. */
+  const everyShop = async (req) => {
+    if (shopsOf(req) != null) throw new ConsoleError(403, 'forbidden', 'ทำได้เฉพาะผู้ที่เห็นทุกร้าน');
+  };
   const SHOP_ACCESS = ['platform.shops.view', 'platform.shops.edit', 'platform.users.view', 'platform.users.edit'];
-  /** /m/:mid/... : superadmin and platform staff with shop rights = any merchant, everyone else = only their own. */
+  /**
+   * /m/:mid/... : the superadmin = any merchant; platform staff with shop rights = any merchant, or only those of their
+   * list; everyone else = only their own.
+   */
   const merchantScope = async (req) => {
     const mid = Number(req.params.mid);
     const staffMayOpen = isPlatformUser(req.user) && SHOP_ACCESS.some((k) => can(req.user, k));
-    if (!req.user.is_superadmin && !staffMayOpen && req.user.merchant_id !== mid) throw new ConsoleError(404, 'not_found', 'ไม่พบข้อมูล');
+    const mayOpen = req.user.is_superadmin || (staffMayOpen ? seesShop(req.user, mid) : req.user.merchant_id === mid);
+    if (!mayOpen) throw new ConsoleError(404, 'not_found', 'ไม่พบข้อมูล');
     if (!(await merchants.getRow(mid))) throw new ConsoleError(404, 'not_found', 'ไม่พบร้านค้า');
     req.mid = mid;
     annotateRequest({ merchantId: mid });
@@ -239,7 +258,9 @@ export function registerConsoleApi(app, deps) {
     ok: true,
     permissions: MERCHANT_PERMISSIONS,
     roles: Object.fromEntries(Object.entries(ROLES).map(([k, v]) => [k, v])),
-    platform: isPlatformSide(req.user) ? { permissions: PLATFORM_PERMISSIONS, menus: PLATFORM_MENUS, roles: PLATFORM_ROLES } : undefined,
+    // all_shops: the platform rights staff limited to some shops never hold (the staff dialogs mark them)
+    platform: isPlatformSide(req.user)
+      ? { permissions: PLATFORM_PERMISSIONS, menus: PLATFORM_MENUS, roles: PLATFORM_ROLES, all_shops: ALL_SHOPS_PERMISSIONS } : undefined,
   }));
 
   // ---------- platform staff (only the superadmin manages them) ----------
@@ -250,6 +271,8 @@ export function registerConsoleApi(app, deps) {
     properties: {
       email: { type: 'string', maxLength: 254 }, name: { type: 'string', maxLength: 150 }, role: { type: 'string', maxLength: 40 },
       permissions: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 60 } }, status: { type: 'string', enum: ['active', 'disabled'] },
+      // the only shops the person may see; null = every shop (also those added later)
+      merchant_ids: { type: ['array', 'null'], maxItems: 1000, items: { type: 'integer', minimum: 1 } },
     },
   };
   const staffTarget = async (id) => {
@@ -278,18 +301,22 @@ export function registerConsoleApi(app, deps) {
 
   // ---------- platform (superadmin and staff, each route by its platform right) ----------
 
-  route('GET', '/global/summary', authed(needPlatform('platform.overview.view')), async () => ({ ok: true, data: await reports.summary(null) }));
+  route('GET', '/global/summary', authed(needPlatform('platform.overview.view')), async (req) => ({
+    ok: true, data: await reports.summary(null, { shops: shopsOf(req) }),
+  }));
 
+  // named fields only: nothing else of the query string reaches the report
+  const byMerchantArgs = (req) => ({ from: req.query.from, to: req.query.to, shops: shopsOf(req) });
   route('GET', '/global/report', {
     ...authed(needPlatform('platform.reports.view')),
     schema: { querystring: { type: 'object', properties: { from: day, to: day } } },
-  }, async (req) => ({ ok: true, ...(await reports.byMerchant(req.query)) }));
+  }, async (req) => ({ ok: true, ...(await reports.byMerchant(byMerchantArgs(req))) }));
 
   route('GET', '/global/report.csv', {
     ...authed(needPlatform('platform.reports.view')),
     schema: { querystring: { type: 'object', properties: { from: day, to: day } } },
   }, async (req, reply) => {
-    const r = await reports.byMerchant(req.query);
+    const r = await reports.byMerchant(byMerchantArgs(req));
     await audit.record({ actor: userActor(actor(req)), action: 'report.export_global', ip: req.ip, details: r.range });
     return csv(reply, `report-all-${r.range.from}_${r.range.to}.csv`, Reports.csv(r.rows, [
       ['code', 'merchant code'], ['name', 'merchant'], ['currency', 'currency'], ['count', 'payments'], ['total', 'total'],
@@ -304,7 +331,8 @@ export function registerConsoleApi(app, deps) {
     ok: true,
     // per-shop totals are the all-shops report
     ...(await reports.dashboard({
-      merchantId: null, from: req.query.from, to: req.query.to, topShops: can(req.user, 'platform.reports.view'), withFees: seesFees(req),
+      merchantId: null, shops: shopsOf(req), from: req.query.from, to: req.query.to, topShops: can(req.user, 'platform.reports.view'),
+      withFees: seesFees(req),
     })),
   }));
 
@@ -312,10 +340,10 @@ export function registerConsoleApi(app, deps) {
   route('GET', '/global/daily', {
     ...authed(needPlatform('platform.reports.view')),
     schema: { querystring: { type: 'object', properties: { from: day, to: day } } },
-  }, async (req) => ({ ok: true, ...(await reports.daily({ merchantId: null, from: req.query.from, to: req.query.to })) }));
+  }, async (req) => ({ ok: true, ...(await reports.daily({ merchantId: null, shops: shopsOf(req), from: req.query.from, to: req.query.to })) }));
 
   route('GET', '/merchants', authed(platformSide), async (req) => {
-    const list = await merchants.list();
+    const list = (await merchants.list()).filter((m) => seesShop(req.user, m.id));
     if (seesFees(req)) {
       // the superadmin: each shop's own fee rate (null = the platform default) and the rate it pays
       const [rates, defaultRate] = await Promise.all([merchants.feeRates(), merchants.feeDefault()]);
@@ -331,8 +359,9 @@ export function registerConsoleApi(app, deps) {
     return { ok: true, data: list.map(({ id, code, name, status }) => ({ id, code, name, status })) };
   });
 
+  // a new shop is in nobody's list: staff limited to some shops cannot add one
   route('POST', '/merchants', {
-    ...authed(needPlatform('platform.merchants.edit')),
+    ...authed(needPlatform('platform.merchants.edit'), everyShop),
     schema: {
       body: {
         type: 'object',
@@ -347,12 +376,12 @@ export function registerConsoleApi(app, deps) {
   });
 
   route('PATCH', '/merchants/:id', {
-    ...authed(needPlatform('platform.merchants.edit')),
+    ...authed(needPlatform('platform.merchants.edit'), shopParam),
     schema: { params: idParam('id'), body: { type: 'object', properties: { name: { type: 'string' }, status: { type: 'string', enum: ['active', 'suspended'] } } } },
   }, async (req) => ({ ok: true, data: await merchants.update(req.params.id, req.body, actor(req), req.ip) }));
 
   route('POST', '/merchants/:id/owner', {
-    ...authed(needPlatform('platform.merchants.edit')),
+    ...authed(needPlatform('platform.merchants.edit'), shopParam),
     schema: {
       params: idParam('id'),
       body: {
@@ -367,17 +396,22 @@ export function registerConsoleApi(app, deps) {
 
   // where a payment can go: for whoever may move payments (no Telegram or ABA details)
   route('GET', '/merchants/:id/accounts', {
-    ...authed(needPlatform('platform.unrouted.edit', 'platform.shops.view')),
+    ...authed(needPlatform('platform.unrouted.edit', 'platform.shops.view'), shopParam),
     schema: { params: idParam('id') },
   }, async (req) => ({
     ok: true,
     data: (await merchants.listAccounts(req.params.id)).map(({ id, bank, label, khqr_name, status }) => ({ id, bank, label, khqr_name, status })),
   }));
 
-  route('GET', '/users', authed(needPlatform('platform.users.view')), async () => ({ ok: true, data: await users.listUsers(null) }));
+  route('GET', '/users', authed(needPlatform('platform.users.view')), async (req) => {
+    const list = await users.listUsers(null);
+    const shops = shopsOf(req);
+    // staff limited to some shops: the people of those shops, not the platform team
+    return { ok: true, data: shops == null ? list : list.filter((u) => u.kind === 'shop' && shops.includes(u.merchant_id)) };
+  });
 
   route('GET', '/unrouted', {
-    ...authed(needPlatform('platform.unrouted.view')),
+    ...authed(needPlatform('platform.unrouted.view'), everyShop),
     schema: { querystring: { type: 'object', properties: paging } },
   }, async (req) => {
     const { rows, total } = await reports.transactionPage({ unrouted: true, q: req.query.q, page: req.query.page, pageSize: req.query.page_size });
@@ -395,7 +429,7 @@ export function registerConsoleApi(app, deps) {
     for (const [id, c] of stats) if (!known.has(id) && (c.pending || c.last_error)) rows.push({ chat_id: id, unknown: true, notices: c });
     return rows;
   };
-  route('GET', '/system', authed(needPlatform('platform.system.view')), async () => {
+  route('GET', '/system', authed(needPlatform('platform.system.view'), everyShop), async () => {
     const telegram = telegramPanel ? await telegramPanel.status() : { enabled: false };
     if (telegram.enabled) telegram.groups = await telegramGroups(telegram);
     return {
@@ -617,34 +651,38 @@ export function registerConsoleApi(app, deps) {
   route('GET', '/m/:mid/reports/amounts', scoped('reports.view', { schema: { params: idParam('mid'), querystring: qs(amountsQ) } }),
     async (req) => ({ ok: true, ...(await reports.reportAmounts({ merchantId: req.mid, ...amountArgs(req) })) }));
 
-  // platform (every shop; statement and amounts can narrow to one)
+  // platform (every shop, or a staff member's list; statement and amounts can narrow to one of them)
   const platformReports = (extra = {}) => ({ ...authed(needPlatform('platform.reports.view')), ...extra });
+  const platformShop = (req) => {
+    if (req.query.merchant_id != null) assertShop(req, req.query.merchant_id);
+    return { shopId: req.query.merchant_id, shops: shopsOf(req) };
+  };
   route('GET', '/global/reports/daily', platformReports({ schema: { querystring: qs(rangeQ) } }),
-    async (req) => ({ ok: true, ...(await reports.reportDaily({ merchantId: null, ...dailyArgs(req) })) }));
+    async (req) => ({ ok: true, ...(await reports.reportDaily({ merchantId: null, shops: shopsOf(req), ...dailyArgs(req) })) }));
   route('GET', '/global/reports/daily.csv', platformReports({ schema: { querystring: qs(rangeQ) } }), async (req, reply) => {
-    const d = await reports.reportDaily({ merchantId: null, ...dailyArgs(req) });
+    const d = await reports.reportDaily({ merchantId: null, shops: shopsOf(req), ...dailyArgs(req) });
     await exported(req, 'daily', d.range, true);
     return csv(reply, `daily-all-${d.range.from}-${d.range.to}.csv`, dailyCsv(d));
   });
   route('GET', '/global/reports/monthly', platformReports({ schema: { querystring: qs(monthQ) } }),
-    async (req) => ({ ok: true, ...(await reports.reportMonthly({ merchantId: null, ...monthlyArgs(req) })) }));
+    async (req) => ({ ok: true, ...(await reports.reportMonthly({ merchantId: null, shops: shopsOf(req), ...monthlyArgs(req) })) }));
   route('GET', '/global/reports/monthly.csv', platformReports({ schema: { querystring: qs(monthQ) } }), async (req, reply) => {
-    const d = await reports.reportMonthly({ merchantId: null, ...monthlyArgs(req) });
+    const d = await reports.reportMonthly({ merchantId: null, shops: shopsOf(req), ...monthlyArgs(req) });
     await exported(req, 'monthly', d.range, true);
     return csv(reply, `monthly-all-${d.month}.csv`, monthlyCsv(d));
   });
   route('GET', '/global/reports/statement', platformReports({ schema: { querystring: qs({ ...statementQ, ...shopFilter }) } }), async (req) => {
-    const { rows, ...d } = await reports.reportStatement({ shopId: req.query.merchant_id, ...statementArgs(req) });
+    const { rows, ...d } = await reports.reportStatement({ ...platformShop(req), ...statementArgs(req) });
     return { ok: true, ...d, data: rows, page: req.query.page, page_size: req.query.page_size };
   });
   route('GET', '/global/reports/statement.csv', platformReports({ schema: { querystring: qs({ ...statementQ, ...shopFilter }) } }), async (req, reply) => {
-    const body = await reports.statementCsv({ shopId: req.query.merchant_id, ...statementArgs(req), withShop: true });
+    const body = await reports.statementCsv({ ...platformShop(req), ...statementArgs(req), withShop: true });
     const { from, to } = reports.range(req.query.from, req.query.to);
     await exported(req, 'statement', { from, to }, true);
     return csv(reply, `statement-all-${from}-${to}.csv`, body);
   });
   route('GET', '/global/reports/amounts', platformReports({ schema: { querystring: qs({ ...amountsQ, ...shopFilter }) } }),
-    async (req) => ({ ok: true, ...(await reports.reportAmounts({ shopId: req.query.merchant_id, ...amountArgs(req) })) }));
+    async (req) => ({ ok: true, ...(await reports.reportAmounts({ ...platformShop(req), ...amountArgs(req) })) }));
 
   // ---------- platform fees: the superadmin only (its fee.* log rows and /fees requests are hidden from everyone else) ----------
 
@@ -975,7 +1013,7 @@ export function registerConsoleApi(app, deps) {
   });
 
   route('POST', '/transactions/:trx/move', {
-    ...authed(needPlatform('platform.unrouted.edit')),
+    ...authed(needPlatform('platform.unrouted.edit'), everyShop),
     schema: {
       params: { type: 'object', properties: { trx: trxParam } },
       body: {
@@ -1006,7 +1044,7 @@ export function registerConsoleApi(app, deps) {
   // ---------- logs ----------
   if (deps.requestLog) {
     registerLogRoutes(
-      { route, authed, superadmin, needPlatform, session, merchantScope, needAny, csv, actor, idParam },
+      { route, authed, superadmin, needPlatform, session, merchantScope, needAny, csv, actor, idParam, shopsOf, assertShop, everyShop },
       { audit, requestLog: deps.requestLog, users },
     );
   }

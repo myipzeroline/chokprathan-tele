@@ -113,9 +113,38 @@ function parseList(json) {
   }
 }
 
+// ---------- which shops platform staff see ----------
+
+/**
+ * Platform rights about every shop at once (money no shop owns yet, the bot all shops share): staff limited to some
+ * shops never hold them, whatever their role says.
+ */
+export const ALL_SHOPS_PERMISSIONS = ['platform.unrouted.view', 'platform.unrouted.edit', 'platform.system.view'];
+
+/**
+ * The shops a platform staff member may see: null = every shop, including ones added later (the superadmin; staff
+ * without a list), else the ids the superadmin chose (users.merchant_ids). A list that cannot be read opens no shop.
+ */
+export function staffShopIds(user) {
+  if (!isPlatformUser(user) || user.merchant_ids == null) return null;
+  return parseList(user.merchant_ids).filter((id) => Number.isSafeInteger(id) && id > 0);
+}
+
+/** Whether a user may see anything of this shop: every page, report, export and log row of it. */
+export function seesShop(user, merchantId) {
+  if (!user) return false;
+  if (user.is_superadmin) return true;
+  if (isPlatformUser(user)) {
+    const ids = staffShopIds(user);
+    return ids == null || ids.includes(Number(merchantId));
+  }
+  return user.merchant_id != null && Number(user.merchant_id) === Number(merchantId);
+}
+
 function platformPermissionsOf(user) {
   const keys = user.role === 'platform_custom' ? expandPlatform(parseList(user.permissions)) : PLATFORM_ROLES[user.role].permissions;
   const out = new Set(keys);
+  if (staffShopIds(user) != null) for (const p of ALL_SHOPS_PERMISSIONS) out.delete(p);
   // shop rights that follow from the platform rights, so every shop page and route works unchanged
   if (out.has('platform.shops.edit')) for (const p of ALL) out.add(p);
   else if (out.has('platform.shops.view')) for (const p of SHOP_VIEW_PERMISSIONS) out.add(p);

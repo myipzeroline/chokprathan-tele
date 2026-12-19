@@ -2,7 +2,9 @@ import {
   hashPassword, verifyPassword, dummyPasswordCheck, passwordProblem, temporaryPassword, randomToken, sha256hex,
   newTotpSecret, verifyTotp, otpauthUri,
 } from './security.js';
-import { resolveRole, canAssign, permissionsOf, resolvePlatformRole, isPlatformUser, isOwnerLike } from './rbac.js';
+import {
+  resolveRole, canAssign, permissionsOf, resolvePlatformRole, isPlatformUser, isOwnerLike, staffShopIds, seesShop,
+} from './rbac.js';
 import { userActor, diffChanges } from './audit.js';
 import { toDbTime, dbTimeToIso, fromDbTime } from './time.js';
 
@@ -56,6 +58,7 @@ export class UserService {
     role: u.is_superadmin ? 'superadmin' : u.role,
     permissions: [...permissionsOf(u)],
     custom_permissions: u.role === 'custom' || u.role === 'platform_custom' ? JSON.parse(u.permissions || '[]') : undefined,
+    merchant_ids: isPlatformUser(u) ? staffShopIds(u) : undefined, // platform staff: null = every shop
     status: u.status,
     totp_enabled: Boolean(u.totp_enabled),
     must_change_password: Boolean(u.must_change_password),
@@ -89,6 +92,17 @@ export class UserService {
     const n = String(name ?? '').trim();
     if (!n || n.length > 150) throw bad('ชื่อต้องยาว 1-150 ตัวอักษร');
     return n;
+  }
+
+  /** The shops a staff member may see as stored (JSON of sorted ids), or null = every shop; only shops that exist. */
+  async #cleanShopList(list) {
+    if (list == null) return null;
+    const ids = [...new Set((Array.isArray(list) ? list : [list]).map(Number))].sort((a, b) => a - b);
+    if (!ids.length) throw bad('เลือกอย่างน้อย 1 ร้าน หรือให้เห็นทุกร้าน');
+    if (ids.some((id) => !Number.isSafeInteger(id) || id < 1)) throw bad('รหัสร้านไม่ถูกต้อง');
+    const found = await this.pool.query(`SELECT id FROM ${this.t.merchants} WHERE id IN (${ids.map(() => '?').join(', ')})`, ids);
+    if (found.length !== ids.length) throw bad('ไม่พบร้านค้าบางร้านที่เลือก');
+    return JSON.stringify(ids);
   }
 
   // ---------- accounts ----------
@@ -150,12 +164,16 @@ export class UserService {
     await this.pool.query(`DELETE FROM ${this.t.sessions} WHERE user_id = ?`, [userId]);
   }
 
-  /** Shop users: their own shop's managers, platform staff (routes check their rights). Platform staff: superadmin only. */
+  /**
+   * Shop users: their own shop's managers, platform staff of that shop (routes check their rights; staff limited to
+   * some shops only those). Platform staff: superadmin only.
+   */
   #assertScope(actor, merchantId) {
     if (actor.is_superadmin) return;
     if (!merchantId) throw new AuthError(404, 'not_found', 'ไม่พบข้อมูล');
-    if (isPlatformUser(actor)) return;
-    if (actor.merchant_id !== merchantId) throw new AuthError(404, 'not_found', 'ไม่พบข้อมูล');
+    if (isPlatformUser(actor) ? !seesShop(actor, merchantId) : actor.merchant_id !== merchantId) {
+      throw new AuthError(404, 'not_found', 'ไม่พบข้อมูล');
+    }
   }
 
   /**
@@ -175,18 +193,20 @@ export class UserService {
     return (await this.pool.query(`SELECT id FROM ${this.t.users} WHERE merchant_id IS NULL`)).map((r) => Number(r.id));
   }
 
-  async createPlatformUser({ email, name, role, permissions }, actor) {
+  /** merchant_ids: the only shops the staff member may see (null or left out: every shop, also those added later). */
+  async createPlatformUser({ email, name, role, permissions, merchant_ids: merchantIds = null }, actor) {
     if (!actor?.is_superadmin) throw new AuthError(403, 'forbidden', 'เฉพาะ superadmin');
     if (presetWithList(role, permissions)) throw PRESET_WITH_LIST();
     const resolved = resolvePlatformRole(role, permissions);
+    const shops = await this.#cleanShopList(merchantIds);
     const temp = temporaryPassword();
     const cleanEmail = this.#cleanEmail(email);
     let res;
     try {
       res = await this.pool.query(
-        `INSERT INTO ${this.t.users} (email, name, password_hash, merchant_id, role, permissions, must_change_password)
-         VALUES (?, ?, ?, NULL, ?, ?, 1)`,
-        [cleanEmail, this.#cleanName(name), await hashPassword(temp), resolved.role, resolved.permissions],
+        `INSERT INTO ${this.t.users} (email, name, password_hash, merchant_id, role, permissions, merchant_ids, must_change_password)
+         VALUES (?, ?, ?, NULL, ?, ?, ?, 1)`,
+        [cleanEmail, this.#cleanName(name), await hashPassword(temp), resolved.role, resolved.permissions, shops],
       );
     } catch (err) {
       if (err.errno === 1062) throw new AuthError(409, 'email_taken', 'อีเมลนี้มีผู้ใช้แล้ว');
@@ -194,7 +214,10 @@ export class UserService {
     }
     await this.audit?.record({
       actor: userActor(actor), merchantId: null, action: 'user.create', target: cleanEmail,
-      details: { role: resolved.role, kind: 'platform', ...(resolved.permissions && { permissions: JSON.parse(resolved.permissions) }) },
+      details: {
+        role: resolved.role, kind: 'platform', ...(resolved.permissions && { permissions: JSON.parse(resolved.permissions) }),
+        ...(shops && { merchant_ids: JSON.parse(shops) }),
+      },
     });
     return { user: this.publicUser(await this.getById(res.insertId)), temporaryPassword: temp };
   }
@@ -224,6 +247,10 @@ export class UserService {
       sets.push('status = ?');
       params.push(changes.status);
     }
+    if (changes.merchant_ids !== undefined) {
+      sets.push('merchant_ids = ?');
+      params.push(await this.#cleanShopList(changes.merchant_ids));
+    }
     if (!sets.length) return this.publicUser(u);
     try {
       await this.pool.query(`UPDATE ${this.t.users} SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
@@ -232,8 +259,10 @@ export class UserService {
       throw err;
     }
     const fresh = await this.getById(id);
-    const diff = diffChanges(u, fresh, ['name', 'email', 'role', 'permissions', 'status']);
-    if (diff?.email || diff?.role || diff?.permissions || diff?.status) {
+    // the shop list as ids in the log (null = every shop), like the other values
+    const shopsOf = (x) => ({ ...x, merchant_ids: staffShopIds(x) });
+    const diff = diffChanges(shopsOf(u), shopsOf(fresh), ['name', 'email', 'role', 'permissions', 'status', 'merchant_ids']);
+    if (diff?.email || diff?.role || diff?.permissions || diff?.status || diff?.merchant_ids) {
       await this.pool.query(`DELETE FROM ${this.t.sessions} WHERE user_id = ?`, [id]); // rights changed: sign in again
     }
     if (diff) await this.audit?.record({ actor: userActor(actor), merchantId: null, action: 'user.update', target: u.email, changes: diff });
