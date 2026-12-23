@@ -43,3 +43,13 @@ test('the console marks a missing value with one dash, "—", never "-"', async 
   const hyphens = [...src.matchAll(/(?:\?|:|return|,)\s*'-'(?=\s*[)}\],;:])/g)].map((m) => src.slice(0, m.index).split('\n').length);
   assert.deepEqual(hyphens, [], `lines with '-' as an empty value: ${hyphens.join(', ')}`);
 });
+
+test('a table\'s scroll box keeps what is inside it, so a wide table never makes the whole page wider', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const css = await readFile(new URL('../src/console/app.css', import.meta.url), 'utf8');
+  // screen-reader text (.sr-only, .sr) is position:absolute: a scroll box that is not positioned lets it out, and the
+  // page becomes as wide as the table (phones then shrink the whole page: the Fees page's last header, 2026-12-23)
+  const rule = /(?:^|\})\s*\.table-wrap\s*\{([^}]*)\}/m.exec(css)?.[1] ?? '';
+  assert.match(rule, /overflow-x:\s*auto/, '.table-wrap scrolls sideways');
+  assert.match(rule, /position:\s*relative/, '.table-wrap needs position:relative');
+});

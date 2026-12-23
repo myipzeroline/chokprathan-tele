@@ -222,7 +222,8 @@ details>summary{cursor:pointer;color:var(--info);width:max-content}
 @keyframes arrive{from{background:var(--ok-bg)}to{background:transparent}}
 @media (max-width:640px){.rowi{grid-template-columns:minmax(0,1fr) auto;padding:12px 14px}.rowi .main-col{grid-column:1/-1;grid-row:2}.rowi .state{grid-column:2;grid-row:1}}
 .more{display:flex;justify-content:center;padding:12px;border-top:1px solid var(--line)}
-.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+/* positioned, so screen-reader text (.sr-only, position:absolute) in a cell stays in the scroll box: else it widens the whole page (phones shrink it) */
+.table-wrap{position:relative;overflow-x:auto;-webkit-overflow-scrolling:touch}
 .table{width:100%;border-collapse:collapse;font-size:14px}
 .table th{font-size:12.5px;font-weight:500;color:var(--ink-2);text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap;background:var(--surface)}
 .table td{padding:11px 12px;border-bottom:1px solid var(--line);vertical-align:top}
